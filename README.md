@@ -24,9 +24,19 @@ npm install
 ```sh
 npm run tauri dev        # app with hot reload
 npm run typecheck        # frontend types
-cargo test --workspace   # routing-rule tests
-cargo run -p gated       # the privileged helper (a stub until roadmap 2.4)
+cargo test --workspace   # engine, protocol and gated tests
 npm run tauri build      # .deb / .rpm / AppImage
+```
+
+`gated`, the privileged helper, serves a mocked Gate for now. In development,
+run it as yourself on a socket in your runtime directory (no sudo):
+
+```sh
+export GATE_SOCKET=$XDG_RUNTIME_DIR/gated-dev.sock
+cargo run -p gated                                   # in one terminal
+cargo run -q -p gated --bin gatectl status           # routes and apps
+cargo run -q -p gated --bin gatectl watch            # live snapshots
+cargo run -q -p gated --bin gatectl send '{"cmd":"disconnect","id":"r2"}'
 ```
 
 ## Layout
@@ -37,9 +47,11 @@ npm run tauri build      # .deb / .rpm / AppImage
 | `crates/gate-core/src/engine.rs` | Routing rules: group precedence, fallbacks, loop prevention, retry backoff, switch-back window, on-demand connect/disconnect (`plan`). Unit-tested |
 | `crates/gate-core/src/driver.rs` | `Driver` trait, the seam to the OS. `MockDriver` fakes connects (the work VPN is flaky on purpose), throughput, blocked attempts, apps starting and stopping |
 | `crates/gate-core/src/sample.rs` | Sample data |
+| `crates/gate-core/src/service.rs` | One user's running Gate: engine + driver + subscribers; handles protocol commands and the 1 s tick. Used by gated and, for now, in-process by the app |
+| `crates/gate-core/src/client.rs` | Blocking client for gated's socket (handshake, request/reply by id, snapshot callback) |
 | `crates/gate-core/src/protocol.rs` | App ↔ gated protocol: length-prefixed JSON frames, handshake, commands, replies, snapshot push |
-| `crates/gated/` | The privileged helper (decision 2); a stub until roadmap 2.4 |
-| `src-tauri/src/lib.rs` | Tauri commands, 1 s ticker that runs the engine's plan, layout file |
+| `crates/gated/` | The privileged helper (decision 2): per-user services behind a Unix socket, `SO_PEERCRED` scoping (decision 11). Mock backend for now. Also `gatectl` |
+| `src-tauri/src/lib.rs` | Tauri commands (each becomes a protocol command), the in-process service, layout file |
 | `src/App.tsx` | Status bar, toolbar, UI state, layout persistence |
 | `src/components/RouteMap.tsx` | The map: zoom/pan view, nodes, lines, pills, dragging, app and group drag and drop |
 | `src/components/DetailPanel.tsx` | Route / Blocked detail panel: Connect setting, fallback, groups, per-app route and lock |
