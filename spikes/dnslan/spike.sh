@@ -194,6 +194,8 @@ table inet gate_spike {
   counter mdns_tunnel {}
   counter leak {}
   counter guard_dropped {}
+  counter mcast_dropped {}
+  counter bcast_out {}
 
   chain output {
     type route hook output priority mangle; policy accept;
@@ -219,6 +221,7 @@ table inet gate_spike {
     meta mark 0x100 oifname "gate0" ip daddr $LAN counter name lan_tunnel
     meta mark 0x100 oifname "$UPLINK" ip daddr 224.0.0.251 counter name mdns_direct
     meta mark 0x100 oifname "gate0" ip daddr 224.0.0.251 counter name mdns_tunnel
+    meta mark 0x100 oifname != "lo" ip daddr 255.255.255.255 counter name bcast_out
     # Routed traffic leaving by the uplink that isn't for the LAN: a leak.
     meta mark { 0x100, 0x101, 0x102 } oifname "$UPLINK" ip daddr != $LAN ip daddr != 224.0.0.0/24 counter name leak
     meta mark { 0x100, 0x101, 0x102 } oifname "$UPLINK" meta nfproto ipv6 counter name leak
@@ -356,6 +359,7 @@ ip -6 route show default 2>/dev/null | grep -q . || info "(this machine has no I
 # ---- Local network tests -----------------------------------------------------
 
 mdns() { python3 -I -c 'import socket; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.sendto(b"gate-spike", ("224.0.0.251", 5353))'; }
+bcast() { python3 -I -c 'import socket; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1); s.sendto(b"gate-spike", ("255.255.255.255", 9))'; }
 
 say "L0. Baseline: the gateway answers ping"
 LAN_OK=1
@@ -377,6 +381,8 @@ if [[ $LAN_OK -eq 1 ]]; then
   [[ $(packets lan_tunnel) -eq 0 ]] && ok "none of it went into the tunnel" || bad "$(packets lan_tunnel) LAN packets went into the tunnel"
   in_app mdns
   [[ $(packets mdns_direct) -gt 0 ]] && ok "mDNS multicast went out $UPLINK" || bad "mDNS multicast didn't go out $UPLINK"
+  in_app bcast
+  [[ $(packets bcast_out) -gt 0 ]] && ok "limited broadcast went out" || bad "limited broadcast didn't go out"
 
   say "L2. Local network: Block"
   ip route replace blackhole "$LAN" table 100
@@ -386,8 +392,22 @@ if [[ $LAN_OK -eq 1 ]]; then
   in_app ping -c1 -W2 "$GATEWAY" >/dev/null 2>&1 && bad "app still reached $GATEWAY" || ok "app can't reach $GATEWAY"
   [[ $(( $(packets lan_direct) + $(packets lan_tunnel) )) -eq 0 ]] && ok "no LAN packets left by either the uplink or the tunnel" \
     || bad "LAN packets left ($(packets lan_direct) via $UPLINK, $(packets lan_tunnel) via the tunnel)"
+  # A blackhole route doesn't stop multicast or broadcast: when the mark
+  # re-routes a packet that already has a source address, the kernel picks the
+  # device from that address and skips the route table (the "special hack" in
+  # ip_route_output_key_hash_rcu). So Block needs an nftables drop rule.
   in_app mdns 2>/dev/null
-  [[ $(( $(packets mdns_direct) + $(packets mdns_tunnel) )) -eq 0 ]] && ok "mDNS multicast went nowhere" || bad "mDNS multicast left"
+  m=$(( $(packets mdns_direct) + $(packets mdns_tunnel) ))
+  [[ $m -gt 0 ]] && info "with only a blackhole route, mDNS multicast still left ($m packets): routes can't block it" \
+                 || info "with only a blackhole route, mDNS multicast didn't leave (unexpected; the drop rule is tested anyway)"
+  nft add rule inet gate_spike dns_policy meta mark 0x100 ip daddr '{ 224.0.0.0/4, 255.255.255.255 }' counter name mcast_dropped drop
+  reset_counters
+  in_app mdns 2>/dev/null; in_app bcast 2>/dev/null
+  [[ $(( $(packets mdns_direct) + $(packets mdns_tunnel) + $(packets bcast_out) )) -eq 0 ]] \
+    && ok "with the drop rule, mDNS multicast and limited broadcast went nowhere" \
+    || bad "multicast/broadcast still left ($(packets mdns_direct) mDNS, $(packets bcast_out) broadcast)"
+  [[ $(packets mcast_dropped) -ge 2 ]] && ok "both were dropped by the rule ($(packets mcast_dropped) packets)" \
+    || bad "the rule dropped $(packets mcast_dropped) packets, expected 2"
 fi
 
 [[ $LOCALNET -eq 1 ]] && { say "Note"; info "the stub redirect needed route_localnet=1 on the tunnel interfaces"; }
