@@ -44,6 +44,21 @@ cargo run -q -p gated --bin gatectl watch            # live snapshots
 cargo run -q -p gated --bin gatectl send '{"cmd":"disconnect","id":"r2"}'
 ```
 
+### Install gated as a system service (development)
+
+```sh
+cargo build --release -p gated          # as yourself
+sudo packaging/dev-install.sh           # installs to /usr/local/bin + /etc/systemd/system, starts it
+sudo packaging/dev-install.sh --enable  # same, and start at boot
+sudo packaging/dev-install.sh uninstall [--purge]
+```
+
+Once it's running, the app and `gatectl` find it at `/run/gate/gated.sock`
+with no environment variables. Settings live in `/var/lib/gate/<uid>/`
+(root-only). Settings from a `GATE_STATE_DIR` dev run are not copied over.
+The unit (`packaging/systemd/gated.service`) runs without any capabilities
+for now; later phases add only what they need.
+
 ## Layout
 
 | Path | What |
@@ -56,6 +71,7 @@ cargo run -q -p gated --bin gatectl send '{"cmd":"disconnect","id":"r2"}'
 | `crates/gate-core/src/state.rs` | What gated saves per user (settings only, versioned) and the atomic, `0600` state file; damaged or newer files are moved aside |
 | `crates/gate-core/src/client.rs` | Blocking client for gated's socket (handshake, request/reply by id, snapshot callback) |
 | `crates/gate-core/src/protocol.rs` | App ↔ gated protocol: length-prefixed JSON frames, handshake, commands, replies, snapshot push |
+| `packaging/` | systemd unit for gated and the dev install script |
 | `crates/gated/` | The privileged helper (decision 2): per-user services behind a Unix socket, `SO_PEERCRED` scoping (decision 11). Mock backend for now. Also `gatectl` |
 | `src-tauri/src/lib.rs` | Tauri commands (each becomes a protocol command, sent off the UI thread), layout file |
 | `src-tauri/src/backend.rs` | Where commands go: gated over its socket (reconnects on its own), or the in-process mock (`GATE_MOCK=1`) |
