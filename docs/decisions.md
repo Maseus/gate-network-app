@@ -14,7 +14,7 @@ Answers to the open questions in the design handoff, decided one at a time.
 | `gate-<name>-<n>.scope` (from `gate run`) | `cli:<name>` |
 
 - **Enforcement:** nftables matches the socket's cgroup v2, sets a fwmark per route, and policy routing sends each mark to that route's table. The kernel can't match executable paths, so Gate never routes by exe.
-- **Detection:** watch the systemd user (and system) manager over D-Bus (`UnitNew` / `UnitRemoved`). An app Gate hasn't seen before appears unrouted.
+- **Detection:** ~~watch the systemd user (and system) manager over D-Bus (`UnitNew` / `UnitRemoved`).~~ Replaced by decision 12: watch the cgroup tree. An app Gate hasn't seen before appears unrouted.
 - **Race:** a new app can open sockets before its rule exists. Under the Block policy that traffic is dropped, not leaked (fail closed). Under Allow direct it goes out direct, which is what that policy means anyway.
 - **CLI tools** run in the terminal's scope, so by default they share the terminal's route. `gate run <cmd>` starts a command in its own `gate-<name>-<n>.scope` so it can have its own route. Shell aliases (`alias curl='gate run curl'`) make this invisible.
 
@@ -186,6 +186,48 @@ The panel says which rule applied, e.g. "via group Browsers". Moving a single ap
 - **Always tunnel:** breaks printing, casting and NAS access for every routed app.
 
 **Model impact:** `Route` gains `lan` (`allow` | `block`).
+
+## 11. Who may talk to gated (2026-11-24)
+
+**Decision: any local user, scoped to themselves.** The socket (`/run/gate/gated.sock`) is open to local users. gated identifies each caller by `SO_PEERCRED` (uid), and every user has their own routes, groups, app assignments and keys. Nothing a user can send affects another user's traffic.
+
+- **No paths over the socket.** Importing a config sends the file's *contents*; root never opens a file on a user's behalf.
+- **Keys** live under `/var/lib/gate/<uid>/`, readable by root only. The UI never reads them back.
+- **System-wide settings** (e.g. whether system services may be managed, decision 2) need root, via polkit when that feature arrives.
+- No password prompts for everyday use.
+
+**Rejected:** a `gate` group (an extra setup step, and all members are trusted alike); polkit for every change (constant prompts).
+
+## 12. How gated detects apps (2026-11-24)
+
+**Decision: watch the cgroup tree.** gated watches `/sys/fs/cgroup/user.slice/user-<uid>.slice/user@<uid>.service/app.slice` (and `system.slice` for services) with inotify. A unit's cgroup directory name is its unit name, so the kernel is the source of truth. This **replaces decision 1's detection over D-Bus** (`UnitNew` / `UnitRemoved`); decision 1's identity rules are unchanged.
+
+- **Verified (2026-11-24):** inotify on `app.slice` reports `IN_CREATE` / `IN_DELETE` for a unit's cgroup (`systemd-run --user --scope` probe).
+- **Narrower start-up race:** gated can add the app's map element the moment the cgroup directory appears, often before the app's first socket exists.
+- **Works with the UI closed**, with no extra agent and nothing to authenticate.
+- **Startup:** gated lists the existing cgroups once, then follows events. New users' trees are picked up by watching `user.slice`.
+
+**Limit (applies to any detection method):** systemd delegates the `user@<uid>.service` subtree to the user, so a process running as you can create or join cgroups with any name, including another app's. Malware running as you could therefore borrow that app's route. Gate is a traffic router, not a defence against malware already running as you; the docs must say so.
+
+**Rejected:** a per-user agent over D-Bus (one more process to install, keep alive and authenticate); detection in the UI (stops when the window closes).
+
+## 13. Tor routes (2026-11-24)
+
+**Decision: transparent proxy.** gated runs its own instance of the system `tor` package (own data directory, a TransPort and a DNSPort on loopback). For apps on a Tor route, nftables redirects TCP to the TransPort and DNS to the DNSPort. Other UDP is dropped: Tor carries TCP only.
+
+- **Fails closed:** if tor dies, the redirect hits a closed local port, so connections fail and nothing goes direct.
+- **Consequences:** a Tor route has no route table entry for traffic (the redirect happens in `nat output`), but it still gets a mark, counters and the blackhole default. Its DNS is the DNSPort (decision 9). Local network defaults to Block (decision 10).
+- Bundling a tor binary isn't needed on Linux; `tor` becomes a package dependency.
+
+**Rejected:** a tun2socks device (makes Tor look like other tunnels, but adds a dependency and still can't carry UDP).
+
+## 14. Proton routes (2026-11-24)
+
+**Decision: import configs now, sign in later.** The first version imports WireGuard configs downloaded from the user's Proton account and reuses the WireGuard code. Proton's DNS (`10.2.0.1`) is known. The add-route dialog asks for a config file, not a sign-in.
+
+- **Later:** signing in, the server list and "Fastest". Proton's API is unofficial, and sign-in means handling account credentials, so it waits until everything else is solid.
+
+**Rejected:** sign-in from the start (much more up-front work on an unofficial API); dropping the Proton type (loses the Proton-specific polish).
 
 ---
 

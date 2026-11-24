@@ -20,7 +20,7 @@ Goal: the privileged helper exists, runs the engine, and the UI talks to it. Sti
 
 - [ ] **2.1 Cargo workspace.** Split `src-tauri` into crates: `gate-core` (model, engine, protocol; no Tauri), `gated` (daemon binary), and the app. *Verify:* `cargo test` passes and the app runs unchanged.
 - [ ] **2.2 IPC protocol.** Request/response messages plus a snapshot stream, as length-prefixed JSON over a Unix socket, with a protocol version in the handshake. *Verify:* round-trip unit tests for every message.
-- [ ] ◆ **2.3 Decide: who may talk to `gated`.** Socket path and permissions, peer checks with `SO_PEERCRED`, and which commands an unprivileged user may send.
+- [x] ◆ **2.3 Decide: who may talk to `gated`.** Decided (#11): any local user, scoped to their own state by `SO_PEERCRED`; configs sent as contents.
 - [ ] **2.4 `gated` serves the mock.** Move `MockDriver`, the ticker and the sample data into `gated`. It listens on the socket and applies 2.3. *Verify:* run it as your user on a dev socket path; a small CLI (`gatectl snapshot`) prints the state.
 - [ ] **2.5 The app becomes a client.** A `RemoteDriver` in the app connects to `gated`, forwards commands and relays snapshots. It reconnects when `gated` restarts, and the UI shows "Gate service not running". *Verify:* manual. Kill and restart `gated` while the app is open.
 - [ ] **2.6 Persistence.** `gated` saves routes, groups, assignments and settings to `/var/lib/gate/state.json` (dev: a local path) and loads them at start. Sample data is used only on first run. *Verify:* unit tests for load/save/migration; restart keeps your edits.
@@ -40,10 +40,10 @@ Goal: `gated` owns the real nftables ruleset and routing tables, proven against 
 
 Goal: Gate sees the apps you actually run, identified as in decision 1.
 
-- [ ] ◆ **4.1 Decide: how a system service watches the user's session.** `gated` is a system service, but app units live in your *user* systemd manager. Options: a small per-user agent that reports to `gated`, the UI doing detection, or `gated` joining each user's bus. This needs care because a lying reporter could misroute apps.
+- [x] ◆ **4.1 Decide: how a system service watches the user's session.** Decided (#12): inotify on the cgroup tree (verified); replaces D-Bus watching.
 - [ ] **4.2 Unit name → app ID.** A pure parser for the decision 1 table (KDE `app-…@uuid.service`, GNOME scopes, Flatpak, services, `gate-…` scopes). *Verify:* unit tests from real unit names collected on your machine.
 - [ ] **4.3 Desktop file lookup.** Name, icon and freedesktop `Categories` from the desktop file ID, which feed category groups. *Verify:* unit tests with fixture desktop files.
-- [ ] **4.4 Watch units over D-Bus.** `UnitNew` / `UnitRemoved` plus an initial listing (zbus). On every start, re-add the map element with `destroy` + `add`, and rebuild the map atomically to drop stale elements (netroute rules 1–2). *Verify:* manual. Open and close Firefox and watch it appear.
+- [ ] **4.4 Watch the cgroup tree.** inotify on `app.slice` / `system.slice` plus an initial listing (decision 12). On every start, re-add the map element with `destroy` + `add`, and rebuild the map atomically to drop stale elements (netroute rules 1–2). *Verify:* manual. Open and close Firefox and watch it appear.
 - [ ] **4.5 Real app list.** Replace the mock app list. Real running/stopped state. Newly seen apps appear unrouted (or routed by their group). *Verify:* manual, plus checking the start-up race fails closed under Block.
 - [ ] **4.6 Icons in the UI.** App initials become real icons. *Verify:* manual.
 
@@ -73,9 +73,9 @@ Goal: decision 2 completely: crash, boot, pause.
 
 - [ ] **7.1 Direct route,** real (marks to the main table, still counted). *Verify:* integration test.
 - [ ] **7.2 OpenVPN.** Run `openvpn` with `route-nopull`, read pushed DNS and state from its management interface, auth errors vs network errors (decision 3). *Verify:* manual with a real profile.
-- [ ] ◆ **7.3 Decide: Tor mechanism.** Tor isn't a network interface: a transparent proxy (DNAT to TransPort/DNSPort) or tun2socks. Also bundled tor or system tor.
+- [x] ◆ **7.3 Decide: Tor mechanism.** Decided (#13): transparent proxy to gated's own instance of system tor.
 - [ ] **7.4 Tor.** Per 7.3. *Verify:* check.torproject.org from a routed app; nothing else affected.
-- [ ] ◆ **7.5 Decide: Proton integration.** Import Proton's WireGuard configs (no new code), or sign in through their API (server list, "Fastest").
+- [x] ◆ **7.5 Decide: Proton integration.** Decided (#14): import configs now, sign-in later.
 - [ ] **7.6 Proton.** Per 7.5. *Verify:* manual.
 - [ ] **7.7 IPv6 through tunnels.** Today IPv6 is blackholed per route. Route it where the tunnel supports it. *Verify:* needs an IPv6-capable network.
 
@@ -89,4 +89,4 @@ Goal: decision 2 completely: crash, boot, pause.
 
 ---
 
-**Open questions so far** (each is decided at its ◆ step): 2.3 socket access, 4.1 session watching, 7.3 Tor mechanism, 7.5 Proton integration.
+**Open questions:** none right now. 2.3, 4.1, 7.3 and 7.5 were decided on 2026-11-24 as decisions 11–14.

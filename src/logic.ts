@@ -16,7 +16,7 @@ export const TYPES: Record<RouteType, { tag: string; label: string; note: string
   direct: { tag: 'DIRECT', label: 'Direct', note: 'No tunnel. Traffic leaves through your normal connection — use it to explicitly allow an app.', config: null },
   wg: { tag: 'WG', label: 'WireGuard', note: 'Import a WireGuard .conf file. Keys stay on this machine.', config: ['Config file', 'wg0.conf'] },
   ovpn: { tag: 'OVPN', label: 'OpenVPN', note: 'Import an .ovpn profile. Credentials are requested on first connect.', config: ['Profile', 'client.ovpn'] },
-  proton: { tag: 'PROTON', label: 'Proton', note: 'Sign in to ProtonVPN and pick a server or let it choose the fastest.', config: ['Account', 'Sign in to Proton'] },
+  proton: { tag: 'PROTON', label: 'Proton', note: 'Import a WireGuard config downloaded from your Proton account. Signing in comes later.', config: ['Config file', 'proton.conf'] },
   tor: { tag: 'TOR', label: 'Tor', note: 'Routes through the Tor network via a bundled client. Slow, but anonymous.', config: null },
 };
 export const TYPE_ORDER: RouteType[] = ['direct', 'wg', 'ovpn', 'proton', 'tor'];
