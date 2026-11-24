@@ -104,13 +104,16 @@ in_app() { ( echo $BASHPID > "/sys/fs/cgroup/$APP_CG/cgroup.procs" && "$@" ); }
 # One A query; prints the answer address, or noanswer/timeout/error:...
 query() { python3 -I "$HERE/dns_query.py" "$@"; }
 
-# Puts the app on a route mark, atomically (one nft transaction).
+# Puts the app on a route mark, atomically (one nft transaction). `destroy`
+# doesn't fail when the element is missing; `add` fails if it exists with
+# another value, which would abort the whole transaction.
 route_app() {
-  nft -f - <<EOF
-add element inet gate_spike app_route { "$APP_CG" : $1 }
-delete element inet gate_spike app_route { "$APP_CG" }
+  nft -f - <<EOF || { echo "route_app $1 failed" >&2; exit 1; }
+destroy element inet gate_spike app_route { "$APP_CG" }
 add element inet gate_spike app_route { "$APP_CG" : $1 }
 EOF
+  local got; got=$(nft get element inet gate_spike app_route "{ \"$APP_CG\" }" 2>/dev/null | grep -o '0x10[0-9]')
+  [[ $got == "$1" ]] || { echo "app is on '$got', expected $1" >&2; exit 1; }
 }
 unroute_app() { nft delete element inet gate_spike app_route "{ \"$APP_CG\" }" 2>/dev/null; }
 
@@ -189,6 +192,7 @@ table inet gate_spike {
   counter mdns_direct {}
   counter mdns_tunnel {}
   counter leak {}
+  counter guard_dropped {}
 
   chain output {
     type route hook output priority mangle; policy accept;
@@ -217,6 +221,12 @@ table inet gate_spike {
     # Routed traffic leaving by the uplink that isn't for the LAN: a leak.
     meta mark { 0x100, 0x101, 0x102 } oifname "$UPLINK" ip daddr != $LAN ip daddr != 224.0.0.0/24 counter name leak
     meta mark { 0x100, 0x101, 0x102 } oifname "$UPLINK" meta nfproto ipv6 counter name leak
+  }
+  # With route_localnet=1 a tunnel peer could reach services listening on
+  # 127.0.0.0/8. Drop such packets before conntrack: replies to our redirected
+  # lookups still carry the tunnel's address here, so they aren't affected.
+  chain guard {
+    type filter hook prerouting priority raw; policy accept;
   }
   chain forward_filter {
     type filter hook forward priority 0; policy drop;
@@ -271,6 +281,33 @@ fi
 n=$(packets dns_gate0)
 [[ $n -gt 0 ]] && ok "it left through gate0 ($n packets)" || bad "nothing counted leaving gate0"
 [[ $(packets dns_leak) -eq 0 ]] && ok "no DNS leaked out $UPLINK" || bad "$(packets dns_leak) DNS packets leaked"
+
+say "D1b. route_localnet hardening: a tunnel peer can't reach loopback services"
+if [[ $LOCALNET -eq 1 ]]; then
+  # Listen on a loopback address, then play a malicious tunnel peer that sends
+  # a forged packet addressed to it across the tunnel link.
+  forged() {
+    python3 -I -c 'import socket,sys; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind(("127.0.0.99",9999)); s.settimeout(2)
+try: s.recv(100); print("received")
+except socket.timeout: print("nothing")' &
+    local l=$!; sleep 0.3
+    ip netns exec gspike0 python3 -I "$HERE/inject.py" eth0 "$(cat /sys/class/net/gate0/address)" 10.200.0.2 127.0.0.99 9999
+    wait $l
+  }
+  r=$(forged)
+  info "without the guard rule: forged packet $r (a host firewall such as ufw may already drop it; Gate can't rely on one)"
+  nft add rule inet gate_spike guard iifname '"gate*"' ip daddr 127.0.0.0/8 counter name guard_dropped drop
+  reset_counters
+  r=$(forged)
+  [[ $r == nothing && $(packets guard_dropped) -gt 0 ]] && ok "with the guard rule the forged packet is dropped" \
+    || bad "guard rule: forged packet $r, $(packets guard_dropped) dropped"
+  a=$(in_app query $STUB udp)
+  [[ $a == 10.99.0.1 ]] && ok "stub lookups still work with the guard in place ($a)" || bad "guard broke stub lookups ($a)"
+  a=$(in_app query $STUB tcp)
+  [[ $a == 10.99.0.1 ]] && ok "TCP stub lookups too ($a)" || bad "guard broke TCP stub lookups ($a)"
+else
+  info "not needed: the stub redirect worked without route_localnet"
+fi
 
 say "D2. Lookup to another server (the router, $SYSDNS) is redirected too"
 reset_counters
@@ -330,6 +367,7 @@ fi
 
 if [[ $LAN_OK -eq 1 ]]; then
   say "L1. Local network: Allow"
+  route_app 0x100
   ip route add "$LAN" dev "$UPLINK" table 100
   ip route add 224.0.0.0/24 dev "$UPLINK" table 100
   reset_counters
