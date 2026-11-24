@@ -1,0 +1,273 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { api } from './api';
+import type { Point, RouteType, Size, Snapshot } from './types';
+import { defaultPositions, fmtRate, freeSpot, plural, tidyPositions } from './logic';
+import { RouteMap } from './components/RouteMap';
+import { DetailPanel } from './components/DetailPanel';
+import { AddRouteDialog } from './components/AddRouteDialog';
+import { GroupsDialog } from './components/GroupsDialog';
+
+export function App() {
+  const [snap, setSnap] = useState<Snapshot | null>(null);
+  const [size, setSize] = useState<Size | null>(null);
+  const [pos, setPos] = useState<Record<string, Point> | null>(null);
+  const [savedPos, setSavedPos] = useState<Record<string, Point> | null | undefined>(undefined);
+  const [snapGrid, setSnapGrid] = useState(true);
+  const [selected, setSelected] = useState<string | null>(null);
+  const [adding, setAdding] = useState(false);
+  const [groupsOpen, setGroupsOpen] = useState(false);
+  const [fitSignal, setFitSignal] = useState(0);
+  const [query, setQuery] = useState('');
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [savedShown, setSavedShown] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const savedTimer = useRef<number>();
+  const errorTimer = useRef<number>();
+
+  const fail = useCallback((e: unknown) => {
+    setError(String(e));
+    window.clearTimeout(errorTimer.current);
+    errorTimer.current = window.setTimeout(() => setError(null), 4000);
+  }, []);
+  const call = useCallback((p: Promise<unknown>) => { p.catch(fail); }, [fail]);
+
+  // Backend state: initial snapshot, then a push on every change and every tick.
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    api.onSnapshot(setSnap).then(u => { if (cancelled) u(); else unlisten = u; });
+    api.snapshot().then(setSnap).catch(fail);
+    api.loadLayout()
+      .then(l => {
+        setSavedPos(l ? l.pos : null);
+        if (l) setSnapGrid(l.snap);
+      })
+      .catch(() => setSavedPos(null));
+    return () => { cancelled = true; unlisten?.(); };
+  }, [fail]);
+
+  // Positions are placed once both the map size and the saved layout are known.
+  useEffect(() => {
+    if (pos || !size || !snap || savedPos === undefined) return;
+    const base = defaultPositions(snap.routes.map(r => r.id), size, snapGrid);
+    setPos({ ...base, ...(savedPos ?? {}) });
+  }, [pos, size, snap, savedPos, snapGrid]);
+
+  const persist = useCallback((p: Record<string, Point>, snapOn: boolean) => {
+    api.saveLayout({ pos: p, snap: snapOn })
+      .then(() => {
+        setSavedShown(true);
+        window.clearTimeout(savedTimer.current);
+        savedTimer.current = window.setTimeout(() => setSavedShown(false), 2000);
+      })
+      .catch(fail);
+  }, [fail]);
+
+  // Every route needs a position (e.g. one added elsewhere). Positions are map
+  // units and never change with the window; the map zooms to fit instead.
+  const shown = useMemo(() => {
+    if (!pos || !snap) return null;
+    const out: Record<string, Point> = { ...pos };
+    snap.routes.forEach((r, i) => { if (!out[r.id]) out[r.id] = freeSpot(pos.main, i, snapGrid); });
+    return out;
+  }, [pos, snap, snapGrid]);
+
+  // Esc closes a dialog first, then the panel, then clears the search.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (adding) setAdding(false);
+      else if (groupsOpen) setGroupsOpen(false);
+      else if (selected !== null) setSelected(null);
+      else if (query) setQuery('');
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [adding, groupsOpen, selected, query]);
+
+  // A selected route that disappears (deleted) closes the panel.
+  useEffect(() => {
+    if (snap && selected && !snap.routes.some(r => r.id === selected)) setSelected(null);
+  }, [snap, selected]);
+
+  const onMapSize = useCallback((s: Size) => setSize(prev => (prev && prev.w === s.w && prev.h === s.h ? prev : s)), []);
+
+  if (!snap) return <div className="window" />;
+
+  const routes = snap.routes;
+  const direct = snap.policy === 'direct';
+  const total = Object.values(snap.rates).reduce((a, b) => a + b, 0);
+  // Counts are of running apps: a stopped app isn't sending anything.
+  const running = snap.apps.filter(a => a.running);
+  const destOf = (id: string) => snap.effective[id]?.dest.kind;
+  const blockedNow = running.filter(a => destOf(a.id) === 'blocked').length;
+  const heldNow = running.filter(a => destOf(a.id) === 'held').length;
+  const directNow = direct ? running.filter(a => !snap.effective[a.id]?.routeId).length : 0;
+  const down = routes.filter(r => r.status === 'failed');
+  const parts: string[] = [];
+  if (blockedNow) parts.push(`${plural(blockedNow, 'app')} blocked`);
+  if (heldNow) parts.push(`${heldNow} waiting for a route`);
+  if (directNow) parts.push(`${directNow} using direct`);
+  if (down.length) parts.push(down.length === 1 ? `${down[0].name} is down` : `${down.length} routes are down`);
+  // A connected route with no DNS server silently breaks its apps' lookups; say so.
+  const noDns = routes.filter(r => r.status === 'up' && snap.dns[r.id]?.kind === 'blocked');
+  if (noDns.length) parts.push(noDns.length === 1 ? `${noDns[0].name} has no DNS server` : `${noDns.length} routes have no DNS server`);
+  const locked = snap.apps.filter(a => a.locked).length;
+  const pausedText = 'All traffic passes unmanaged'
+    + (locked ? ` · ${plural(locked, 'protected app')} stay${locked === 1 ? 's' : ''} blocked` : '');
+
+  const placeNode = (key: string, p: Point, save: boolean) => {
+    if (!pos) return;
+    const next = { ...pos, [key]: p };
+    setPos(next);
+    if (save) persist(next, snapGrid);
+  };
+
+  const tidy = () => {
+    if (!size) return;
+    const next = tidyPositions([...routes.map(r => r.id), 'none'], size, snapGrid);
+    setPos(next);
+    setExpanded({});
+    setFitSignal(n => n + 1);
+    persist(next, snapGrid);
+  };
+
+  const toggleSnap = () => {
+    const v = !snapGrid;
+    setSnapGrid(v);
+    if (pos) persist(pos, v);
+  };
+
+  const resetLayout = () => {
+    call(api.resetLayout());
+    if (size) setPos(defaultPositions(routes.map(r => r.id), size, snapGrid));
+    setExpanded({});
+    setFitSignal(n => n + 1);
+  };
+
+  const addRoute = async (kind: RouteType, name: string) => {
+    try {
+      const id = await api.addRoute(kind, name);
+      setAdding(false);
+      setSelected(id);
+      if (pos) {
+        const next = { ...pos, [id]: freeSpot(pos.main, routes.length, snapGrid) };
+        setPos(next);
+        persist(next, snapGrid);
+      }
+    } catch (e) {
+      fail(e);
+    }
+  };
+
+  const deleteRoute = (id: string) => {
+    setSelected(null);
+    call(api.deleteRoute(id));
+    if (pos) {
+      const next = { ...pos };
+      delete next[id];
+      setPos(next);
+      persist(next, snapGrid);
+    }
+  };
+
+  const q = query.trim().toLowerCase();
+  const matches = q ? snap.apps.filter(a => a.name.toLowerCase().includes(q)).length : 0;
+
+  return (
+    <div className="window">
+      <header className="statusbar">
+        <button
+          type="button"
+          className="switch"
+          aria-label="Gate on or off"
+          aria-pressed={snap.on}
+          onClick={() => call(api.setOn(!snap.on))}
+        >
+          <span className="switch-knob" />
+        </button>
+        <div className="status-text">
+          <div className="status-title">{snap.on ? 'Gate is on' : 'Gate is paused'}</div>
+          <div className="status-sub ellipsis">
+            {snap.on ? (parts.length ? parts.join(' · ') : 'Every app has a working route') : pausedText}
+          </div>
+        </div>
+        <div className="throughput">
+          <div className="label">Throughput</div>
+          <div className="throughput-value" style={{ color: snap.on && total > 0 ? 'var(--accent-text)' : 'var(--muted)' }}>
+            {snap.on ? fmtRate(total) : '—'}
+          </div>
+        </div>
+        <button type="button" className="btn-add" onClick={() => setAdding(true)}>
+          <span className="btn-add-plus" aria-hidden="true">+</span>Add route
+        </button>
+      </header>
+
+      <div className="toolbar">
+        <div className="label">Routes</div>
+        <button type="button" className="tool" onClick={tidy}>Tidy up</button>
+        <button type="button" className="tool" aria-pressed={snapGrid} onClick={toggleSnap}>
+          <span className="tool-check" aria-hidden="true" />Snap to grid
+        </button>
+        <button type="button" className="tool tool-ghost" onClick={resetLayout}>Reset</button>
+        <div className="tool-sep" aria-hidden="true" />
+        <button type="button" className="tool" onClick={() => setGroupsOpen(true)}>Groups</button>
+        <div className="saved" aria-live="polite" style={{ opacity: savedShown ? 1 : 0 }}>
+          {savedShown ? 'Layout saved' : ''}
+        </div>
+        <div className="spacer" />
+        <div className="match-count" aria-live="polite">
+          {q ? (matches ? `${matches} match${matches > 1 ? 'es' : ''}` : 'No matches') : ''}
+        </div>
+        <div className="search">
+          <span className="search-icon" aria-hidden="true" />
+          <input
+            type="search"
+            aria-label="Find an app"
+            placeholder="Find an app"
+            value={query}
+            onChange={e => setQuery(e.target.value)}
+            onKeyDown={e => { if (e.key === 'Escape') { e.stopPropagation(); setQuery(''); } }}
+          />
+          {q && (
+            <button type="button" className="search-clear" aria-label="Clear search" onClick={() => setQuery('')}>×</button>
+          )}
+        </div>
+      </div>
+
+      <div className="map-wrap">
+        <RouteMap
+          snap={snap}
+          pos={shown}
+          snapGrid={snapGrid}
+          onSize={onMapSize}
+          size={size}
+          selected={selected}
+          onSelect={id => setSelected(cur => (cur === id ? null : id))}
+          onPlace={placeNode}
+          query={q}
+          expanded={expanded}
+          onToggleExpand={id => setExpanded(e => ({ ...e, [id]: !e[id] }))}
+          onMoveApp={(appId, routeId) => call(api.moveApp(appId, routeId))}
+          onMoveGroup={(groupId, routeId) => call(api.setGroupRoute(groupId, routeId))}
+          fitSignal={fitSignal}
+        />
+        {selected !== null && (
+          <DetailPanel
+            key={selected}
+            snap={snap}
+            selected={selected}
+            onClose={() => setSelected(null)}
+            call={call}
+            onDelete={deleteRoute}
+          />
+        )}
+      </div>
+
+      {adding && <AddRouteDialog onCancel={() => setAdding(false)} onAdd={addRoute} />}
+      {groupsOpen && <GroupsDialog snap={snap} call={call} onClose={() => setGroupsOpen(false)} />}
+      {error && <div className="error-toast" role="alert">{error}</div>}
+    </div>
+  );
+}
+

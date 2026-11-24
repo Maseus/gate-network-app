@@ -1,0 +1,38 @@
+
+[1m== Setup[0m
+       uplink wlp1s0, test host speed.cloudflare.com (172.66.0.218)
+       existing nft tables: ip/filter ip6/filter
+       test app cgroup (level 5): user.slice/user-1000.slice/user@1000.service/app.slice/gate-spike-app.scope
+
+[1m== 0. Baseline: the test app works before it has a route[0m
+  [32mPASS[0m app reaches speed.cloudflare.com directly (HTTP 200)
+
+[1m== 1. App routed through tunnel 0[0m
+  [32mPASS[0m app still works through the tunnel (HTTP 200)
+  [32mPASS[0m its traffic went out gate0 (2311 bytes)
+  [32mPASS[0m and arrived inside the tunnel's namespace (2363 bytes)
+  [32mPASS[0m nothing leaked out wlp1s0
+
+[1m== 2. Other apps are unaffected[0m
+  [32mPASS[0m an unrouted process still works (HTTP 200)
+  [32mPASS[0m and none of its connections went into the tunnel
+
+[1m== 3. Restarted app gets a new cgroup[0m
+       cgroup id 10529 -> 10730 (same path)
+  [32mPASS[0m old rule no longer matches the restarted app (gated must re-add on every UnitNew)
+       it went out direct (HTTP 200); under the Block policy this is where it would be dropped
+       map holds 1 element(s); the old cgroup's id is stale and can't be deleted by path any more
+  [32mPASS[0m re-adding the element routes it again
+
+[1m== 4. Switching route pins existing connections, moves new ones[0m
+  [32mPASS[0m running download kept flowing on gate0 after the switch (+1092 bytes in 3 s)
+  [32mPASS[0m a new connection used gate1 (HTTP 200)
+
+[1m== 5. Killing the tunnel blocks instead of leaking[0m
+       table 101 now: blackhole default metric 4000 
+  [32mPASS[0m app on the dead route is blocked (curl: 000)
+  [32mPASS[0m zero bytes leaked out wlp1s0
+  [32mPASS[0m other apps still work (HTTP 200)
+  [32mPASS[0m the download pinned to tunnel 0 is still running
+
+[1m== Result: 15 passed, 0 failed[0m

@@ -1,0 +1,189 @@
+# Gate — decisions
+
+Answers to the open questions in the design handoff, decided one at a time.
+
+## 1. How apps are identified and detected (2026-11-20)
+
+**Decision:** an app is identified by its **systemd unit**, normalised to an app ID:
+
+| Unit | App ID |
+| --- | --- |
+| `app-org.mozilla.firefox@<uuid>.service` (KDE) / `app-gnome-firefox-<pid>.scope` (GNOME) | `org.mozilla.firefox` (desktop file ID) |
+| `app-flatpak-<id>-<n>.scope` | `<id>` |
+| `syncthing.service` (user) / `docker.service` (system) | unit name |
+| `gate-<name>-<n>.scope` (from `gate run`) | `cli:<name>` |
+
+- **Enforcement:** nftables matches the socket's cgroup v2, sets a fwmark per route, and policy routing sends each mark to that route's table. The kernel can't match executable paths, so Gate never routes by exe.
+- **Detection:** watch the systemd user (and system) manager over D-Bus (`UnitNew` / `UnitRemoved`). An app Gate hasn't seen before appears unrouted.
+- **Race:** a new app can open sockets before its rule exists. Under the Block policy that traffic is dropped, not leaked (fail closed). Under Allow direct it goes out direct, which is what that policy means anyway.
+- **CLI tools** run in the terminal's scope, so by default they share the terminal's route. `gate run <cmd>` starts a command in its own `gate-<name>-<n>.scope` so it can have its own route. Shell aliases (`alias curl='gate run curl'`) make this invisible.
+
+**Rejected:**
+- **Executable path:** it needs PIDs moved into cgroups after they start, which leaves a window where traffic leaks via the parent's route, or eBPF.
+- **eBPF exe matching for CLI tools:** too much engineering cost for now.
+
+**Model impact:** `App` gains `appId` (stable identity) and a `kind` (`desktop` | `flatpak` | `service` | `cli`). `id` stays as Gate's internal key.
+
+## 2. Kill-switch guarantee: crash, boot, pause (2026-11-20)
+
+**Decisions:**
+
+- **Crash: fail closed.** Enforcement lives in the kernel (nftables + policy routing), owned by a small privileged helper (`gated`, a system service), not by the UI. Every route table ends in a `blackhole` default, so a dead tunnel drops traffic rather than falling through to the main table. Neither the helper nor the UI removes rules on an unexpected exit. Only an explicit pause, quit or uninstall does.
+- **Boot: block until Gate starts.** An early systemd unit loads a minimal lock ruleset before the network comes up. `gated` replaces it with the real ruleset once it is running.
+- **Pause: unmanaged, except locked apps.** Pausing removes routing for everything except apps marked **Always protected**, which stay blocked while Gate is paused.
+
+**Consequences (confirmed):**
+
+- **The boot lock is coarser than the running rules.** nftables can only match a cgroup that already exists, and per-app cgroups don't exist at boot. The lock therefore blocks the whole user's traffic (`meta skuid <uid>`) until `gated` installs per-app rules, normally a second or two after login.
+- **Gate manages the user's session by default.** System services (NetworkManager, resolved, …) are never subject to the Block policy, or the OS would break. A system service such as `docker.service` is managed only when explicitly added to a route.
+- **Two processes:** the unprivileged Tauri UI talks to `gated` over a Unix socket / D-Bus. In the code, the `Driver` trait becomes the client side of that connection.
+
+**Model impact:** `App` gains `locked: bool` ("Always protected"). The panel needs a per-app lock toggle, and the paused status line should read e.g. "All traffic passes unmanaged · 2 protected apps stay blocked".
+
+## 3. Auto-retry and switching back from a fallback (2026-11-20)
+
+**Decisions:**
+
+- **Retry with backoff, for network errors only.** Timeouts, unreachable servers and lost connections retry after 2 s, 4 s, 8 s, … up to a 5 min cap. The card reads "Down · retrying in 30s", and Retry in the panel tries now and resets the backoff. Auth and config errors (bad credentials, broken profile) never retry on their own: they stay Down until the user acts, so repeated bad logins can't lock the account.
+- **Switch back after 10 s stable, new connections only.** A route that comes back Up must stay Up for 10 s before Gate sends traffic to it again, so a flapping route doesn't bounce apps. After that, *new* connections use it. Existing connections stay pinned to the fallback until they close (conntrack mark), so calls, downloads and SSH sessions aren't cut off mid-stream.
+
+**Consequences:**
+
+- During the 10 s window the route is Up but not yet carrying traffic. `resolve()` must treat it as not usable, and the card shows "Up · switching back in 8s".
+- If a fallback goes down while it still holds pinned connections, those connections die. That's correct: they are never re-routed to anything else, so nothing leaks.
+
+**Model impact:** `Route` gains `errorKind` (`network` | `auth` | `config`), `retryAt` (time or null) and `upSince` (time or null).
+
+## 4. Connecting on demand (2026-11-20)
+
+**Decisions:**
+
+- Each route has a **Connect** setting:
+  - **Always:** kept up while Gate runs, and reconnected at start.
+  - **On demand** (default for new routes): connects when one of its apps starts, and disconnects after 5 min with none of its apps running.
+  - **Manual:** connects only when the user presses Connect.
+- **Disconnect is sticky.** Pressing Disconnect puts the route in a user-Off state, whatever its setting, until the user presses Connect. Gate never overrides a deliberate disconnect.
+- **Held while connecting.** While an on-demand route connects for an app, that app's traffic is held (blocked), not sent to the fallback, so the app ends up on the route the user chose. The card reads "Connecting for Firefox…".
+
+**Interactions with earlier decisions:**
+
+- **Failed on-demand connect:** the route goes Down and decision 3 applies. Its apps use the fallback (or are blocked), and network errors retry with backoff.
+- **The 10 s stability window doesn't apply** to a first on-demand connect, because apps were held rather than moved, so there is nothing to switch back from.
+- **"Off" now has two causes**, which the UI must tell apart: *Off · disconnected by you* (stays off) and *Idle · connects on demand* (no apps running right now).
+
+**Model impact:** `Route` gains `connect` (`always` | `demand` | `manual`) and `userOff: bool`. The status `idle` splits into user-off vs waiting-on-demand, shown differently on the card.
+
+## 5. Layout storage and window resizing (2026-11-20)
+
+**Decisions:**
+
+- **Storage: per machine,** as plain JSON at `~/.config/<app id>/layout.json`. Phase 1 already does this. No sync; anyone who wants it can sync the folder themselves.
+- **Resizing: fixed positions plus zoom to fit.** Positions are stored in map units (pixels at 100% zoom) and never change when the window does. If the layout's extent (cards *and* their app lists) is bigger than the window, the map zooms out to fit. A larger window just adds space; the map never zooms above 100%.
+
+**Details:**
+
+- **Zoom is frozen during a drag** and refitted on drop, so dragging a card toward the edge doesn't make the map shrink under the pointer. Drag deltas are divided by the zoom.
+- **Nodes are no longer clamped to the window.** The only limit is the top-left origin (x, y ≥ the node's half size), so the world grows to the right and down.
+- **Tidy and Reset** lay out for the current window at 100% zoom.
+- This replaces phase 1's display clamping (`shown` in `App.tsx`). Question 8 (manual zoom/pan) builds on the same view transform.
+
+## 6. Groups of apps (2026-11-20)
+
+**Decisions:**
+
+- **Category groups** are built in and come from the desktop file's freedesktop `Categories` (Browsers = `WebBrowser`, Games = `Game`, Chat = `Chat`/`InstantMessaging`, Development, …). Membership updates by itself as apps are installed.
+- **Manual groups** are user-made lists of app IDs. They are the only option for CLI tools (`cli:<name>`) and services, which have no categories.
+- A group is assigned to a route the same way an app is, by drag or by the panel's "Move to" dropdown.
+
+**Precedence** (first match wins):
+
+1. The app's own assignment.
+2. Its groups, in the order they are listed. The user can reorder them.
+3. The unrouted policy.
+
+The panel says which rule applied, e.g. "via group Browsers". Moving a single app out of a group's route creates a per-app override; "Reset to group" clears it.
+
+**Why:** new apps that match a group are routed automatically instead of arriving as Blocked.
+
+**Not doing:** matching by folder. Under decision 1 there is no exe path to match on.
+
+**Model impact:** a new `Group` (`id`, `name`, `kind`: `category` | `manual`, `match`: category list or app IDs, `routeId`, `order`). `App.routeId` becomes an optional override; an app's effective route is derived. On the map, a group shows as an expandable row ("Browsers · 3 apps") in its route's app list and can be dragged like an app.
+
+## 7. Keyboard path for the main node, and panel focus (2026-11-20)
+
+**Decision:** keep what phase 1 built. The user deferred to the recommendation.
+
+- **Main node:** a real button; the arrow keys move it one grid step, like route cards.
+- **Panel focus:** opening the detail panel moves focus into it; closing it (×, Esc, or clicking the card again) returns focus to where it was.
+- **No focus trap.** The panel is not modal: the map stays usable beside it, and trapping focus would cut keyboard users off from the map. The add-route dialog *is* modal and should trap focus. Phase 1 doesn't do that yet; it's a to-do.
+- **Moving by keyboard:** apps and groups move through the panel's "Move to" dropdowns. Dragging stays mouse-only.
+
+## 8. Large setups (2026-11-20)
+
+**Decision: zoom, pan, and a Tidy that scales.** This builds on decision 5's view transform.
+
+- **Zoom** runs from 25% to 100%, with Ctrl+wheel, pinch, toolbar − / + buttons, and Ctrl+− / Ctrl+= / Ctrl+0. A **Fit** button (and Ctrl+0) returns to zoom-to-fit.
+- **Pan** by dragging empty map, Space+drag, or the scroll wheel / touchpad. Arrow keys still move the focused card, not the view.
+- **Tidy** picks a column count from the number of routes (`max(4, ceil(sqrt(n × 1.6)))`), keeps the main node at the top centre, lets the world grow as needed, then fits.
+- **Saved:** positions, as before. Zoom and pan are view state and reset to Fit on launch.
+
+**Still open:** line pills overlapping cards when nodes sit close together (a known gap). At small zoom this gets worse. The likely fix is to hide pills below ~50% zoom, since the lines' thickness and dash still carry the information.
+
+## 9. DNS for routed apps (2026-11-24)
+
+**Problem:** on systems using the systemd-resolved stub (`127.0.0.53`), apps send their lookups to resolved, which makes the real query from its own (unmanaged) system service. A tunnelled app's lookups would go out direct, so the ISP sees every domain it visits. Resolved's per-link DNS can't fix this: it picks a server by domain name, not by which app asked.
+
+**Decision: redirect per route.** gated rewrites a routed app's DNS (port 53, TCP and UDP, to the stub or anywhere else) to that route's own DNS server, so lookups travel with the app through its tunnel.
+
+- **Each route has a DNS setting:**
+  - **Tunnel's own** (default): WireGuard `DNS=`, the server OpenVPN pushes, Proton's internal resolver, Tor's `DNSPort`.
+  - **Custom:** an address the user enters.
+  - The Direct route keeps **system DNS** (no rewrite).
+- **No server, no lookups.** A tunnel that provides no DNS server and has no custom one gets its lookups blocked (fail closed), and the panel asks for a server.
+- **Follows the app's actual route.** The rewrite is keyed on the packet's mark, and the mark is whatever route the app is on right now. During a fallback, lookups use the fallback route's DNS. Blocked and held apps get no DNS.
+- **Unrouted apps** follow the policy: no DNS under Block, system DNS under Allow direct.
+- **DNS over HTTPS / TLS** inside apps (e.g. Firefox DoH) is ordinary traffic and is routed with the app.
+
+**Mechanism:** `nat` `output` chain, `meta mark 0x10N th dport 53 dnat to <server>` (IPv4 and IPv6). It runs after the `route` chain that sets the mark. The DNAT gives the packet a non-local destination, so it is re-routed by its mark into the tunnel.
+
+**Consequences:**
+
+- **The local exemption must not swallow DNS.** The spike's marking chain returns early for local destinations (`fib daddr type local return`), which includes the stub. Port 53 has to be marked *before* that return. **To verify in a spike:** DNAT in `output` re-routes by mark, and stub lookups are marked.
+- **`.local` names:** routed apps can't resolve `.local` through resolved any more. Resolution via avahi / `nss-mdns` still works (it's multicast on the LAN, see decision 10).
+- Routed apps bypass resolved's cache. This costs a little latency, and means nothing is shared between routes.
+
+**Rejected:**
+- **Exempt the stub:** a DNS leak on most modern distros. Not acceptable for a privacy tool.
+- **Require no stub:** makes users reconfigure their system to use Gate.
+
+**Model impact:** `Route` gains `dns` (`tunnel` | `custom` | `system`) and `dnsServer` (address or null).
+
+## 10. Local network (LAN) traffic (2026-11-24)
+
+**Problem:** a tunnelled app reaching a local device (printer, NAS, router page, casting) is sent into the tunnel and fails. Treating all private ranges as local would break work VPNs, whose company networks are usually `10.x`.
+
+**Decision: a per-route setting, "Local network: Allow / Block".**
+
+- **Allow** (default): traffic to the local network goes straight to it, outside the tunnel.
+- **Block:** it is dropped. This is the default for **Tor**, so an anonymised app can't probe the LAN. Users can pick it for any route.
+- The Direct route has no setting: it is always local.
+- **"Local" means the networks you're actually on:** the subnets connected to the physical uplink(s) (the `scope link` routes in the main table, excluding tunnel interfaces), plus link-local `169.254.0.0/16` / `fe80::/10` and link-local multicast `224.0.0.0/24` / `ff02::/16` (mDNS, SSDP). It does **not** mean every RFC 1918 range.
+- **Unrouted apps under Block** get no LAN either: Block means nothing leaves.
+
+**Mechanism:** each route's table gets one entry per local subnet: `<subnet> dev <uplink>` (Allow) or `blackhole <subnet>` (Block). Being more specific than the table's `default`, they win. gated watches netlink for address and route changes (switching Wi-Fi networks) and rewrites the entries atomically.
+
+**Consequences:**
+
+- **Overlaps:** longest prefix wins. If a VPN pushes a more specific route inside your LAN subnet, the VPN gets it. On an equal prefix (home `192.168.1.0/24`, office `192.168.1.0/24`), the LAN wins.
+- **Untrusted networks:** on café Wi-Fi, "local" means strangers' devices. Allow only exposes an app to that LAN, never to the internet through it. The hint says so, and Block exists for routes where that matters.
+- **Works with decision 9:** DNS for routed apps goes to the route's server, not the router, whatever this setting is.
+
+**Rejected:**
+- **Always local:** a Tor app could still reach local devices.
+- **Always tunnel:** breaks printing, casting and NAS access for every routed app.
+
+**Model impact:** `Route` gains `lan` (`allow` | `block`).
+
+---
+
+**Validated (2026-11-20):** `spikes/netroute/` exercised decisions 1–3 on the dev machine (15/15 passed): cgroup-based per-app routing, fail closed when a tunnel dies, and pinning of running connections on a route change. Implementation rules are in `spikes/netroute/FINDINGS.md`. The two issues it left open were decided as 9 (DNS) and 10 (LAN).

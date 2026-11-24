@@ -1,0 +1,117 @@
+// Mirrors src-tauri/src/model.rs.
+
+export type RouteType = 'direct' | 'wg' | 'ovpn' | 'proton' | 'tor';
+export type RouteStatus = 'up' | 'connecting' | 'failed' | 'idle';
+export type ErrorKind = 'network' | 'auth' | 'config';
+export type ConnectMode = 'always' | 'demand' | 'manual';
+export type Policy = 'block' | 'direct';
+export type DnsMode = 'tunnel' | 'custom' | 'system';
+export type LanMode = 'allow' | 'block';
+export type AppKind = 'desktop' | 'flatpak' | 'service' | 'cli';
+export type GroupKind = 'category' | 'manual';
+
+export interface Route {
+  id: string;
+  name: string;
+  type: RouteType;
+  status: RouteStatus;
+  server: string;
+  latency: number | null;
+  error: string | null;
+  errorKind: ErrorKind | null;
+  /** Route id, or '' to block traffic while this route is not usable. */
+  fallback: string;
+  connect: ConnectMode;
+  /** Disconnected by the user; sticky until Connect. */
+  userOff: boolean;
+  /** Unix seconds of the next automatic retry. */
+  retryAt: number | null;
+  upSince: number | null;
+  /** Up again, but inside the 10 s window before it takes new connections. */
+  settling: boolean;
+  /** App an on-demand connect was started for; its apps are held meanwhile. */
+  connectingFor: string | null;
+  dns: DnsMode;
+  /** The user's server for custom DNS (kept when switching back to the tunnel's). */
+  dnsServer: string | null;
+  /** The server the tunnel provides (config, built in, or pushed on connect). */
+  tunnelDns: string | null;
+  /** Local network reachable outside the tunnel. */
+  lan: LanMode;
+}
+
+/** Where a route's DNS lookups go; blocked = no server known, so nothing leaks. */
+export type DnsTarget = { kind: 'system' } | { kind: 'server'; server: string } | { kind: 'blocked' };
+
+export interface App {
+  id: string;
+  /** Stable identity from the systemd unit, e.g. org.mozilla.firefox, cli:curl. */
+  appId: string;
+  name: string;
+  kind: AppKind;
+  categories: string[];
+  /** Own assignment: a route id, '' for No route on purpose, null to follow groups. */
+  routeId: string | null;
+  /** Always protected: stays blocked while Gate is paused. */
+  locked: boolean;
+  running: boolean;
+  /** Unix seconds of the last blocked attempt. */
+  triedAt: number | null;
+}
+
+export interface Group {
+  id: string;
+  name: string;
+  kind: GroupKind;
+  categories: string[];
+  appIds: string[];
+  /** Route id, or '' when not assigned. */
+  routeId: string;
+}
+
+export type Dest =
+  | { kind: 'route'; id: string }
+  | { kind: 'direct' }
+  | { kind: 'blocked' }
+  | { kind: 'held' };
+
+export interface Effective {
+  /** Assigned route before fallbacks ('' = unrouted). */
+  routeId: string;
+  /** Group that decided it, or null. */
+  group: string | null;
+  dest: Dest;
+}
+
+export interface Snapshot {
+  on: boolean;
+  policy: Policy;
+  routes: Route[];
+  apps: App[];
+  /** In precedence order. */
+  groups: Group[];
+  effective: Record<string, Effective>;
+  /** Route id → where its DNS lookups go. */
+  dns: Record<string, DnsTarget>;
+  /** Route id → KB/s. */
+  rates: Record<string, number>;
+  /** Route id → KB today. */
+  today: Record<string, number>;
+  flash: boolean;
+  now: number;
+}
+
+export interface Point {
+  x: number;
+  y: number;
+}
+
+export interface Layout {
+  pos: Record<string, Point>;
+  snap: boolean;
+}
+
+export interface Size {
+  w: number;
+  h: number;
+}

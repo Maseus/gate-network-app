@@ -1,0 +1,38 @@
+import { invoke } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import type { ConnectMode, DnsMode, LanMode, Layout, Policy, RouteType, Snapshot } from './types';
+
+export const api = {
+  snapshot: () => invoke<Snapshot>('get_snapshot'),
+  onSnapshot: (cb: (s: Snapshot) => void): Promise<UnlistenFn> =>
+    listen<Snapshot>('gate:snapshot', e => cb(e.payload)),
+
+  setOn: (on: boolean) => invoke<void>('set_on', { on }),
+  setPolicy: (policy: Policy) => invoke<void>('set_policy', { policy }),
+
+  connect: (id: string) => invoke<void>('connect_route', { id }),
+  disconnect: (id: string) => invoke<void>('disconnect_route', { id }),
+  setConnectMode: (id: string, mode: ConnectMode) => invoke<void>('set_connect_mode', { id, mode }),
+  /** server: only needed for custom; null keeps the stored one. */
+  setDns: (id: string, mode: DnsMode, server: string | null) => invoke<void>('set_dns', { id, mode, server }),
+  setLan: (id: string, lan: LanMode) => invoke<void>('set_lan', { id, lan }),
+  addRoute: (kind: RouteType, name: string) => invoke<string>('add_route', { kind, name }),
+  deleteRoute: (id: string) => invoke<void>('delete_route', { id }),
+  renameRoute: (id: string, name: string) => invoke<void>('rename_route', { id, name }),
+  setFallback: (id: string, fallback: string) => invoke<void>('set_fallback', { id, fallback }),
+
+  /** routeId: a route id, '' for No route, or null to reset the app to its group. */
+  moveApp: (appId: string, routeId: string | null) => invoke<void>('move_app', { appId, routeId }),
+  setLocked: (appId: string, locked: boolean) => invoke<void>('set_app_locked', { appId, locked }),
+
+  addGroup: (name: string) => invoke<string>('add_group', { name }),
+  deleteGroup: (id: string) => invoke<void>('delete_group', { id }),
+  renameGroup: (id: string, name: string) => invoke<void>('rename_group', { id, name }),
+  setGroupRoute: (id: string, routeId: string) => invoke<void>('set_group_route', { id, routeId }),
+  setGroupApps: (id: string, appIds: string[]) => invoke<void>('set_group_apps', { id, appIds }),
+  moveGroup: (id: string, index: number) => invoke<void>('move_group', { id, index }),
+
+  loadLayout: () => invoke<Layout | null>('load_layout'),
+  saveLayout: (layout: Layout) => invoke<void>('save_layout', { layout }),
+  resetLayout: () => invoke<void>('reset_layout'),
+};
