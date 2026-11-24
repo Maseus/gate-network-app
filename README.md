@@ -37,6 +37,7 @@ the app:
 
 ```sh
 export GATE_SOCKET=$XDG_RUNTIME_DIR/gated-dev.sock
+export GATE_STATE_DIR=$HOME/.local/state/gate-dev   # settings survive restarts
 cargo run -p gated                                   # in one terminal
 cargo run -q -p gated --bin gatectl status           # routes and apps
 cargo run -q -p gated --bin gatectl watch            # live snapshots
@@ -52,6 +53,7 @@ cargo run -q -p gated --bin gatectl send '{"cmd":"disconnect","id":"r2"}'
 | `crates/gate-core/src/driver.rs` | `Driver` trait, the seam to the OS. `MockDriver` fakes connects (the work VPN is flaky on purpose), throughput, blocked attempts, apps starting and stopping |
 | `crates/gate-core/src/sample.rs` | Sample data |
 | `crates/gate-core/src/service.rs` | One user's running Gate: engine + driver + subscribers; handles protocol commands and the 1 s tick. Used by gated and, for now, in-process by the app |
+| `crates/gate-core/src/state.rs` | What gated saves per user (settings only, versioned) and the atomic, `0600` state file; damaged or newer files are moved aside |
 | `crates/gate-core/src/client.rs` | Blocking client for gated's socket (handshake, request/reply by id, snapshot callback) |
 | `crates/gate-core/src/protocol.rs` | App ↔ gated protocol: length-prefixed JSON frames, handshake, commands, replies, snapshot push |
 | `crates/gated/` | The privileged helper (decision 2): per-user services behind a Unix socket, `SO_PEERCRED` scoping (decision 11). Mock backend for now. Also `gatectl` |

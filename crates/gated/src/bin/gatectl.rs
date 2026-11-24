@@ -9,9 +9,16 @@
 use gate_core::client::{socket_path, Client};
 use gate_core::model::{RouteStatus, Snapshot};
 use gate_core::protocol::{Command, ReplyData};
+use nix::sys::signal::{signal, SigHandler, Signal};
 use std::{env, process, thread};
 
 fn main() {
+    // Rust ignores SIGPIPE, so `gatectl status | head` would panic on a closed
+    // pipe. Like any CLI tool, just exit quietly instead.
+    // SAFETY: runs first, before any other thread exists.
+    unsafe {
+        let _ = signal(Signal::SIGPIPE, SigHandler::SigDfl);
+    }
     let args: Vec<String> = env::args().skip(1).collect();
     let path = socket_path();
     let connect = |on_snap: fn(Snapshot)| {

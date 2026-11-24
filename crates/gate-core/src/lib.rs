@@ -9,6 +9,7 @@ pub mod model;
 pub mod protocol;
 pub mod sample;
 pub mod service;
+pub mod state;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

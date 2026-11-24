@@ -8,18 +8,53 @@
 //! - Handshake deadline, frame size limit (see `protocol`) and a connection cap
 //!   keep one misbehaving local user from exhausting gated.
 
+use gate_core::driver::MockDriver;
 use gate_core::model::Snapshot;
 use gate_core::protocol::{answer_hello, read_frame, write_frame, ClientMsg, Outcome, ServerMsg};
 use gate_core::service::Service;
+use gate_core::state::{Loaded, Store};
 use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
 use std::collections::HashMap;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 pub const MAX_CONNECTIONS: usize = 64;
+
+/// Where gated keeps each user's settings in production (decision 11).
+pub const STATE_DIR: &str = "/var/lib/gate";
+
+/// The state directory: `$GATE_STATE_DIR` if set (dev), else [`STATE_DIR`].
+pub fn state_dir() -> PathBuf {
+    std::env::var_os("GATE_STATE_DIR").map(Into::into).unwrap_or_else(|| STATE_DIR.into())
+}
+
+/// A user's service: their saved settings if any, else the sample (first run).
+/// Mock backend until phase 3.
+pub fn load_service(state_dir: &Path, uid: u32) -> Arc<Service> {
+    let store = Store::for_user(state_dir, uid);
+    let today = gate_core::now() / 86_400;
+    let engine = match store.load() {
+        Loaded::Found(saved) => {
+            eprintln!("gated: uid {uid}: loaded {}", store.path().display());
+            saved.restore(today)
+        }
+        Loaded::Missing => {
+            eprintln!("gated: uid {uid}: no saved state, starting from the sample");
+            gate_core::sample::sample_engine()
+        }
+        Loaded::MovedAside { reason, to } => {
+            eprintln!("gated: uid {uid}: can't use {}: {reason}. Kept it as {}; starting from the sample", store.path().display(), to.display());
+            gate_core::sample::sample_engine()
+        }
+    };
+    let service = Service::with_store(engine, Arc::new(MockDriver), store);
+    service.save();
+    service
+}
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 /// Messages queued per client before a subscriber starts skipping snapshots.
 const QUEUE: usize = 16;
@@ -43,11 +78,21 @@ impl Server {
         Arc::clone(users.entry(uid).or_insert_with(|| (self.make)(uid)))
     }
 
+    fn services(&self) -> Vec<Arc<Service>> {
+        self.users.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect()
+    }
+
     /// Ticks every user's service (call once per second).
     pub fn tick_all(&self) {
-        let services: Vec<Arc<Service>> = self.users.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
-        for s in services {
+        for s in self.services() {
             s.tick();
+        }
+    }
+
+    /// Saves every user's settings (on shutdown).
+    pub fn save_all(&self) {
+        for s in self.services() {
+            s.save();
         }
     }
 

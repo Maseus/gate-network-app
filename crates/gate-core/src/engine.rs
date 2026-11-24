@@ -27,6 +27,8 @@ pub struct Engine {
     pub rates: HashMap<String, f64>,
     pub today: HashMap<String, f64>,
     pub flash: bool,
+    /// The day (Unix days, UTC) that `today` counts.
+    pub today_day: u64,
     /// Routes that went Down since they were last Up: their next success settles first.
     recovering: HashSet<String>,
     next_id: u64,
@@ -97,6 +99,7 @@ impl Engine {
             rates: HashMap::new(),
             today,
             flash: false,
+            today_day: crate::now() / 86_400,
             recovering: HashSet::new(),
             next_id: 1,
         }

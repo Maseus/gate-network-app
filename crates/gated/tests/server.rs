@@ -112,6 +112,39 @@ fn oversized_frame_drops_that_client_only() {
     assert_eq!(snapshot(&client(&path)).apps.len(), 19);
 }
 
+/// Starts a server whose users' state lives in `dir`.
+fn start_with_state(dir: &Path) -> PathBuf {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "gated-test-state-{}-{}.sock",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).unwrap();
+    let dir = dir.to_path_buf();
+    let server = Server::new(move |uid| gated::load_service(&dir, uid));
+    thread::spawn(move || server.serve(listener));
+    path
+}
+
+#[test]
+fn settings_survive_a_gated_restart() {
+    let dir = std::env::temp_dir().join(format!("gated-test-state-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let first = client(&start_with_state(&dir));
+    first.request(Command::RenameRoute { id: "r1".into(), name: "My ISP".into() }).unwrap();
+    first.request(Command::SetPolicy { policy: Policy::Direct }).unwrap();
+    first.close();
+
+    // A second gated with the same state directory, as after a restart.
+    let s = snapshot(&client(&start_with_state(&dir)));
+    assert_eq!(s.routes[0].name, "My ISP");
+    assert_eq!(s.policy, Policy::Direct);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn client_notices_when_the_connection_ends() {
     let path = start();

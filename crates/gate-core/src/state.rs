@@ -1,0 +1,350 @@
+//! What gated remembers per user across restarts (roadmap 2.6), and where.
+//!
+//! Only settings are saved, never live state: on load every route starts
+//! disconnected and the engine's rules reconnect it (Always at once, On demand
+//! when its apps run). A deliberate disconnect stays sticky.
+//!
+//! The file is versioned. Fields added later get `#[serde(default)]`, so older
+//! files keep loading; a file from a *newer* gated is moved aside, never
+//! overwritten.
+
+use crate::engine::{new_route, Engine};
+use crate::model::*;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+/// Bumped when the format changes incompatibly; add a migration when it does.
+pub const STATE_VERSION: u32 = 1;
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedState {
+    pub version: u32,
+    #[serde(default = "yes")]
+    pub on: bool,
+    #[serde(default = "block")]
+    pub policy: Policy,
+    #[serde(default)]
+    pub routes: Vec<RouteConfig>,
+    /// In precedence order.
+    #[serde(default)]
+    pub groups: Vec<Group>,
+    #[serde(default)]
+    pub apps: Vec<AppConfig>,
+    #[serde(default)]
+    pub today: Today,
+}
+
+fn yes() -> bool {
+    true
+}
+fn block() -> Policy {
+    Policy::Block
+}
+
+/// A route's settings, without anything that only describes the current session.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RouteConfig {
+    pub id: String,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: RouteType,
+    pub server: String,
+    #[serde(default)]
+    pub fallback: String,
+    pub connect: ConnectMode,
+    #[serde(default)]
+    pub user_off: bool,
+    pub dns: DnsMode,
+    #[serde(default)]
+    pub dns_server: Option<String>,
+    #[serde(default)]
+    pub tunnel_dns: Option<String>,
+    pub lan: LanMode,
+}
+
+/// An app Gate knows about, with the user's choices for it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AppConfig {
+    pub id: String,
+    pub app_id: String,
+    pub name: String,
+    pub kind: AppKind,
+    #[serde(default)]
+    pub categories: Vec<String>,
+    #[serde(default)]
+    pub route_id: Option<String>,
+    #[serde(default)]
+    pub locked: bool,
+}
+
+/// Data counted today, so a restart doesn't reset "Data today".
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Today {
+    /// Unix days (UTC).
+    pub day: u64,
+    /// Route id → KB.
+    pub kb: HashMap<String, f64>,
+}
+
+impl SavedState {
+    pub fn capture(e: &Engine) -> Self {
+        SavedState {
+            version: STATE_VERSION,
+            on: e.on,
+            policy: e.policy,
+            routes: e
+                .routes
+                .iter()
+                .map(|r| RouteConfig {
+                    id: r.id.clone(),
+                    name: r.name.clone(),
+                    kind: r.kind,
+                    server: r.server.clone(),
+                    fallback: r.fallback.clone(),
+                    connect: r.connect,
+                    user_off: r.user_off,
+                    dns: r.dns,
+                    dns_server: r.dns_server.clone(),
+                    tunnel_dns: r.tunnel_dns.clone(),
+                    lan: r.lan,
+                })
+                .collect(),
+            groups: e.groups.clone(),
+            apps: e
+                .apps
+                .iter()
+                .map(|a| AppConfig {
+                    id: a.id.clone(),
+                    app_id: a.app_id.clone(),
+                    name: a.name.clone(),
+                    kind: a.kind,
+                    categories: a.categories.clone(),
+                    route_id: a.route_id.clone(),
+                    locked: a.locked,
+                })
+                .collect(),
+            today: Today { day: e.today_day, kb: e.today.clone() },
+        }
+    }
+
+    /// Rebuilds an engine. Routes start disconnected; `today` is kept only if
+    /// it's still the same day.
+    pub fn restore(self, today_day: u64) -> Engine {
+        let routes = self
+            .routes
+            .into_iter()
+            .map(|c| {
+                let mut r = new_route(c.id, c.name, c.kind, c.server);
+                r.fallback = c.fallback;
+                r.connect = c.connect;
+                r.user_off = c.user_off;
+                r.dns = c.dns;
+                r.dns_server = c.dns_server;
+                r.tunnel_dns = c.tunnel_dns;
+                r.lan = c.lan;
+                r
+            })
+            .collect();
+        let apps = self
+            .apps
+            .into_iter()
+            .map(|c| App {
+                id: c.id,
+                app_id: c.app_id,
+                name: c.name,
+                kind: c.kind,
+                categories: c.categories,
+                route_id: c.route_id,
+                locked: c.locked,
+                running: false,
+                tried_at: None,
+            })
+            .collect();
+        let today = if self.today.day == today_day { self.today.kb } else { HashMap::new() };
+        let mut e = Engine::new(routes, apps, self.groups, today);
+        e.on = self.on;
+        e.policy = self.policy;
+        e.today_day = today_day;
+        e
+    }
+}
+
+// ---- On disk ------------------------------------------------------------------
+
+/// What [`Store::load`] found.
+#[derive(Debug)]
+pub enum Loaded {
+    /// No saved state yet (first run).
+    Missing,
+    Found(SavedState),
+    /// The file couldn't be used; it was renamed to `to` so nothing is lost.
+    MovedAside { reason: String, to: PathBuf },
+}
+
+/// One user's state file: `<dir>/<uid>/state.json`.
+pub struct Store {
+    path: PathBuf,
+}
+
+impl Store {
+    pub fn for_user(dir: &Path, uid: u32) -> Self {
+        Store { path: dir.join(uid.to_string()).join("state.json") }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn load(&self) -> Loaded {
+        let text = match fs::read_to_string(&self.path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Loaded::Missing,
+            Err(e) => return self.move_aside(format!("can't read it: {e}")),
+        };
+        // Check the version first, so a newer format isn't misread as a broken one.
+        let value = match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(v) => v,
+            Err(e) => return self.move_aside(format!("it's damaged: {e}")),
+        };
+        match value.get("version").and_then(|v| v.as_u64()) {
+            Some(v) if v > u64::from(STATE_VERSION) => {
+                return self.move_aside(format!("it was written by a newer Gate (format {v}, this one reads {STATE_VERSION})"))
+            }
+            None => return self.move_aside("it isn't a Gate state file".into()),
+            _ => {}
+        }
+        match serde_json::from_str(&text) {
+            Ok(s) => Loaded::Found(s),
+            Err(e) => self.move_aside(format!("it's damaged: {e}")),
+        }
+    }
+
+    fn move_aside(&self, reason: String) -> Loaded {
+        let to = self.path.with_extension(format!("json.bad-{}", crate::now()));
+        match fs::rename(&self.path, &to) {
+            Ok(()) => Loaded::MovedAside { reason, to },
+            // If it can't even be moved, saving over it would fail too; report it.
+            Err(e) => Loaded::MovedAside { reason: format!("{reason}; also couldn't move it: {e}"), to: self.path.clone() },
+        }
+    }
+
+    /// Writes atomically: temp file, fsync, rename, fsync the directory. A
+    /// crash leaves either the old file or the new one, never a mix.
+    pub fn save(&self, state: &SavedState) -> io::Result<()> {
+        let dir = self.path.parent().expect("state path has a parent");
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        let json = serde_json::to_vec_pretty(state).map_err(io::Error::other)?;
+        let tmp = self.path.with_extension("json.tmp");
+        {
+            let mut f = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+            f.write_all(&json)?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp, &self.path)?;
+        File::open(dir)?.sync_all()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sample::sample_engine;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("gate-state-test-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn capture_restore_round_trip() {
+        let e = sample_engine();
+        let saved = SavedState::capture(&e);
+        let json = serde_json::to_string(&saved).unwrap();
+        let back: SavedState = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, saved);
+        let restored = back.clone().restore(e.today_day);
+        assert_eq!(SavedState::capture(&restored), saved);
+    }
+
+    #[test]
+    fn live_state_is_not_kept_but_choices_are() {
+        let mut e = sample_engine();
+        e.user_disconnect("r2").unwrap();
+        e.move_app("a3", Some("r3"), 1).unwrap();
+        e.on = false;
+        let r = SavedState::capture(&e).restore(e.today_day);
+        assert!(r.routes.iter().all(|r| r.status == RouteStatus::Idle && r.latency.is_none() && r.error.is_none()));
+        assert!(r.route("r2").unwrap().user_off, "a deliberate disconnect stays sticky");
+        assert_eq!(r.apps.iter().find(|a| a.id == "a3").unwrap().route_id.as_deref(), Some("r3"));
+        assert!(!r.on);
+        assert!(r.apps.iter().all(|a| !a.running));
+    }
+
+    #[test]
+    fn data_today_resets_on_a_new_day() {
+        let e = sample_engine();
+        let saved = SavedState::capture(&e);
+        assert!(!saved.clone().restore(e.today_day).today.is_empty());
+        assert!(saved.restore(e.today_day + 1).today.is_empty());
+    }
+
+    #[test]
+    fn older_files_with_missing_fields_still_load() {
+        let minimal = r#"{"version":1,"routes":[{"id":"r1","name":"Home","type":"wg","server":"wg0.conf",
+            "connect":"always","dns":"tunnel","lan":"allow","someFutureField":42}]}"#;
+        let s: SavedState = serde_json::from_str(minimal).unwrap();
+        assert!(s.on);
+        assert_eq!(s.policy, Policy::Block);
+        assert_eq!(s.routes[0].fallback, "");
+    }
+
+    #[test]
+    fn save_and_load_with_private_permissions() {
+        let dir = temp_dir("save");
+        let store = Store::for_user(&dir, 1000);
+        assert!(matches!(store.load(), Loaded::Missing));
+        let saved = SavedState::capture(&sample_engine());
+        store.save(&saved).unwrap();
+        match store.load() {
+            Loaded::Found(s) => assert_eq!(s, saved),
+            other => panic!("{other:?}"),
+        }
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(store.path()), 0o600);
+        assert_eq!(mode(store.path().parent().unwrap()), 0o700);
+        assert!(!store.path().with_extension("json.tmp").exists(), "temp file renamed away");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn damaged_or_newer_files_are_moved_aside_not_overwritten() {
+        for (name, content, why) in [
+            ("damaged", r#"{"version":1,"routes":[{"#, "damaged"),
+            ("newer", r#"{"version":99,"wholeNewFormat":true}"#, "newer Gate"),
+            ("foreign", r#"[1,2,3]"#, "isn't a Gate state file"),
+        ] {
+            let dir = temp_dir(name);
+            let store = Store::for_user(&dir, 1000);
+            fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+            fs::write(store.path(), content).unwrap();
+            match store.load() {
+                Loaded::MovedAside { reason, to } => {
+                    assert!(reason.contains(why), "{name}: {reason}");
+                    assert_eq!(fs::read_to_string(&to).unwrap(), content, "original kept intact");
+                    assert!(!store.path().exists());
+                }
+                other => panic!("{name}: {other:?}"),
+            }
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+}

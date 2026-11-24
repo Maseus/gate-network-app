@@ -7,6 +7,8 @@ use crate::engine::Engine;
 use crate::model::*;
 use crate::now;
 use crate::protocol::{Command, ReplyData};
+use crate::state::{SavedState, Store};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 
@@ -17,11 +19,42 @@ pub struct Service {
     engine: Mutex<Engine>,
     driver: Arc<dyn Driver>,
     subscribers: Mutex<Vec<Subscriber>>,
+    /// Where this user's settings are saved; `None` for the in-process mock.
+    store: Option<Store>,
+    ticks: AtomicU64,
 }
+
+/// The ticking counters ("data today") are saved this often, in ticks (seconds).
+const SAVE_EVERY_TICKS: u64 = 60;
 
 impl Service {
     pub fn new(engine: Engine, driver: Arc<dyn Driver>) -> Arc<Self> {
-        Arc::new(Service { engine: Mutex::new(engine), driver, subscribers: Mutex::new(Vec::new()) })
+        Self::build(engine, driver, None)
+    }
+
+    /// A service that saves its settings to `store` after every change.
+    pub fn with_store(engine: Engine, driver: Arc<dyn Driver>, store: Store) -> Arc<Self> {
+        Self::build(engine, driver, Some(store))
+    }
+
+    fn build(engine: Engine, driver: Arc<dyn Driver>, store: Option<Store>) -> Arc<Self> {
+        Arc::new(Service {
+            engine: Mutex::new(engine),
+            driver,
+            subscribers: Mutex::new(Vec::new()),
+            store,
+            ticks: AtomicU64::new(0),
+        })
+    }
+
+    /// Saves the current settings, if this service has a store. A failure is
+    /// logged, not fatal: the change still applies for this session.
+    pub fn save(&self) {
+        let Some(store) = &self.store else { return };
+        let state = SavedState::capture(&self.engine());
+        if let Err(e) = store.save(&state) {
+            eprintln!("gate: couldn't save {}: {e}", store.path().display());
+        }
     }
 
     fn engine(&self) -> MutexGuard<'_, Engine> {
@@ -62,6 +95,15 @@ impl Service {
 
     /// Carries out one command from the UI.
     pub fn handle(self: &Arc<Self>, cmd: Command) -> Result<ReplyData, String> {
+        let changes = !matches!(cmd, Command::GetSnapshot);
+        let out = self.apply(cmd);
+        if changes && out.is_ok() {
+            self.save();
+        }
+        out
+    }
+
+    fn apply(self: &Arc<Self>, cmd: Command) -> Result<ReplyData, String> {
         use Command::*;
         let none = |r: Result<(), String>| r.map(|()| ReplyData::None);
         match cmd {
@@ -130,6 +172,10 @@ impl Service {
             let mut e = self.engine();
             let t = now();
             e.flash = false;
+            if t / 86_400 != e.today_day {
+                e.today.clear();
+                e.today_day = t / 86_400;
+            }
 
             for (id, running) in self.driver.app_changes(&e.apps) {
                 if let Some(a) = e.apps.iter_mut().find(|a| a.id == id) {
@@ -167,6 +213,9 @@ impl Service {
             self.spawn_connect(r);
         }
         self.publish();
+        if self.ticks.fetch_add(1, Ordering::Relaxed) % SAVE_EVERY_TICKS == SAVE_EVERY_TICKS - 1 {
+            self.save();
+        }
     }
 }
 
@@ -266,6 +315,21 @@ mod tests {
         s.publish();
         s.publish();
         assert_eq!(seen.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn changes_are_saved_and_survive_a_restart() {
+        use crate::state::{Loaded, Store};
+        let dir = std::env::temp_dir().join(format!("gate-service-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = Service::with_store(crate::sample::sample_engine(), Arc::new(InstantDriver), Store::for_user(&dir, 1));
+        s.handle(Command::RenameRoute { id: "r1".into(), name: "ISP".into() }).unwrap();
+        assert!(s.handle(Command::DeleteGroup { id: "nope".into() }).is_err());
+
+        let Loaded::Found(saved) = Store::for_user(&dir, 1).load() else { panic!("not saved") };
+        let again = Service::new(saved.restore(crate::now() / 86_400), Arc::new(InstantDriver));
+        assert_eq!(again.snapshot().routes[0].name, "ISP");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
