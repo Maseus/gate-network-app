@@ -1,7 +1,11 @@
-//! The Gate app's backend. For now it runs Gate's service in-process against
-//! the mock (roadmap 2.5 swaps in a client for gated). Every UI action becomes
-//! a protocol `Command`, so both paths behave the same.
+//! The Gate app's backend. By default the app is a client of gated (roadmap
+//! 2.5); `GATE_MOCK=1` runs the mock in-process instead, for UI work without
+//! gated. Every UI action becomes a protocol `Command` either way.
 
+mod backend;
+
+use backend::{Backend, Local, Remote, ServiceStatus, SNAPSHOT_EVENT};
+use gate_core::client::socket_path;
 use gate_core::driver::MockDriver;
 use gate_core::model::*;
 use gate_core::protocol::{Command, ReplyData};
@@ -12,16 +16,20 @@ use std::time::Duration;
 use std::{fs, thread};
 use tauri::{AppHandle, Emitter, Manager, State};
 
-const SNAPSHOT_EVENT: &str = "gate:snapshot";
+type GateState<'a> = State<'a, Arc<dyn Backend>>;
 
-type GateState<'a> = State<'a, Arc<Service>>;
-
-fn run(gate: &Arc<Service>, cmd: Command) -> Result<(), String> {
-    gate.handle(cmd).map(|_| ())
+/// Sends a command on the blocking pool, so a slow gated never freezes the window.
+async fn call(gate: &Arc<dyn Backend>, cmd: Command) -> Result<ReplyData, String> {
+    let backend = Arc::clone(gate);
+    tauri::async_runtime::spawn_blocking(move || backend.request(cmd)).await.map_err(|e| e.to_string())?
 }
 
-fn run_id(gate: &Arc<Service>, cmd: Command) -> Result<String, String> {
-    match gate.handle(cmd)? {
+async fn run(gate: &Arc<dyn Backend>, cmd: Command) -> Result<(), String> {
+    call(gate, cmd).await.map(|_| ())
+}
+
+async fn run_id(gate: &Arc<dyn Backend>, cmd: Command) -> Result<String, String> {
+    match call(gate, cmd).await? {
         ReplyData::Id(id) => Ok(id),
         other => Err(format!("unexpected reply {other:?}")),
     }
@@ -29,106 +37,112 @@ fn run_id(gate: &Arc<Service>, cmd: Command) -> Result<String, String> {
 
 // ---- Commands -------------------------------------------------------------
 
+/// The latest snapshot, or null while the service hasn't sent one.
 #[tauri::command]
-fn get_snapshot(gate: GateState<'_>) -> Snapshot {
+fn get_snapshot(gate: GateState<'_>) -> Option<Snapshot> {
     gate.snapshot()
 }
 
 #[tauri::command]
-fn set_on(on: bool, gate: GateState<'_>) -> Result<(), String> {
-    run(&gate, Command::SetOn { on })
+fn get_service_status(gate: GateState<'_>) -> ServiceStatus {
+    gate.status()
 }
 
 #[tauri::command]
-fn set_policy(policy: Policy, gate: GateState<'_>) -> Result<(), String> {
-    run(&gate, Command::SetPolicy { policy })
+async fn set_on(on: bool, gate: GateState<'_>) -> Result<(), String> {
+    run(&gate, Command::SetOn { on }).await
 }
 
 #[tauri::command]
-fn connect_route(id: String, gate: GateState<'_>) -> Result<(), String> {
-    run(&gate, Command::Connect { id })
+async fn set_policy(policy: Policy, gate: GateState<'_>) -> Result<(), String> {
+    run(&gate, Command::SetPolicy { policy }).await
 }
 
 #[tauri::command]
-fn disconnect_route(id: String, gate: GateState<'_>) -> Result<(), String> {
-    run(&gate, Command::Disconnect { id })
+async fn connect_route(id: String, gate: GateState<'_>) -> Result<(), String> {
+    run(&gate, Command::Connect { id }).await
 }
 
 #[tauri::command]
-fn set_connect_mode(id: String, mode: ConnectMode, gate: GateState<'_>) -> Result<(), String> {
-    run(&gate, Command::SetConnectMode { id, mode })
+async fn disconnect_route(id: String, gate: GateState<'_>) -> Result<(), String> {
+    run(&gate, Command::Disconnect { id }).await
+}
+
+#[tauri::command]
+async fn set_connect_mode(id: String, mode: ConnectMode, gate: GateState<'_>) -> Result<(), String> {
+    run(&gate, Command::SetConnectMode { id, mode }).await
 }
 
 /// `server` is only needed for `custom`; switching back to `tunnel` keeps it for later.
 #[tauri::command]
-fn set_dns(id: String, mode: DnsMode, server: Option<String>, gate: GateState<'_>) -> Result<(), String> {
-    run(&gate, Command::SetDns { id, mode, server })
+async fn set_dns(id: String, mode: DnsMode, server: Option<String>, gate: GateState<'_>) -> Result<(), String> {
+    run(&gate, Command::SetDns { id, mode, server }).await
 }
 
 #[tauri::command]
-fn set_lan(id: String, lan: LanMode, gate: GateState<'_>) -> Result<(), String> {
-    run(&gate, Command::SetLan { id, lan })
+async fn set_lan(id: String, lan: LanMode, gate: GateState<'_>) -> Result<(), String> {
+    run(&gate, Command::SetLan { id, lan }).await
 }
 
 #[tauri::command]
-fn add_route(kind: RouteType, name: String, gate: GateState<'_>) -> Result<String, String> {
-    run_id(&gate, Command::AddRoute { kind, name })
+async fn add_route(kind: RouteType, name: String, gate: GateState<'_>) -> Result<String, String> {
+    run_id(&gate, Command::AddRoute { kind, name }).await
 }
 
 #[tauri::command]
-fn delete_route(id: String, gate: GateState<'_>) -> Result<(), String> {
-    run(&gate, Command::DeleteRoute { id })
+async fn delete_route(id: String, gate: GateState<'_>) -> Result<(), String> {
+    run(&gate, Command::DeleteRoute { id }).await
 }
 
 #[tauri::command]
-fn rename_route(id: String, name: String, gate: GateState<'_>) -> Result<(), String> {
-    run(&gate, Command::RenameRoute { id, name })
+async fn rename_route(id: String, name: String, gate: GateState<'_>) -> Result<(), String> {
+    run(&gate, Command::RenameRoute { id, name }).await
 }
 
 #[tauri::command]
-fn set_fallback(id: String, fallback: String, gate: GateState<'_>) -> Result<(), String> {
-    run(&gate, Command::SetFallback { id, fallback })
+async fn set_fallback(id: String, fallback: String, gate: GateState<'_>) -> Result<(), String> {
+    run(&gate, Command::SetFallback { id, fallback }).await
 }
 
 /// `route_id`: a route id, `""` for No route, or null to reset the app to its group.
 #[tauri::command]
-fn move_app(app_id: String, route_id: Option<String>, gate: GateState<'_>) -> Result<(), String> {
-    run(&gate, Command::MoveApp { app_id, route_id })
+async fn move_app(app_id: String, route_id: Option<String>, gate: GateState<'_>) -> Result<(), String> {
+    run(&gate, Command::MoveApp { app_id, route_id }).await
 }
 
 #[tauri::command]
-fn set_app_locked(app_id: String, locked: bool, gate: GateState<'_>) -> Result<(), String> {
-    run(&gate, Command::SetLocked { app_id, locked })
+async fn set_app_locked(app_id: String, locked: bool, gate: GateState<'_>) -> Result<(), String> {
+    run(&gate, Command::SetLocked { app_id, locked }).await
 }
 
 #[tauri::command]
-fn add_group(name: String, gate: GateState<'_>) -> Result<String, String> {
-    run_id(&gate, Command::AddGroup { name })
+async fn add_group(name: String, gate: GateState<'_>) -> Result<String, String> {
+    run_id(&gate, Command::AddGroup { name }).await
 }
 
 #[tauri::command]
-fn delete_group(id: String, gate: GateState<'_>) -> Result<(), String> {
-    run(&gate, Command::DeleteGroup { id })
+async fn delete_group(id: String, gate: GateState<'_>) -> Result<(), String> {
+    run(&gate, Command::DeleteGroup { id }).await
 }
 
 #[tauri::command]
-fn rename_group(id: String, name: String, gate: GateState<'_>) -> Result<(), String> {
-    run(&gate, Command::RenameGroup { id, name })
+async fn rename_group(id: String, name: String, gate: GateState<'_>) -> Result<(), String> {
+    run(&gate, Command::RenameGroup { id, name }).await
 }
 
 #[tauri::command]
-fn set_group_route(id: String, route_id: String, gate: GateState<'_>) -> Result<(), String> {
-    run(&gate, Command::SetGroupRoute { id, route_id })
+async fn set_group_route(id: String, route_id: String, gate: GateState<'_>) -> Result<(), String> {
+    run(&gate, Command::SetGroupRoute { id, route_id }).await
 }
 
 #[tauri::command]
-fn set_group_apps(id: String, app_ids: Vec<String>, gate: GateState<'_>) -> Result<(), String> {
-    run(&gate, Command::SetGroupApps { id, app_ids })
+async fn set_group_apps(id: String, app_ids: Vec<String>, gate: GateState<'_>) -> Result<(), String> {
+    run(&gate, Command::SetGroupApps { id, app_ids }).await
 }
 
 #[tauri::command]
-fn move_group(id: String, index: usize, gate: GateState<'_>) -> Result<(), String> {
-    run(&gate, Command::MoveGroup { id, index })
+async fn move_group(id: String, index: usize, gate: GateState<'_>) -> Result<(), String> {
+    run(&gate, Command::MoveGroup { id, index }).await
 }
 
 // ---- Layout (saved in the app's config dir) -------------------------------
@@ -166,26 +180,37 @@ fn reset_layout(app: AppHandle) -> Result<(), String> {
     }
 }
 
+/// `GATE_MOCK=1` (or `true`) runs the built-in mock instead of connecting to gated.
+fn mock_mode() -> bool {
+    std::env::var("GATE_MOCK").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run_app() {
-    let gate = Service::new(sample_engine(), Arc::new(MockDriver));
-
     tauri::Builder::default()
-        .manage(Arc::clone(&gate))
-        .setup(move |app| {
+        .setup(|app| {
             let handle = app.handle().clone();
-            gate.subscribe(Box::new(move |snap| {
-                let _ = handle.emit(SNAPSHOT_EVENT, snap);
-                true
-            }));
-            thread::spawn(move || loop {
-                thread::sleep(Duration::from_secs(1));
-                gate.tick();
-            });
+            let backend: Arc<dyn Backend> = if mock_mode() {
+                let service = Service::new(sample_engine(), Arc::new(MockDriver));
+                service.subscribe(Box::new(move |snap| {
+                    let _ = handle.emit(SNAPSHOT_EVENT, snap);
+                    true
+                }));
+                let ticker = Arc::clone(&service);
+                thread::spawn(move || loop {
+                    thread::sleep(Duration::from_secs(1));
+                    ticker.tick();
+                });
+                Arc::new(Local(service))
+            } else {
+                Remote::start(socket_path(), handle)
+            };
+            app.manage(backend);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
+            get_service_status,
             set_on,
             set_policy,
             connect_route,

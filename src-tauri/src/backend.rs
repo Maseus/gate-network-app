@@ -1,0 +1,159 @@
+//! Where the app's commands go: to gated over its socket (the default), or to
+//! an in-process mock service (`GATE_MOCK=1`, for UI work without gated).
+
+use gate_core::client::Client;
+use gate_core::model::Snapshot;
+use gate_core::protocol::{Command, ReplyData};
+use gate_core::service::Service;
+use serde::Serialize;
+use std::io;
+use std::path::PathBuf;
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+use tauri::{AppHandle, Emitter};
+
+pub const SNAPSHOT_EVENT: &str = "gate:snapshot";
+pub const SERVICE_EVENT: &str = "gate:service";
+
+/// Whether the app is talking to Gate's service, shown by the UI.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceStatus {
+    /// `"gated"` or `"mock"`.
+    pub mode: &'static str,
+    pub connected: bool,
+    /// The server's name when connected; why not, otherwise.
+    pub detail: Option<String>,
+    pub socket: Option<String>,
+}
+
+pub trait Backend: Send + Sync {
+    /// Blocks until gated answers, so call it off the UI thread.
+    fn request(&self, cmd: Command) -> Result<ReplyData, String>;
+    /// The latest snapshot, if there is one.
+    fn snapshot(&self) -> Option<Snapshot>;
+    fn status(&self) -> ServiceStatus;
+}
+
+// ---- In-process mock ------------------------------------------------------
+
+pub struct Local(pub Arc<Service>);
+
+impl Backend for Local {
+    fn request(&self, cmd: Command) -> Result<ReplyData, String> {
+        self.0.handle(cmd)
+    }
+    fn snapshot(&self) -> Option<Snapshot> {
+        Some(self.0.snapshot())
+    }
+    fn status(&self) -> ServiceStatus {
+        ServiceStatus { mode: "mock", connected: true, detail: Some("built-in mock".into()), socket: None }
+    }
+}
+
+// ---- gated over its socket ------------------------------------------------
+
+const RETRY: Duration = Duration::from_secs(1);
+/// After gated refused us (e.g. a version mismatch), retrying fast won't help.
+const RETRY_REFUSED: Duration = Duration::from_secs(5);
+const NOT_RUNNING: &str = "The Gate service isn't running";
+
+pub struct Remote {
+    path: PathBuf,
+    client: Mutex<Option<Arc<Client>>>,
+    last: Mutex<Option<Snapshot>>,
+    status: Mutex<ServiceStatus>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Remote {
+    /// Starts connecting in the background; keeps reconnecting for the app's lifetime.
+    pub fn start(path: PathBuf, app: AppHandle) -> Arc<Self> {
+        let me = Arc::new(Remote {
+            status: Mutex::new(ServiceStatus {
+                mode: "gated",
+                connected: false,
+                detail: Some("Connecting…".into()),
+                socket: Some(path.display().to_string()),
+            }),
+            path,
+            client: Mutex::new(None),
+            last: Mutex::new(None),
+        });
+        let runner = Arc::clone(&me);
+        thread::spawn(move || runner.run(app));
+        me
+    }
+
+    fn set_status(&self, app: &AppHandle, connected: bool, detail: String) {
+        let next = ServiceStatus { connected, detail: Some(detail), ..lock(&self.status).clone() };
+        let mut cur = lock(&self.status);
+        if *cur != next {
+            *cur = next.clone();
+            drop(cur);
+            let _ = app.emit(SERVICE_EVENT, next);
+        }
+    }
+
+    fn run(self: Arc<Self>, app: AppHandle) {
+        loop {
+            let (closed_tx, closed_rx) = mpsc::channel::<()>();
+            let (me, emit) = (Arc::clone(&self), app.clone());
+            let on_snapshot = move |s: Snapshot| {
+                *lock(&me.last) = Some(s.clone());
+                let _ = emit.emit(SNAPSHOT_EVENT, s);
+            };
+            let on_close = move || {
+                let _ = closed_tx.send(());
+            };
+            match Client::connect(&self.path, "gate-app", on_snapshot, on_close) {
+                Ok(client) => {
+                    let client = Arc::new(client);
+                    let server = client.server.clone();
+                    if client.subscribe().is_ok() {
+                        *lock(&self.client) = Some(client);
+                        self.set_status(&app, true, server);
+                    }
+                    let _ = closed_rx.recv(); // until the connection ends
+                    *lock(&self.client) = None;
+                    self.set_status(&app, false, "Lost the connection. Reconnecting…".into());
+                    thread::sleep(RETRY);
+                }
+                Err(e) => {
+                    let refused = e.kind() == io::ErrorKind::ConnectionRefused && e.raw_os_error().is_none();
+                    self.set_status(&app, false, self.describe(&e));
+                    thread::sleep(if refused { RETRY_REFUSED } else { RETRY });
+                }
+            }
+        }
+    }
+
+    fn describe(&self, e: &io::Error) -> String {
+        let path = self.path.display();
+        match e.kind() {
+            // gated refused the handshake: its reason is meant for people.
+            io::ErrorKind::ConnectionRefused if e.raw_os_error().is_none() => e.to_string(),
+            io::ErrorKind::NotFound => format!("{NOT_RUNNING} (no socket at {path})"),
+            io::ErrorKind::ConnectionRefused => format!("{NOT_RUNNING} (nothing is listening on {path})"),
+            io::ErrorKind::PermissionDenied => format!("No permission to use {path}"),
+            _ => format!("Can't reach the Gate service at {path}: {e}"),
+        }
+    }
+}
+
+impl Backend for Remote {
+    fn request(&self, cmd: Command) -> Result<ReplyData, String> {
+        let client = lock(&self.client).clone().ok_or_else(|| NOT_RUNNING.to_string())?;
+        client.request(cmd)
+    }
+    fn snapshot(&self) -> Option<Snapshot> {
+        lock(&self.last).clone()
+    }
+    fn status(&self) -> ServiceStatus {
+        lock(&self.status).clone()
+    }
+}

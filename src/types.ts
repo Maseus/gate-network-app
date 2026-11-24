@@ -101,6 +101,15 @@ export interface Snapshot {
   now: number;
 }
 
+/** Whether the app is talking to Gate's service (src-tauri/src/backend.rs). */
+export interface ServiceStatus {
+  mode: 'gated' | 'mock';
+  connected: boolean;
+  /** The server's name when connected; why not, otherwise. */
+  detail: string | null;
+  socket: string | null;
+}
+
 export interface Point {
   x: number;
   y: number;

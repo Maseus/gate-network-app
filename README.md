@@ -22,14 +22,18 @@ npm install
 ## Run
 
 ```sh
-npm run tauri dev        # app with hot reload
+npm run tauri dev        # app with hot reload; connects to gated (below)
+GATE_MOCK=1 npm run tauri dev   # app on its built-in mock, no gated needed
 npm run typecheck        # frontend types
 cargo test --workspace   # engine, protocol and gated tests
 npm run tauri build      # .deb / .rpm / AppImage
 ```
 
-`gated`, the privileged helper, serves a mocked Gate for now. In development,
-run it as yourself on a socket in your runtime directory (no sudo):
+The app is a client of `gated`, the privileged helper, which serves a mocked
+Gate for now. Until `gated` is reachable the window shows "Gate service isn't
+running" and keeps retrying. In development, run `gated` as yourself on a
+socket in your runtime directory (no sudo), with the same `GATE_SOCKET` for
+the app:
 
 ```sh
 export GATE_SOCKET=$XDG_RUNTIME_DIR/gated-dev.sock
@@ -51,7 +55,9 @@ cargo run -q -p gated --bin gatectl send '{"cmd":"disconnect","id":"r2"}'
 | `crates/gate-core/src/client.rs` | Blocking client for gated's socket (handshake, request/reply by id, snapshot callback) |
 | `crates/gate-core/src/protocol.rs` | App ↔ gated protocol: length-prefixed JSON frames, handshake, commands, replies, snapshot push |
 | `crates/gated/` | The privileged helper (decision 2): per-user services behind a Unix socket, `SO_PEERCRED` scoping (decision 11). Mock backend for now. Also `gatectl` |
-| `src-tauri/src/lib.rs` | Tauri commands (each becomes a protocol command), the in-process service, layout file |
+| `src-tauri/src/lib.rs` | Tauri commands (each becomes a protocol command, sent off the UI thread), layout file |
+| `src-tauri/src/backend.rs` | Where commands go: gated over its socket (reconnects on its own), or the in-process mock (`GATE_MOCK=1`) |
+| `src/components/ServiceDown.tsx` | Shown until the app has heard from gated |
 | `src/App.tsx` | Status bar, toolbar, UI state, layout persistence |
 | `src/components/RouteMap.tsx` | The map: zoom/pan view, nodes, lines, pills, dragging, app and group drag and drop |
 | `src/components/DetailPanel.tsx` | Route / Blocked detail panel: Connect setting, fallback, groups, per-app route and lock |

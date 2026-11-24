@@ -1,14 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api';
-import type { Point, RouteType, Size, Snapshot } from './types';
+import type { Point, RouteType, ServiceStatus, Size, Snapshot } from './types';
 import { defaultPositions, fmtRate, freeSpot, plural, tidyPositions } from './logic';
 import { RouteMap } from './components/RouteMap';
 import { DetailPanel } from './components/DetailPanel';
 import { AddRouteDialog } from './components/AddRouteDialog';
 import { GroupsDialog } from './components/GroupsDialog';
+import { ServiceDown } from './components/ServiceDown';
 
 export function App() {
   const [snap, setSnap] = useState<Snapshot | null>(null);
+  const [service, setService] = useState<ServiceStatus | null>(null);
   const [size, setSize] = useState<Size | null>(null);
   const [pos, setPos] = useState<Record<string, Point> | null>(null);
   const [savedPos, setSavedPos] = useState<Record<string, Point> | null | undefined>(undefined);
@@ -32,18 +34,23 @@ export function App() {
   const call = useCallback((p: Promise<unknown>) => { p.catch(fail); }, [fail]);
 
   // Backend state: initial snapshot, then a push on every change and every tick.
+  // Plus whether the Gate service is reachable at all.
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
+    const unlisten: (() => void)[] = [];
     let cancelled = false;
-    api.onSnapshot(setSnap).then(u => { if (cancelled) u(); else unlisten = u; });
-    api.snapshot().then(setSnap).catch(fail);
+    const keep = (u: () => void) => { if (cancelled) u(); else unlisten.push(u); };
+    api.onSnapshot(setSnap).then(keep);
+    api.onServiceStatus(setService).then(keep);
+    // A pushed snapshot may already have arrived; never replace it with null.
+    api.snapshot().then(s => { if (s) setSnap(cur => cur ?? s); }).catch(fail);
+    api.serviceStatus().then(s => setService(cur => cur ?? s)).catch(fail);
     api.loadLayout()
       .then(l => {
         setSavedPos(l ? l.pos : null);
         if (l) setSnapGrid(l.snap);
       })
       .catch(() => setSavedPos(null));
-    return () => { cancelled = true; unlisten?.(); };
+    return () => { cancelled = true; unlisten.forEach(u => u()); };
   }, [fail]);
 
   // Positions are placed once both the map size and the saved layout are known.
@@ -92,7 +99,8 @@ export function App() {
 
   const onMapSize = useCallback((s: Size) => setSize(prev => (prev && prev.w === s.w && prev.h === s.h ? prev : s)), []);
 
-  if (!snap) return <div className="window" />;
+  const offline = !!service && !service.connected;
+  if (!snap) return <div className="window">{offline && <ServiceDown status={service} />}</div>;
 
   const routes = snap.routes;
   const direct = snap.policy === 'direct';
@@ -180,6 +188,7 @@ export function App() {
         <button
           type="button"
           className="switch"
+          disabled={offline}
           aria-label="Gate on or off"
           aria-pressed={snap.on}
           onClick={() => call(api.setOn(!snap.on))}
@@ -198,7 +207,7 @@ export function App() {
             {snap.on ? fmtRate(total) : '—'}
           </div>
         </div>
-        <button type="button" className="btn-add" onClick={() => setAdding(true)}>
+        <button type="button" className="btn-add" disabled={offline} onClick={() => setAdding(true)}>
           <span className="btn-add-plus" aria-hidden="true">+</span>Add route
         </button>
       </header>
@@ -235,7 +244,14 @@ export function App() {
         </div>
       </div>
 
-      <div className="map-wrap">
+      {offline && (
+        <div className="offline-banner" role="status">
+          <span className="status-dot pulse" aria-hidden="true" />
+          <span className="ellipsis">{service.detail ?? 'Lost the connection to the Gate service'}</span>
+          <span className="offline-note">Showing the last known state. Changes are paused until it's back.</span>
+        </div>
+      )}
+      <div className={'map-wrap' + (offline ? ' offline' : '')} aria-disabled={offline || undefined}>
         <RouteMap
           snap={snap}
           pos={shown}

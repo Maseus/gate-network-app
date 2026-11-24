@@ -1,11 +1,15 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import type { ConnectMode, DnsMode, LanMode, Layout, Policy, RouteType, Snapshot } from './types';
+import type { ConnectMode, DnsMode, LanMode, Layout, Policy, RouteType, ServiceStatus, Snapshot } from './types';
 
 export const api = {
-  snapshot: () => invoke<Snapshot>('get_snapshot'),
+  /** null until the service has sent a first snapshot. */
+  snapshot: () => invoke<Snapshot | null>('get_snapshot'),
   onSnapshot: (cb: (s: Snapshot) => void): Promise<UnlistenFn> =>
     listen<Snapshot>('gate:snapshot', e => cb(e.payload)),
+  serviceStatus: () => invoke<ServiceStatus>('get_service_status'),
+  onServiceStatus: (cb: (s: ServiceStatus) => void): Promise<UnlistenFn> =>
+    listen<ServiceStatus>('gate:service', e => cb(e.payload)),
 
   setOn: (on: boolean) => invoke<void>('set_on', { on }),
   setPolicy: (policy: Policy) => invoke<void>('set_policy', { policy }),

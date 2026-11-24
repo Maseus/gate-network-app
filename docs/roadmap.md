@@ -22,7 +22,7 @@ Goal: the privileged helper exists, runs the engine, and the UI talks to it. Sti
 - [x] **2.2 IPC protocol.** Request/response messages plus a snapshot stream, as length-prefixed JSON over a Unix socket, with a protocol version in the handshake. *Verify:* round-trip unit tests for every message.
 - [x] ◆ **2.3 Decide: who may talk to `gated`.** Decided (#11): any local user, scoped to their own state by `SO_PEERCRED`; configs sent as contents.
 - [x] **2.4 `gated` serves the mock.** Move `MockDriver`, the ticker and the sample data into `gated`. It listens on the socket and applies 2.3. *Verify:* run it as your user on a dev socket path; a small CLI (`gatectl snapshot`) prints the state.
-- [ ] **2.5 The app becomes a client.** A `RemoteDriver` in the app connects to `gated`, forwards commands and relays snapshots. It reconnects when `gated` restarts, and the UI shows "Gate service not running". *Verify:* manual. Kill and restart `gated` while the app is open.
+- [x] **2.5 The app becomes a client.** A `RemoteDriver` in the app connects to `gated`, forwards commands and relays snapshots. It reconnects when `gated` restarts, and the UI shows "Gate service not running". *Verify:* manual. Kill and restart `gated` while the app is open.
 - [ ] **2.6 Persistence.** `gated` saves routes, groups, assignments and settings to `/var/lib/gate/state.json` (dev: a local path) and loads them at start. Sample data is used only on first run. *Verify:* unit tests for load/save/migration; restart keeps your edits.
 - [ ] **2.7 systemd unit (dev install).** `gated.service`, a `just`/script recipe to install it locally, and the socket in `/run/gate/`. *Verify:* manual. `systemctl start gated`, then the app connects.
 
