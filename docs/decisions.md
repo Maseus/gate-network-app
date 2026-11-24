@@ -148,7 +148,8 @@ The panel says which rule applied, e.g. "via group Browsers". Moving a single ap
 
 **Consequences:**
 
-- **The local exemption must not swallow DNS.** The spike's marking chain returns early for local destinations (`fib daddr type local return`), which includes the stub. Port 53 has to be marked *before* that return. **To verify in a spike:** DNAT in `output` re-routes by mark, and stub lookups are marked.
+- **The local exemption must not swallow DNS.** The spike's marking chain returns early for local destinations (`fib daddr type local return`), which includes the stub. Port 53 has to be marked *before* that return. Verified in `spikes/dnslan`.
+- **Stub redirects need `route_localnet=1` on tunnel interfaces** (verified). Without it, the kernel refuses to send the lookup's loopback source (`127.0.0.1`) out a real device. The setting would let a tunnel peer reach local-only services, so gated pairs it with a guard: drop anything arriving on a tunnel addressed to `127.0.0.0/8`, at `raw` priority before conntrack. Real replies are unaffected; a forged packet was dropped in the spike.
 - **`.local` names:** routed apps can't resolve `.local` through resolved any more. Resolution via avahi / `nss-mdns` still works (it's multicast on the LAN, see decision 10).
 - Routed apps bypass resolved's cache. This costs a little latency, and means nothing is shared between routes.
 
@@ -172,6 +173,8 @@ The panel says which rule applied, e.g. "via group Browsers". Moving a single ap
 
 **Mechanism:** each route's table gets one entry per local subnet: `<subnet> dev <uplink>` (Allow) or `blackhole <subnet>` (Block). Being more specific than the table's `default`, they win. gated watches netlink for address and route changes (switching Wi-Fi networks) and rewrites the entries atomically.
 
+**Multicast and broadcast can't be blocked by routes** (found in `spikes/dnslan`). When the mark re-routes them, the kernel picks the device from the source address and skips the route table. Block therefore also adds an nftables rule: `meta mark <route> ip daddr { 224.0.0.0/4, 255.255.255.255 } drop` (and `ff00::/8`). Under Allow they go out the uplink, as intended.
+
 **Consequences:**
 
 - **Overlaps:** longest prefix wins. If a VPN pushes a more specific route inside your LAN subnet, the VPN gets it. On an equal prefix (home `192.168.1.0/24`, office `192.168.1.0/24`), the LAN wins.
@@ -187,3 +190,5 @@ The panel says which rule applied, e.g. "via group Browsers". Moving a single ap
 ---
 
 **Validated (2026-11-20):** `spikes/netroute/` exercised decisions 1–3 on the dev machine (15/15 passed): cgroup-based per-app routing, fail closed when a tunnel dies, and pinning of running connections on a route change. Implementation rules are in `spikes/netroute/FINDINGS.md`. The two issues it left open were decided as 9 (DNS) and 10 (LAN).
+
+**Validated (2026-11-24):** `spikes/dnslan/` exercised decisions 9 and 10 (32/32 passed): DNS redirect per route including the resolved stub, fail closed without a server, and Local network Allow/Block. Rules for gated are in `spikes/dnslan/FINDINGS.md`.

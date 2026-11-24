@@ -1,0 +1,72 @@
+
+[1m== Setup[0m
+       uplink wlp1s0, LAN 192.168.32.0/24, gateway 192.168.32.1, system DNS 192.168.32.1
+       systemd-resolved: inactive (the stub tests send to 127.0.0.53 either way)
+       test app cgroup (level 5): user.slice/user-1000.slice/user@1000.service/app.slice/gate-spike-dns-app.scope
+
+[1m== 0. Baseline, before the app has a route[0m
+  [32mPASS[0m app resolves through system DNS (192.168.32.1 -> 172.66.0.218)
+  [32mPASS[0m tunnel 0's DNS server answers (10.99.0.1)
+
+[1m== D1. Lookup to the resolved stub (127.0.0.53) is redirected into the tunnel[0m
+       plain DNAT failed (error:Invalid argument). Likely cause: the packet keeps its loopback source
+       (127.0.0.1), which the kernel won't send out a non-loopback device. Retrying
+       with route_localnet=1 on the tunnel interfaces:
+  [32mPASS[0m answered by tunnel 0's server with route_localnet=1 (10.99.0.1)
+  [32mPASS[0m it left through gate0 (1 packets)
+  [32mPASS[0m no DNS leaked out wlp1s0
+
+[1m== D1b. route_localnet hardening: a tunnel peer can't reach loopback services[0m
+       without the guard rule: forged packet nothing (a host firewall such as ufw may already drop it; Gate can't rely on one)
+  [32mPASS[0m with the guard rule the forged packet is dropped
+  [32mPASS[0m stub lookups still work with the guard in place (10.99.0.1)
+  [32mPASS[0m TCP stub lookups too (10.99.0.1)
+
+[1m== D2. Lookup to another server (the router, 192.168.32.1) is redirected too[0m
+  [32mPASS[0m answered by tunnel 0's server, not the router (10.99.0.1)
+  [32mPASS[0m no DNS leaked out wlp1s0
+
+[1m== D3. DNS over TCP is redirected[0m
+  [32mPASS[0m TCP lookup to the stub answered by tunnel 0 (10.99.0.1)
+  [32mPASS[0m TCP lookup to the router answered by tunnel 0 (10.99.0.1)
+
+[1m== D4. After a route switch, new lookups use the new route's server[0m
+  [32mPASS[0m answered by tunnel 1's server (10.99.1.1)
+  [32mPASS[0m it left through gate1
+
+[1m== D5. Unrouted apps keep system DNS[0m
+  [32mPASS[0m resolved by the system resolver (172.66.0.218)
+  [32mPASS[0m nothing went into a tunnel
+
+[1m== D6. A route without a DNS server drops lookups (fail closed)[0m
+  [32mPASS[0m stub lookup got no answer (error:Operation not permitted)
+  [32mPASS[0m router lookup got no answer (error:Operation not permitted)
+  [32mPASS[0m dropped by the policy rule (2 packets)
+  [32mPASS[0m no DNS leaked out wlp1s0
+
+[1m== D7. IPv6 lookups from a route without IPv6 DNS are dropped[0m
+  [32mPASS[0m no answer (error:Network is unreachable)
+  [32mPASS[0m nothing leaked out wlp1s0
+       (this machine has no IPv6 route anyway, so this one is weak evidence)
+
+[1m== L0. Baseline: the gateway answers ping[0m
+  [32mPASS[0m unrouted ping to 192.168.32.1 works
+
+[1m== L1. Local network: Allow[0m
+  [32mPASS[0m app on tunnel 0 pings 192.168.32.1
+  [32mPASS[0m straight out wlp1s0 (1 packets)
+  [32mPASS[0m none of it went into the tunnel
+  [32mPASS[0m mDNS multicast went out wlp1s0
+  [32mPASS[0m limited broadcast went out
+
+[1m== L2. Local network: Block[0m
+  [32mPASS[0m app can't reach 192.168.32.1
+  [32mPASS[0m no LAN packets left by either the uplink or the tunnel
+       with only a blackhole route, mDNS multicast still left (2 packets): routes can't block it
+  [32mPASS[0m with the drop rule, mDNS multicast and limited broadcast went nowhere
+  [32mPASS[0m both were dropped by the rule (2 packets)
+
+[1m== Note[0m
+       the stub redirect needed route_localnet=1 on the tunnel interfaces
+
+[1m== Result: 32 passed, 0 failed[0m

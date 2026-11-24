@@ -53,6 +53,4 @@ after every change and once per second. The frontend owns only view state
 Replace `MockDriver` with the client side of a privileged `gated` helper
 (decision 2): nftables cgroup marks, a policy-routing table per route with a
 blackhole default, and the tunnels themselves. `spikes/netroute/FINDINGS.md`
-has the rules learned from the spike. Before that, a small spike should verify
-decision 9's DNS redirect (DNAT in `output` re-routing by mark, and marking
-lookups to the resolved stub).
+and `spikes/dnslan/FINDINGS.md` have the rules learned from the two spikes.
