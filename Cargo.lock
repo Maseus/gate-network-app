@@ -949,11 +949,26 @@ dependencies = [
 name = "gate"
 version = "0.1.0"
 dependencies = [
- "rand",
+ "gate-core",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
+]
+
+[[package]]
+name = "gate-core"
+version = "0.1.0"
+dependencies = [
+ "rand",
+ "serde",
+]
+
+[[package]]
+name = "gated"
+version = "0.1.0"
+dependencies = [
+ "gate-core",
 ]
 
 [[package]]

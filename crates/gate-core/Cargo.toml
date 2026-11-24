@@ -1,0 +1,9 @@
+[package]
+name = "gate-core"
+version.workspace = true
+edition.workspace = true
+description = "Gate's data model and routing rules, shared by the app and gated"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+rand = "0.8"

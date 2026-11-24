@@ -24,7 +24,8 @@ npm install
 ```sh
 npm run tauri dev        # app with hot reload
 npm run typecheck        # frontend types
-cd src-tauri && cargo test   # routing-rule tests
+cargo test --workspace   # routing-rule tests
+cargo run -p gated       # the privileged helper (a stub until roadmap 2.4)
 npm run tauri build      # .deb / .rpm / AppImage
 ```
 
@@ -32,10 +33,12 @@ npm run tauri build      # .deb / .rpm / AppImage
 
 | Path | What |
 | --- | --- |
-| `src-tauri/src/model.rs` | Data model (Route, App, Layout, Snapshot), shared with the UI as JSON |
-| `src-tauri/src/engine.rs` | Routing rules: group precedence, fallbacks, loop prevention, retry backoff, switch-back window, on-demand connect/disconnect (`plan`). Unit-tested |
-| `src-tauri/src/driver.rs` | `Driver` trait, the seam to the OS. `MockDriver` fakes connects (the work VPN is flaky on purpose), throughput, blocked attempts, apps starting and stopping |
-| `src-tauri/src/lib.rs` | Tauri commands, 1 s ticker that runs the engine's plan, layout file, sample data |
+| `crates/gate-core/src/model.rs` | Data model (Route, App, Layout, Snapshot), shared with the UI as JSON |
+| `crates/gate-core/src/engine.rs` | Routing rules: group precedence, fallbacks, loop prevention, retry backoff, switch-back window, on-demand connect/disconnect (`plan`). Unit-tested |
+| `crates/gate-core/src/driver.rs` | `Driver` trait, the seam to the OS. `MockDriver` fakes connects (the work VPN is flaky on purpose), throughput, blocked attempts, apps starting and stopping |
+| `crates/gate-core/src/sample.rs` | Sample data |
+| `crates/gated/` | The privileged helper (decision 2); a stub until roadmap 2.4 |
+| `src-tauri/src/lib.rs` | Tauri commands, 1 s ticker that runs the engine's plan, layout file |
 | `src/App.tsx` | Status bar, toolbar, UI state, layout persistence |
 | `src/components/RouteMap.tsx` | The map: zoom/pan view, nodes, lines, pills, dragging, app and group drag and drop |
 | `src/components/DetailPanel.tsx` | Route / Blocked detail panel: Connect setting, fallback, groups, per-app route and lock |

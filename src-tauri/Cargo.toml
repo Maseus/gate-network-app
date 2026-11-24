@@ -1,8 +1,8 @@
 [package]
 name = "gate"
-version = "0.1.0"
+version.workspace = true
 description = "Per-app connection manager"
-edition = "2021"
+edition.workspace = true
 
 [lib]
 name = "gate_lib"
@@ -15,4 +15,4 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rand = "0.8"
+gate-core = { path = "../crates/gate-core" }

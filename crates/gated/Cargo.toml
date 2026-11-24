@@ -1,0 +1,8 @@
+[package]
+name = "gated"
+version.workspace = true
+edition.workspace = true
+description = "Gate's privileged helper: owns the firewall, routing tables and tunnels"
+
+[dependencies]
+gate-core = { path = "../gate-core" }
