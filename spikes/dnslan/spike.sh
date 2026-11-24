@@ -112,8 +112,9 @@ route_app() {
 destroy element inet gate_spike app_route { "$APP_CG" }
 add element inet gate_spike app_route { "$APP_CG" : $1 }
 EOF
-  local got; got=$(nft get element inet gate_spike app_route "{ \"$APP_CG\" }" 2>/dev/null | grep -o '0x10[0-9]')
-  [[ $got == "$1" ]] || { echo "app is on '$got', expected $1" >&2; exit 1; }
+  # nft prints marks zero-padded (0x00000100), so compare as numbers.
+  local got; got=$(nft get element inet gate_spike app_route "{ \"$APP_CG\" }" 2>/dev/null | grep -o ': 0x[0-9a-f]*' | tr -d ': ')
+  [[ -n $got ]] && (( got == $1 )) || { echo "app is on '$got', expected $1" >&2; exit 1; }
 }
 unroute_app() { nft delete element inet gate_spike app_route "{ \"$APP_CG\" }" 2>/dev/null; }
 
