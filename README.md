@@ -48,6 +48,10 @@ after every change and once per second. The frontend owns only view state
 (positions, selection, search). The layout is saved to
 `~/.config/app.gate.desktop/layout.json`.
 
+## Roadmap
+
+The step-by-step plan is in [`docs/roadmap.md`](docs/roadmap.md).
+
 ## Next: the real driver
 
 Replace `MockDriver` with the client side of a privileged `gated` helper
