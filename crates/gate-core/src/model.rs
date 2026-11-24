@@ -143,7 +143,7 @@ pub enum AppKind {
     Cli,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct App {
     /// Gate's internal key.
@@ -176,7 +176,7 @@ pub enum GroupKind {
 
 /// A set of apps assigned to a route together (decision 6). Gate keeps groups in
 /// precedence order: the first matching group with a route wins.
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Group {
     pub id: String,
@@ -207,7 +207,7 @@ pub enum Policy {
 }
 
 /// Where an app's traffic goes right now.
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(tag = "kind", content = "id", rename_all = "lowercase")]
 pub enum Dest {
     Route(String),
@@ -218,7 +218,7 @@ pub enum Dest {
 }
 
 /// Where a route's DNS lookups end up (decision 9).
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(tag = "kind", content = "server", rename_all = "lowercase")]
 pub enum DnsTarget {
     /// Left alone: the system resolver.
@@ -230,7 +230,7 @@ pub enum DnsTarget {
 }
 
 /// How an app's route was decided, and where its traffic ends up.
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Effective {
     /// The route the app is assigned to (`""` = unrouted), before fallbacks.
@@ -241,7 +241,7 @@ pub struct Effective {
 }
 
 /// Everything the frontend needs to draw the map, sent on every change.
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
     pub on: bool,

@@ -19,7 +19,7 @@ Done so far: phase 1 UI, decisions 1–10, the netroute spike (15/15) and the DN
 Goal: the privileged helper exists, runs the engine, and the UI talks to it. Still mocked underneath.
 
 - [x] **2.1 Cargo workspace.** Split `src-tauri` into crates: `gate-core` (model, engine, protocol; no Tauri), `gated` (daemon binary), and the app. *Verify:* `cargo test` passes and the app runs unchanged.
-- [ ] **2.2 IPC protocol.** Request/response messages plus a snapshot stream, as length-prefixed JSON over a Unix socket, with a protocol version in the handshake. *Verify:* round-trip unit tests for every message.
+- [x] **2.2 IPC protocol.** Request/response messages plus a snapshot stream, as length-prefixed JSON over a Unix socket, with a protocol version in the handshake. *Verify:* round-trip unit tests for every message.
 - [x] ◆ **2.3 Decide: who may talk to `gated`.** Decided (#11): any local user, scoped to their own state by `SO_PEERCRED`; configs sent as contents.
 - [ ] **2.4 `gated` serves the mock.** Move `MockDriver`, the ticker and the sample data into `gated`. It listens on the socket and applies 2.3. *Verify:* run it as your user on a dev socket path; a small CLI (`gatectl snapshot`) prints the state.
 - [ ] **2.5 The app becomes a client.** A `RemoteDriver` in the app connects to `gated`, forwards commands and relays snapshots. It reconnects when `gated` restarts, and the UI shows "Gate service not running". *Verify:* manual. Kill and restart `gated` while the app is open.

@@ -5,6 +5,7 @@
 pub mod driver;
 pub mod engine;
 pub mod model;
+pub mod protocol;
 pub mod sample;
 
 use std::time::{SystemTime, UNIX_EPOCH};

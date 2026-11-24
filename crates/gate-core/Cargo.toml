@@ -7,3 +7,4 @@ description = "Gate's data model and routing rules, shared by the app and gated"
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 rand = "0.8"
+serde_json = "1"

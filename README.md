@@ -37,6 +37,7 @@ npm run tauri build      # .deb / .rpm / AppImage
 | `crates/gate-core/src/engine.rs` | Routing rules: group precedence, fallbacks, loop prevention, retry backoff, switch-back window, on-demand connect/disconnect (`plan`). Unit-tested |
 | `crates/gate-core/src/driver.rs` | `Driver` trait, the seam to the OS. `MockDriver` fakes connects (the work VPN is flaky on purpose), throughput, blocked attempts, apps starting and stopping |
 | `crates/gate-core/src/sample.rs` | Sample data |
+| `crates/gate-core/src/protocol.rs` | App ↔ gated protocol: length-prefixed JSON frames, handshake, commands, replies, snapshot push |
 | `crates/gated/` | The privileged helper (decision 2); a stub until roadmap 2.4 |
 | `src-tauri/src/lib.rs` | Tauri commands, 1 s ticker that runs the engine's plan, layout file |
 | `src/App.tsx` | Status bar, toolbar, UI state, layout persistence |
