@@ -10,6 +10,10 @@ use std::process::Command;
 
 const SCRIPT: &str = r#"
 set -eu
+PID=
+# Whatever happens, don't leave a gated behind.
+# Keeps the script's own exit status; `|| true` because set -e applies here too.
+trap 'st=$?; kill -9 $PID 2>/dev/null || true; exit $st' EXIT
 fail() { echo "FAIL: $*"; echo "--- gated log"; cat "$D/log"; exit 1; }
 ip link set lo up
 export GATE_SOCKET="$D/gated.sock"

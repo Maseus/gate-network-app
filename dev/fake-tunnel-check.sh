@@ -69,6 +69,7 @@ say "Setting up"
 run runuser -u "$USER_NAME" -- env XDG_RUNTIME_DIR=/run/user/$USER_ID \
   DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$USER_ID/bus \
   systemd-run --user --scope --quiet --unit=$SCOPE sleep infinity &
+disown  # no "Terminated" notice when cleanup ends it
 wait_until 20 test -d "/sys/fs/cgroup/$CG" || { bad "the test scope didn't appear at $CG"; exit 1; }
 [[ $(who) == internet ]] || { bad "this machine can't reach http://$SITE/ by itself; nothing to compare with"; exit 1; }
 # Started directly (not through run), so $! is gated itself.
