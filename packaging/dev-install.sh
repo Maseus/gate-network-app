@@ -69,6 +69,10 @@ uninstall_gated() {
   if systemctl list-unit-files gated.service >/dev/null 2>&1; then
     run systemctl disable --now gated || true
   fi
+  # Stopping gated leaves its firewall rules in place on purpose (decision 2).
+  if [[ -x $BIN/gated ]]; then
+    run "$BIN/gated" --remove-rules || true
+  fi
   run rm -f "$UNIT" "$BIN/gated" "$BIN/gatectl"
   run systemctl daemon-reload
   if [[ $purge == yes ]]; then

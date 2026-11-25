@@ -66,6 +66,11 @@ impl Service {
         self.engine().snapshot(now())
     }
 
+    /// Reads the engine under its lock (gated's enforcer derives rules from it).
+    pub fn with_engine<T>(&self, f: impl FnOnce(&Engine) -> T) -> T {
+        f(&self.engine())
+    }
+
     pub fn subscribe(&self, s: Subscriber) {
         self.subscribers.lock().unwrap_or_else(|e| e.into_inner()).push(s);
     }

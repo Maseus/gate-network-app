@@ -59,6 +59,16 @@ with no environment variables. Settings live in `/var/lib/gate/<uid>/`
 The unit (`packaging/systemd/gated.service`) runs without any capabilities
 for now; later phases add only what they need.
 
+### Enforcing (kernel rules)
+
+`gated --enforce` keeps an nftables table (`inet gate`) and per-route routing
+tables in line with every user's settings. It needs `CAP_NET_ADMIN`, so the
+installed unit doesn't pass it yet. Rules stay in place when gated stops or
+crashes (fail closed, decision 2). `gated --remove-rules` takes them out, and
+uninstall runs it. The tests exercise all of this without sudo, in
+unprivileged namespaces (`GATE_REQUIRE_SANDBOX=1` makes them fail rather
+than skip where those aren't available).
+
 ## Layout
 
 | Path | What |
@@ -73,6 +83,9 @@ for now; later phases add only what they need.
 | `crates/gate-core/src/protocol.rs` | App ↔ gated protocol: length-prefixed JSON frames, handshake, commands, replies, snapshot push |
 | `packaging/` | systemd unit for gated and the dev install script |
 | `crates/gated/` | The privileged helper (decision 2): per-user services behind a Unix socket, `SO_PEERCRED` scoping (decision 11). Mock backend for now. Also `gatectl` |
+| `crates/gated/src/ruleset.rs` | nftables ruleset generator: cgroup → mark maps, DNS redirect, LAN/multicast and stale-mark drops, counters. Golden files in `tests/golden/` |
+| `crates/gated/src/routing.rs` | Per-route routing tables and `ip rule`s, reconciled over netlink (`netlink.rs`) |
+| `crates/gated/src/enforce.rs` | Applies both for all users, in a fail-closed order; stable route slots in `slots.json` |
 | `src-tauri/src/lib.rs` | Tauri commands (each becomes a protocol command, sent off the UI thread), layout file |
 | `src-tauri/src/backend.rs` | Where commands go: gated over its socket (reconnects on its own), or the in-process mock (`GATE_MOCK=1`) |
 | `src/components/ServiceDown.tsx` | Shown until the app has heard from gated |

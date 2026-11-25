@@ -1,8 +1,14 @@
-//! gated: Gate's privileged helper (decision 2). It will own the nftables
-//! ruleset, the routing tables and the tunnels. For now (roadmap 2.4) it serves
-//! each user a mocked Gate over its socket.
+//! gated: Gate's privileged helper (decision 2). It serves each user's Gate
+//! over its socket (mock backend for tunnels and apps until phases 3.4-5),
+//! and with `--enforce` keeps the kernel's nftables table and routing in line
+//! with every user's settings (roadmap 3.3).
 //!
-//!     gated [--socket PATH] [--state-dir DIR]
+//!     gated [--enforce] [--socket PATH] [--state-dir DIR]
+//!     gated --remove-rules        take Gate's rules out of the kernel (uninstall)
+//!
+//! Enforcing needs CAP_NET_ADMIN. The rules stay in place when gated exits,
+//! whether it crashed or was stopped (decision 2): only `--remove-rules`
+//! removes them.
 //!
 //! The socket is `--socket`, else `$GATE_SOCKET`, else /run/gate/gated.sock.
 //! Settings are saved per user under `--state-dir`, else `$GATE_STATE_DIR`,
@@ -12,12 +18,13 @@
 //!     GATE_STATE_DIR=$HOME/.local/state/gate-dev cargo run -p gated
 
 use gate_core::client::socket_path;
-use gated::{load_service, state_dir, Server};
+use gated::enforce::{self, Enforcer};
+use gated::{load_service, saved_users, state_dir, Server};
 use nix::sys::signal::{SigSet, Signal};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use std::{env, fs, process, thread};
 
@@ -33,12 +40,20 @@ fn main() {
 
     let mut path = socket_path();
     let mut state = state_dir();
+    let mut enforcing = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--enforce" => enforcing = true,
+            "--remove-rules" => {
+                enforce::remove_all().unwrap_or_else(|e| die(&format!("can't remove Gate's rules: {e}")));
+                eprintln!("gated: removed Gate's nftables table and routing");
+                return;
+            }
             "--socket" => path = args.next().map(PathBuf::from).unwrap_or_else(|| die("--socket needs a path")),
             "--state-dir" => state = args.next().map(PathBuf::from).unwrap_or_else(|| die("--state-dir needs a path")),
             "-h" | "--help" => {
-                println!("usage: gated [--socket PATH] [--state-dir DIR]");
+                println!("usage: gated [--enforce] [--socket PATH] [--state-dir DIR]");
+                println!("       gated --remove-rules");
                 println!("  socket:    $GATE_SOCKET, else /run/gate/gated.sock");
                 println!("  state dir: $GATE_STATE_DIR, else /var/lib/gate");
                 return;
@@ -49,19 +64,63 @@ fn main() {
 
     let listener = bind(&path).unwrap_or_else(|e| die(&e));
     eprintln!(
-        "gated {}: listening on {}, state in {} (mock backend)",
+        "gated {}: listening on {}, state in {} ({})",
         env!("CARGO_PKG_VERSION"),
         path.display(),
-        state.display()
+        state.display(),
+        if enforcing { "enforcing" } else { "mock backend, not enforcing" }
     );
 
-    let server = Server::new(move |uid| load_service(&state, uid));
+    // Every change to any user's Gate wakes the enforcer.
+    let (wake, woken) = mpsc::sync_channel::<()>(1);
+    let state_for_users = state.clone();
+    let server = Server::new(move |uid| {
+        let service = load_service(&state_for_users, uid);
+        let w = wake.clone();
+        service.subscribe(Box::new(move |_| !matches!(w.try_send(()), Err(mpsc::TrySendError::Disconnected(_)))));
+        service
+    });
+
+    if enforcing {
+        let mut enforcer = Enforcer::new(&state).unwrap_or_else(|e| die(&format!("can't enforce: {e} (gated needs CAP_NET_ADMIN)")));
+        // Everyone with saved settings, connected or not: a restart must not
+        // drop the rules of users who haven't opened Gate yet.
+        for uid in saved_users(&state) {
+            server.service_for(uid);
+        }
+        // Until this first sync, whatever an earlier gated left keeps enforcing.
+        if let Err(e) = enforcer.sync(&server.users()) {
+            eprintln!("gated: couldn't apply the rules yet: {e}");
+        }
+        let users = Arc::clone(&server);
+        thread::spawn(move || {
+            let mut last_error = None;
+            loop {
+                // Changes wake it at once; the timeout retries failures and re-checks.
+                let _ = woken.recv_timeout(Duration::from_secs(1));
+                match enforcer.sync(&users.users()) {
+                    Ok(_) if last_error.is_some() => {
+                        eprintln!("gated: rules applied again");
+                        last_error = None;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        let msg = e.to_string();
+                        if last_error.as_ref() != Some(&msg) {
+                            eprintln!("gated: couldn't apply the rules: {msg}");
+                        }
+                        last_error = Some(msg);
+                    }
+                }
+            }
+        });
+    }
 
     let on_signal = Arc::clone(&server);
     let sock = path.clone();
     thread::spawn(move || {
         let sig = signals.wait().map(|s| s.as_str()).unwrap_or("signal");
-        eprintln!("gated: {sig}: saving and exiting");
+        eprintln!("gated: {sig}: saving and exiting; firewall rules stay in place");
         on_signal.save_all();
         let _ = fs::remove_file(&sock);
         process::exit(0);

@@ -1,0 +1,324 @@
+//! Keeps the kernel enforcing what every user's Gate says (roadmap 3.3):
+//! the nftables table from [`crate::ruleset`] and the routing from
+//! [`crate::routing`], for all users together.
+//!
+//! - **Order.** New routing (tables, rules) goes in before the nft table that
+//!   marks traffic for it, and old routing comes out after. A mark is never
+//!   live without its table, so nothing falls through to the main table.
+//! - **Atomic nft.** One `nft -f` transaction replaces the whole table. If
+//!   nft refuses it, the previous table keeps enforcing and the next sync
+//!   retries.
+//! - **Start-up adopts.** gated never flushes on start: what a previous gated
+//!   left in the kernel keeps enforcing until the first sync replaces it.
+//! - **Exit leaves the rules in place**, crash or SIGTERM alike (decision 2).
+//!   Only [`remove_all`] (`gated --remove-rules`, for uninstall) takes them out.
+//! - **Stable slots.** Each (user, route) keeps its slot across restarts, in
+//!   `slots.json`. Conntrack keeps pinned connections' marks, so a slot that
+//!   moved to another route would carry them along.
+
+use crate::netlink::Netlink;
+use crate::routing::{self, State, TableSpec};
+use crate::ruleset::{self, Rules, Slot, BLOCK_SLOT, TABLE};
+use gate_core::service::Service;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Re-check the kernel's routing this often even when nothing changed, so
+/// something else deleting Gate's routes is repaired.
+const ROUTING_RECHECK: Duration = Duration::from_secs(30);
+
+// ---- Slots -----------------------------------------------------------------
+
+const SLOTS_VERSION: u32 = 1;
+
+/// (uid, route id) → slot, handed out in increasing order so a freed slot
+/// isn't reused until all others have been.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Slots {
+    version: u32,
+    /// Where the search for a free slot starts.
+    next: u16,
+    /// Keys are `"<uid>/<route id>"`.
+    slots: BTreeMap<String, u16>,
+}
+
+impl Slots {
+    /// Starts numbering after `above` (the highest slot already in the kernel).
+    pub fn fresh(above: u16) -> Slots {
+        Slots { version: SLOTS_VERSION, next: above.saturating_add(1).clamp(1, BLOCK_SLOT - 1), slots: BTreeMap::new() }
+    }
+
+    fn key(uid: u32, route: &str) -> String {
+        format!("{uid}/{route}")
+    }
+
+    pub fn get(&self, uid: u32, route: &str) -> Option<Slot> {
+        self.slots.get(&Self::key(uid, route)).map(|s| Slot(*s))
+    }
+
+    /// Makes the table hold exactly `live`: frees the slots of routes that
+    /// are gone, assigns new ones. Returns whether anything changed.
+    /// A route gets no slot only if all 65534 are taken.
+    pub fn update(&mut self, live: &BTreeSet<(u32, String)>) -> bool {
+        let keys: BTreeSet<String> = live.iter().map(|(u, r)| Self::key(*u, r)).collect();
+        let before = self.slots.len();
+        self.slots.retain(|k, _| keys.contains(k));
+        let mut changed = self.slots.len() != before;
+        let mut used: BTreeSet<u16> = self.slots.values().copied().collect();
+        for k in keys {
+            if self.slots.contains_key(&k) {
+                continue;
+            }
+            let Some(s) = self.take(&used) else { continue };
+            used.insert(s);
+            self.slots.insert(k, s);
+            changed = true;
+        }
+        changed
+    }
+
+    /// The first free slot from `next` on, wrapping around.
+    fn take(&mut self, used: &BTreeSet<u16>) -> Option<u16> {
+        let max = BLOCK_SLOT - 1;
+        let mut s = self.next.clamp(1, max);
+        for _ in 0..max {
+            if !used.contains(&s) {
+                self.next = if s == max { 1 } else { s + 1 };
+                return Some(s);
+            }
+            s = if s == max { 1 } else { s + 1 };
+        }
+        None
+    }
+
+    /// Loads `path`. If it's missing or unusable, starts after `above`.
+    pub fn load(path: &Path, above: u16) -> Slots {
+        match fs::read_to_string(path) {
+            Ok(text) => match serde_json::from_str::<Slots>(&text) {
+                Ok(s) if s.version == SLOTS_VERSION => return s,
+                Ok(s) => eprintln!("gated: {}: unknown format {}; numbering routes afresh", path.display(), s.version),
+                Err(e) => eprintln!("gated: {}: {e}; numbering routes afresh", path.display()),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => eprintln!("gated: can't read {}: {e}; numbering routes afresh", path.display()),
+        }
+        Slots::fresh(above)
+    }
+
+    /// Writes atomically (temp file, fsync, rename).
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        f.write_all(&serde_json::to_vec_pretty(self).map_err(io::Error::other)?)?;
+        f.sync_all()?;
+        fs::rename(&tmp, path)?;
+        fs::File::open(path.parent().unwrap_or(Path::new(".")))?.sync_all()
+    }
+}
+
+// ---- nft -------------------------------------------------------------------
+
+/// Runs one nft script as one transaction.
+pub fn nft(script: &str) -> io::Result<()> {
+    let mut child = Command::new("nft")
+        .args(["-f", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| io::Error::new(e.kind(), format!("can't run nft: {e}")))?;
+    child.stdin.take().expect("piped").write_all(script.as_bytes())?;
+    let out = child.wait_with_output()?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("nft refused the ruleset: {}", String::from_utf8_lossy(&out.stderr).trim())))
+    }
+}
+
+// ---- Enforcer --------------------------------------------------------------
+
+/// `new` plus whatever of `old` it doesn't replace: the routing to have while
+/// both the old and the new nft table may be marking traffic.
+fn overlap(old: &State, new: &State) -> State {
+    let keys: BTreeSet<_> = new.routes.iter().map(|r| (r.table, r.dst, r.metric)).collect();
+    let mut s = new.clone();
+    s.rules.extend(old.rules.iter().copied());
+    s.routes.extend(old.routes.iter().filter(|r| !keys.contains(&(r.table, r.dst, r.metric))).copied());
+    s
+}
+
+pub struct Enforcer {
+    nl: Netlink,
+    slots: Slots,
+    slots_path: PathBuf,
+    /// What's in the kernel as far as we know; `None` until first applied.
+    script: Option<String>,
+    routing: Option<State>,
+    checked: Instant,
+}
+
+impl Enforcer {
+    /// Opens netlink and loads the slots kept in `state_dir`.
+    pub fn new(state_dir: &Path) -> io::Result<Enforcer> {
+        let mut nl = Netlink::open()?;
+        // If slots.json is lost, number above every slot still in the kernel,
+        // so no new route takes over a slot pinned connections may still use.
+        let in_kernel = routing::read(&mut nl)?;
+        let above = in_kernel.routes.iter().map(|r| (r.table & 0xffff) as u16).max().unwrap_or(0);
+        let slots_path = state_dir.join("slots.json");
+        let slots = Slots::load(&slots_path, above);
+        Ok(Enforcer { nl, slots, slots_path, script: None, routing: None, checked: Instant::now() })
+    }
+
+    /// Everything to enforce for these users.
+    fn wanted(&mut self, users: &[(u32, Arc<Service>)]) -> io::Result<(Rules, Vec<TableSpec>)> {
+        let live: BTreeSet<(u32, String)> = users
+            .iter()
+            .flat_map(|(uid, s)| s.with_engine(|e| e.routes.iter().map(|r| (*uid, r.id.clone())).collect::<Vec<_>>()))
+            .collect();
+        if self.slots.update(&live) {
+            // Saved before the kernel uses them, so a crash can't lose a slot in use.
+            self.slots.save(&self.slots_path)?;
+        }
+        let (mut rules, mut tables) = (Rules::default(), vec![]);
+        for (uid, service) in users {
+            let slots: HashMap<String, Slot> =
+                live.iter().filter(|(u, _)| u == uid).filter_map(|(_, r)| Some((r.clone(), self.slots.get(*uid, r)?))).collect();
+            service.with_engine(|e| {
+                // No cgroups (phase 4) or tunnel interfaces (3.4, 5.2) yet.
+                rules.extend(ruleset::user_rules(e, &slots, &HashMap::new()));
+                tables.extend(routing::user_tables(e, &slots, |_| None));
+            });
+        }
+        Ok((rules, tables))
+    }
+
+    /// Brings the kernel in line with `users`. Returns whether it changed anything.
+    pub fn sync(&mut self, users: &[(u32, Arc<Service>)]) -> io::Result<bool> {
+        let (rules, tables) = self.wanted(users)?;
+        let script = ruleset::ruleset(&rules).map_err(io::Error::other)?;
+        // Local networks arrive with 5.6.
+        let want = routing::desired(&tables, &[], routing::iface_up);
+        let script_changed = self.script.as_deref() != Some(script.as_str());
+        let routing_changed = self.routing.as_ref() != Some(&want);
+        if !script_changed && !routing_changed && self.checked.elapsed() < ROUTING_RECHECK {
+            return Ok(false);
+        }
+        let mut changed = false;
+        // 1. Routing for both the old and the new marks.
+        let old = match &self.routing {
+            Some(s) => s.clone(),
+            None => routing::read(&mut self.nl)?,
+        };
+        changed |= !routing::reconcile(&mut self.nl, &overlap(&old, &want))?.is_empty();
+        // 2. The new nft table.
+        if script_changed {
+            nft(&script)?;
+            self.script = Some(script);
+            changed = true;
+        }
+        // 3. Routing for the new marks only.
+        changed |= !routing::reconcile(&mut self.nl, &want)?.is_empty();
+        self.routing = Some(want);
+        self.checked = Instant::now();
+        Ok(changed)
+    }
+}
+
+/// Removes everything Gate put in the kernel (uninstall).
+pub fn remove_all() -> io::Result<()> {
+    let have_table = Command::new("nft")
+        .args(["list", "table", "inet", TABLE])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if have_table {
+        nft(&format!("delete table inet {TABLE}\n"))?;
+    }
+    routing::reconcile(&mut Netlink::open()?, &State::default())?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn live(items: &[(u32, &str)]) -> BTreeSet<(u32, String)> {
+        items.iter().map(|(u, r)| (*u, r.to_string())).collect()
+    }
+
+    #[test]
+    fn slots_are_stable_and_not_reused_soon() {
+        let mut s = Slots::fresh(0);
+        assert!(s.update(&live(&[(1000, "r1"), (1000, "r2"), (1001, "r1")])));
+        let before: Vec<_> = [(1000, "r1"), (1000, "r2"), (1001, "r1")].iter().map(|(u, r)| s.get(*u, r).unwrap()).collect();
+        assert_eq!(before.iter().collect::<BTreeSet<_>>().len(), 3, "distinct slots");
+        // Same routes: nothing changes.
+        assert!(!s.update(&live(&[(1000, "r1"), (1000, "r2"), (1001, "r1")])));
+        // r2 goes, r3 comes: r3 doesn't get r2's slot.
+        let r2 = s.get(1000, "r2").unwrap();
+        assert!(s.update(&live(&[(1000, "r1"), (1001, "r1"), (1000, "r3")])));
+        assert_eq!(s.get(1000, "r2"), None);
+        assert_ne!(s.get(1000, "r3"), Some(r2));
+        assert_eq!(s.get(1000, "r1"), Some(before[0]));
+        // Same route id, other user: other slot.
+        assert_ne!(s.get(1000, "r1"), s.get(1001, "r1"));
+    }
+
+    #[test]
+    fn slots_wrap_around_and_skip_used() {
+        let mut s = Slots::fresh(BLOCK_SLOT - 3); // next = 0xfffd
+        s.update(&live(&[(1, "a"), (1, "b"), (1, "c")]));
+        let got: BTreeSet<u16> = ["a", "b", "c"].iter().map(|r| s.get(1, r).unwrap().0).collect();
+        assert_eq!(got, BTreeSet::from([0xfffd, 0xfffe, 1]));
+        assert!(!got.contains(&BLOCK_SLOT) && !got.contains(&0));
+    }
+
+    #[test]
+    fn overlap_keeps_old_marks_routed_while_the_new_table_loads() {
+        use crate::routing::{desired, Kind, TableSpec};
+        use gate_core::model::LanMode;
+        let spec = |slot, tunnel: Option<&str>| TableSpec { slot: Slot(slot), tunnel: tunnel.map(Into::into), lan: LanMode::Allow };
+        let up = |n: &str| (n == "gate-a").then_some(7);
+        let old = desired(&[spec(1, None), spec(2, None)], &[], up);
+        let new = desired(&[spec(2, Some("gate-a")), spec(3, None)], &[], up);
+        let both = overlap(&old, &new);
+        // Every old and new rule, so neither nft table's marks fall through to main.
+        for r in old.rules.iter().chain(&new.rules) {
+            assert!(both.rules.contains(r), "{r:?}");
+        }
+        assert!(new.routes.is_subset(&both.routes));
+        assert!(old.routes.iter().filter(|r| r.table == Slot(1).mark()).all(|r| both.routes.contains(r)));
+        // No two routes with one key: reconcile could never converge on that.
+        let keys: BTreeSet<_> = both.routes.iter().map(|r| (r.table, r.dst, r.metric)).collect();
+        assert_eq!(keys.len(), both.routes.len());
+        assert!(both.routes.iter().any(|r| r.kind == Kind::Dev(7)));
+    }
+
+    #[test]
+    fn slots_survive_a_save() {
+        let dir = std::env::temp_dir().join(format!("gate-slots-{}", std::process::id()));
+        let path = dir.join("slots.json");
+        let mut s = Slots::fresh(0);
+        s.update(&live(&[(1000, "r1"), (1000, "r2")]));
+        s.save(&path).unwrap();
+        assert_eq!(Slots::load(&path, 0), s);
+        // Damaged: start above what the kernel still has.
+        fs::write(&path, "{").unwrap();
+        assert_eq!(Slots::load(&path, 41).next, 42);
+        let _ = fs::remove_dir_all(dir);
+    }
+}

@@ -310,7 +310,9 @@ while True:
         stdout.lines().map(|l| l.split_whitespace().map(|n| n.parse().unwrap()).collect()).collect();
     let [a, b, c, d] = rows.as_slice() else { panic!("unexpected output:\n{stdout}\n{err}") };
     assert!(a[0] > 0 && a[1..] == [0, 0, 0, 0], "blocked app: nothing may leave: {a:?}");
-    assert!(b[3] > 0 && b[4] > 0 && b[4] <= b[3] && b[..3] == [0, 0, 0], "same flow once it has a route: {b:?}");
+    // Gate's counters and the probe are read a moment apart while the flow
+    // keeps sending, so they may differ by a packet.
+    assert!(b[3] > 0 && b[4] > 0 && b[4].abs_diff(b[3]) <= 1 && b[..3] == [0, 0, 0], "same flow once it has a route: {b:?}");
     assert!(c[1] > 0 && c[0] == 0 && c[2] == 0 && c[4] == 0, "flow pinned to a deleted route must be dropped: {c:?}");
     assert!(d[2] == 1 && d[4] == 1, "a new flow takes the new route: {d:?}");
 }

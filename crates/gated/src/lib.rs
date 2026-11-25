@@ -8,6 +8,7 @@
 //! - Handshake deadline, frame size limit (see `protocol`) and a connection cap
 //!   keep one misbehaving local user from exhausting gated.
 
+pub mod enforce;
 pub mod netlink;
 pub mod routing;
 pub mod ruleset;
@@ -34,6 +35,19 @@ pub const STATE_DIR: &str = "/var/lib/gate";
 /// The state directory: `$GATE_STATE_DIR` if set (dev), else [`STATE_DIR`].
 pub fn state_dir() -> PathBuf {
     std::env::var_os("GATE_STATE_DIR").map(Into::into).unwrap_or_else(|| STATE_DIR.into())
+}
+
+/// Users with saved settings in `state_dir` (`<uid>/state.json`). gated
+/// enforces their rules from the start, before any of them connects.
+pub fn saved_users(state_dir: &Path) -> Vec<u32> {
+    let Ok(entries) = std::fs::read_dir(state_dir) else { return vec![] };
+    let mut uids: Vec<u32> = entries
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse().ok())
+        .filter(|uid: &u32| Store::for_user(state_dir, *uid).path().is_file())
+        .collect();
+    uids.sort_unstable();
+    uids
 }
 
 /// A user's service: their saved settings if any, else the sample (first run).
@@ -84,6 +98,13 @@ impl Server {
 
     fn services(&self) -> Vec<Arc<Service>> {
         self.users.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect()
+    }
+
+    /// Every loaded user's service, by uid.
+    pub fn users(&self) -> Vec<(u32, Arc<Service>)> {
+        let mut v: Vec<_> = self.users.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(u, s)| (*u, Arc::clone(s))).collect();
+        v.sort_by_key(|(u, _)| *u);
+        v
     }
 
     /// Ticks every user's service (call once per second).
