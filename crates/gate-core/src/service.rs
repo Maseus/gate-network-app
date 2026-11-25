@@ -3,12 +3,12 @@
 //! the app can also run one in-process against the mock.
 
 use crate::driver::Driver;
-use crate::engine::Engine;
+use crate::engine::{Engine, SeenApp};
 use crate::model::*;
 use crate::now;
 use crate::protocol::{Command, ReplyData};
 use crate::state::{SavedState, Store};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 
@@ -22,6 +22,10 @@ pub struct Service {
     /// Where this user's settings are saved; `None` for the in-process mock.
     store: Option<Store>,
     ticks: AtomicU64,
+    /// Set once the OS reports running apps (4.5): the driver's (mock)
+    /// app changes are ignored from then on.
+    detected: AtomicBool,
+    locale: Mutex<Option<String>>,
 }
 
 /// The ticking counters ("data today") are saved this often, in ticks (seconds).
@@ -44,6 +48,8 @@ impl Service {
             subscribers: Mutex::new(Vec::new()),
             store,
             ticks: AtomicU64::new(0),
+            detected: AtomicBool::new(false),
+            locale: Mutex::new(None),
         })
     }
 
@@ -64,6 +70,28 @@ impl Service {
 
     pub fn snapshot(&self) -> Snapshot {
         self.engine().snapshot(now())
+    }
+
+    /// The apps running now, as the OS sees them (decision 15). Saved at
+    /// once when the list changes, so a new app keeps its id (and the
+    /// user's choices for it) across restarts.
+    pub fn apps_running(&self, running: &[SeenApp]) {
+        self.detected.store(true, Ordering::Relaxed);
+        if self.engine().apps_seen(running) {
+            self.save();
+            self.publish();
+        }
+    }
+
+    /// The locale the user's app reported when it connected.
+    pub fn set_locale(&self, locale: Option<String>) {
+        if locale.is_some() {
+            *self.locale.lock().unwrap_or_else(|e| e.into_inner()) = locale;
+        }
+    }
+
+    pub fn locale(&self) -> Option<String> {
+        self.locale.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Reads the engine under its lock (gated's enforcer derives rules from it).
@@ -182,7 +210,8 @@ impl Service {
                 e.today_day = t / 86_400;
             }
 
-            for (id, running) in self.driver.app_changes(&e.apps) {
+            let mock_apps = if self.detected.load(Ordering::Relaxed) { vec![] } else { self.driver.app_changes(&e.apps) };
+            for (id, running) in mock_apps {
                 if let Some(a) = e.apps.iter_mut().find(|a| a.id == id) {
                     a.running = running;
                 }

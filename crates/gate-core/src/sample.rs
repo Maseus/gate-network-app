@@ -76,6 +76,8 @@ pub fn sample_engine() -> Engine {
         locked,
         running,
         tried_at,
+        background: false,
+        transient: false,
     })
     .collect();
 

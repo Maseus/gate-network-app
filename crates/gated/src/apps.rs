@@ -14,6 +14,9 @@
 //! `ProtectHome=read-only` once gated uses this (4.5).
 
 use gate_core::desktop::{self, DesktopInfo};
+use gate_core::engine::SeenApp;
+use gate_core::model::AppKind;
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -85,6 +88,51 @@ pub fn lookup(dirs: &[DataDir], id: &str, locale: Option<&str>) -> Option<Deskto
         }
     }
     None
+}
+
+/// What the app list shows for a running app (decision 15): its desktop
+/// entry's name and categories where there is one, and whether it's
+/// background plumbing or, for scopes nothing names, transient.
+pub fn describe(app_id: &str, kind: AppKind, info: Option<DesktopInfo>) -> SeenApp {
+    let (name, categories, background, transient) = match (kind, info) {
+        (AppKind::Desktop | AppKind::Flatpak, Some(i)) => (i.name, i.categories, i.no_display, false),
+        (AppKind::Desktop | AppKind::Flatpak, None) => (app_id.to_string(), vec![], true, false),
+        (AppKind::Service, i) => {
+            let name = i.map(|i| i.name).unwrap_or_else(|| app_id.trim_end_matches(".service").to_string());
+            (name, vec![], true, false)
+        }
+        (AppKind::Cli, _) => match app_id.strip_prefix("cli:") {
+            Some(tool) => (tool.to_string(), vec![], false, false),
+            None => (app_id.to_string(), vec![], true, true),
+        },
+    };
+    SeenApp { app_id: app_id.to_string(), name, kind, categories, background, transient }
+}
+
+/// The system's locale (`LANG` in /etc/locale.conf), for users whose app
+/// hasn't said which they use.
+pub fn system_locale() -> Option<String> {
+    let text = std::fs::read_to_string("/etc/locale.conf").ok()?;
+    text.lines().find_map(|l| l.strip_prefix("LANG=")).map(|v| v.trim_matches('"').to_string()).filter(|v| !v.is_empty())
+}
+
+/// Descriptions by user, app and locale, so desktop files are read once.
+#[derive(Default)]
+pub struct Catalog {
+    known: HashMap<(u32, String, Option<String>), SeenApp>,
+}
+
+impl Catalog {
+    pub fn describe(&mut self, uid: u32, app_id: &str, kind: AppKind, locale: Option<&str>) -> SeenApp {
+        let key = (uid, app_id.to_string(), locale.map(String::from));
+        self.known
+            .entry(key)
+            .or_insert_with(|| {
+                let info = (kind != AppKind::Cli).then(|| lookup(&data_dirs(uid), app_id, locale)).flatten();
+                describe(app_id, kind, info)
+            })
+            .clone()
+    }
 }
 
 #[cfg(test)]
@@ -167,6 +215,22 @@ mod tests {
         let start = Instant::now();
         assert_eq!(lookup(&d, "stall", None), None);
         assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn describing_apps() {
+        let info = |no_display| DesktopInfo { name: "Firefox".into(), icon: None, categories: vec!["WebBrowser".into()], no_display };
+        let d = describe("firefox", AppKind::Desktop, Some(info(false)));
+        assert_eq!((d.name.as_str(), d.background, d.transient), ("Firefox", false, false));
+        assert_eq!(d.categories, ["WebBrowser"]);
+        assert!(describe("org.kde.kdeconnect.daemon", AppKind::Desktop, Some(info(true))).background, "NoDisplay");
+        assert!(describe("app.without.a.file", AppKind::Desktop, None).background);
+        let s = describe("syncthing.service", AppKind::Service, None);
+        assert_eq!((s.name.as_str(), s.background), ("syncthing", true));
+        let c = describe("cli:curl", AppKind::Cli, None);
+        assert_eq!((c.name.as_str(), c.background, c.transient), ("curl", false, false));
+        let t = describe("run-r0b1c2.scope", AppKind::Cli, None);
+        assert!(t.background && t.transient);
     }
 
     /// On a machine that has kitty's desktop file, the real directories work.

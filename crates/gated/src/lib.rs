@@ -57,12 +57,16 @@ pub fn saved_users(state_dir: &Path) -> Vec<u32> {
 /// A user's service: their saved settings if any, else the sample (first run),
 /// driving tunnels through `driver`. With `real_tunnels`, the sample starts
 /// as after a restart (routes Idle, apps not running) instead of with the
-/// mock's statuses, since no tunnel is up yet.
-pub fn load_service(state_dir: &Path, uid: u32, driver: Arc<dyn Driver>, real_tunnels: bool) -> Arc<Service> {
+/// mock's statuses, since no tunnel is up yet. With `real_apps` (the app
+/// list comes from the cgroup tree), it starts without the sample's apps.
+pub fn load_service(state_dir: &Path, uid: u32, driver: Arc<dyn Driver>, real_tunnels: bool, real_apps: bool) -> Arc<Service> {
     let store = Store::for_user(state_dir, uid);
     let today = gate_core::now() / 86_400;
     let sample = || {
-        let e = gate_core::sample::sample_engine();
+        let mut e = gate_core::sample::sample_engine();
+        if real_apps {
+            e.apps.clear();
+        }
         if real_tunnels {
             gate_core::state::SavedState::capture(&e).restore(today)
         } else {
@@ -172,6 +176,10 @@ impl Server {
         if let ClientMsg::Hello { client, .. } = &first {
             eprintln!("gated: uid {uid} connected ({client})");
         }
+        let locale = match &first {
+            ClientMsg::Hello { locale, .. } => locale.clone(),
+            _ => None,
+        };
 
         // Everything outgoing goes through the queue to the writer thread.
         let (tx, rx) = mpsc::sync_channel::<ServerMsg>(QUEUE);
@@ -186,6 +194,7 @@ impl Server {
         });
 
         let service = self.service_for(uid);
+        service.set_locale(locale);
         let alive = Arc::new(AtomicBool::new(true));
         let mut subscribed = false;
         while let Ok(Some(msg)) = read_frame::<ClientMsg>(&mut stream) {

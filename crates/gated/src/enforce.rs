@@ -20,7 +20,10 @@ use crate::netlink::Netlink;
 use crate::routing::{self, State, TableSpec};
 use crate::ruleset::{self, Rules, Slot, BLOCK_SLOT, TABLE};
 use crate::stats::Stats;
+use crate::apps::Catalog;
 use crate::watch::Tree;
+use gate_core::engine::SeenApp;
+use gate_core::model::AppKind;
 use gate_core::service::Service;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -240,6 +243,23 @@ impl AppSources {
         paths
     }
 
+    /// `uid`'s running apps, by app id, with their kind.
+    fn running(&self, uid: u32) -> BTreeMap<String, AppKind> {
+        let mut out = BTreeMap::new();
+        for (app_id, paths) in &self.config {
+            if paths.iter().any(|p| exists(p)) {
+                let kind = if app_id.starts_with("cli:") { AppKind::Cli } else { AppKind::Desktop };
+                out.insert(app_id.clone(), kind);
+            }
+        }
+        if let Some(tree) = &self.tree {
+            for s in tree.lock().unwrap_or_else(|e| e.into_inner()).units().values().filter(|s| s.uid == uid) {
+                out.entry(s.app_id.clone()).or_insert(s.kind);
+            }
+        }
+        out
+    }
+
     /// Rescans the tree and logs apps starting and stopping.
     fn scan(&self) {
         let Some(tree) = &self.tree else { return };
@@ -275,6 +295,7 @@ pub struct Enforcer {
     nl: Netlink,
     slots: Arc<SlotTable>,
     apps: Arc<AppSources>,
+    catalog: Catalog,
     stats: Arc<Stats>,
     /// What's in the kernel as far as we know, `None` until first applied:
     /// the table without its app elements, and those elements.
@@ -286,7 +307,7 @@ pub struct Enforcer {
 
 impl Enforcer {
     pub fn new(nl: Netlink, slots: Arc<SlotTable>, apps: Arc<AppSources>, stats: Arc<Stats>) -> Enforcer {
-        Enforcer { nl, slots, apps, stats, structure: None, elements: None, routing: None, checked: Instant::now() }
+        Enforcer { nl, slots, apps, catalog: Catalog::default(), stats, structure: None, elements: None, routing: None, checked: Instant::now() }
     }
 
     /// Everything to enforce for these users.
@@ -315,6 +336,18 @@ impl Enforcer {
     /// Brings the kernel in line with `users`. Returns whether it changed anything.
     pub fn sync(&mut self, users: &[(u32, Arc<Service>)]) -> io::Result<bool> {
         self.apps.scan();
+        // Each user's app list follows what runs (decision 15).
+        let system = crate::apps::system_locale();
+        for (uid, service) in users {
+            let locale = service.locale().or_else(|| system.clone());
+            let seen: Vec<SeenApp> = self
+                .apps
+                .running(*uid)
+                .into_iter()
+                .map(|(app_id, kind)| self.catalog.describe(*uid, &app_id, kind, locale.as_deref()))
+                .collect();
+            service.apps_running(&seen);
+        }
         let (rules, tables) = self.wanted(users)?;
         let routes_only = Rules { routes: rules.routes.clone(), apps: vec![] };
         let structure = ruleset::ruleset(&routes_only).map_err(io::Error::other)?;

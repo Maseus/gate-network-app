@@ -42,7 +42,7 @@ impl Client {
     ) -> io::Result<Client> {
         let mut stream = UnixStream::connect(path)?;
         stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-        write_frame(&mut stream, &ClientMsg::Hello { protocol: PROTOCOL_VERSION, client: name.into() })?;
+        write_frame(&mut stream, &ClientMsg::Hello { protocol: PROTOCOL_VERSION, client: name.into(), locale: user_locale() })?;
         let server = match read_frame::<ServerMsg>(&mut stream)? {
             Some(ServerMsg::Welcome { server, .. }) => server,
             Some(ServerMsg::Refused { reason }) => return Err(io::Error::new(io::ErrorKind::ConnectionRefused, reason)),
@@ -112,4 +112,10 @@ impl Client {
 /// The socket path: `$GATE_SOCKET` if set (dev), else the system path.
 pub fn socket_path() -> std::path::PathBuf {
     std::env::var_os("GATE_SOCKET").map(Into::into).unwrap_or_else(|| crate::protocol::SOCKET_PATH.into())
+}
+
+/// This process's locale for messages, as the C library picks it:
+/// `LC_ALL`, then `LC_MESSAGES`, then `LANG`.
+pub fn user_locale() -> Option<String> {
+    ["LC_ALL", "LC_MESSAGES", "LANG"].iter().find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
 }

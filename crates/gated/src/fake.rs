@@ -23,7 +23,7 @@
 //! This is a test fixture, so it builds interfaces with `ip`; gated's own
 //! routing goes over netlink.
 
-use crate::enforce::{AppSources, SlotTable};
+use crate::enforce::SlotTable;
 use crate::routing::tunnel_iface;
 use crate::stats::{Stats, Ticks};
 use gate_core::driver::{Connected, Driver};
@@ -117,15 +117,14 @@ fn start(slot: u16) -> io::Result<(FarEnd, Ipv4Addr)> {
 pub struct FakeDriver {
     uid: u32,
     slots: Arc<SlotTable>,
-    apps: Arc<AppSources>,
     stats: Arc<Stats>,
     ticks: Mutex<Ticks>,
     tunnels: Mutex<HashMap<String, FarEnd>>,
 }
 
 impl FakeDriver {
-    pub fn new(uid: u32, slots: Arc<SlotTable>, apps: Arc<AppSources>, stats: Arc<Stats>) -> Self {
-        FakeDriver { uid, slots, apps, stats, ticks: Mutex::default(), tunnels: Mutex::default() }
+    pub fn new(uid: u32, slots: Arc<SlotTable>, stats: Arc<Stats>) -> Self {
+        FakeDriver { uid, slots, stats, ticks: Mutex::default(), tunnels: Mutex::default() }
     }
 
     fn tunnels(&self) -> std::sync::MutexGuard<'_, HashMap<String, FarEnd>> {
@@ -168,14 +167,9 @@ impl Driver for FakeDriver {
         vec![] // 6.2
     }
 
-    /// An app runs while one of its cgroups exists (watched tree, `--app-cgroup`).
-    fn app_changes(&self, apps: &[App]) -> Vec<(String, bool)> {
-        apps.iter()
-            .filter_map(|a| {
-                let running = !self.apps.paths(self.uid, &a.app_id).is_empty();
-                (running != a.running).then(|| (a.id.clone(), running))
-            })
-            .collect()
+    /// Running apps come from the cgroup tree (4.5), not the driver.
+    fn app_changes(&self, _apps: &[App]) -> Vec<(String, bool)> {
+        vec![]
     }
 
     /// A tunnel is lost when its far end exits or its interface goes away.

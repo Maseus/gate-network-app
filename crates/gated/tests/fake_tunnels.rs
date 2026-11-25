@@ -265,6 +265,8 @@ fn in_sandbox() {
         return; // only meaningful when sandbox_fake_tunnels runs it
     }
     let (_world, g) = setup("fake");
+    // curl, detected in this test's cgroup (--app-cgroup): unrouted at first.
+    let curl = g.app("cli:curl");
     let report = |what: &str| format!("{what}\n--- gated log\n{}", g.log());
     let r2 = g.tunnel("r2");
     let (_, r2_dns) = gated::fake::addresses(u16::from_str_radix(&r2[5..], 16).unwrap());
@@ -282,7 +284,7 @@ fn in_sandbox() {
     wait_for("Block again", 5, || http(SITE).is_none());
 
     // ---- On a tunnel: traffic and every lookup go through it ----
-    g.send(r#"{"cmd":"moveApp","appId":"a8","routeId":"r2"}"#);
+    g.send(&format!(r#"{{"cmd":"moveApp","appId":"{curl}","routeId":"r2"}}"#));
     wait_for("the app on r2", 5, || http(SITE).as_deref() == Some(r2.as_str()));
     assert_eq!(dns_udp("127.0.0.53"), Some(r2_dns), "a lookup to the resolved stub goes to r2's DNS (decision 9)");
     assert_eq!(dns_udp(&ISP.to_string()), Some(r2_dns), "a lookup to the ISP's server goes to r2's DNS too");
@@ -291,7 +293,7 @@ fn in_sandbox() {
     // ---- A route change: new connections move, open ones stay (decision 3) ----
     let mut pinned = Echo::open(SITE);
     assert_eq!(pinned.who().as_deref(), Some(r2.as_str()));
-    g.send(r#"{"cmd":"moveApp","appId":"a8","routeId":"r3"}"#);
+    g.send(&format!(r#"{{"cmd":"moveApp","appId":"{curl}","routeId":"r3"}}"#));
     wait_for("ProtonVPN (r3) up on demand", 10, || g.status("r3") == "up");
     let r3 = g.tunnel("r3");
     wait_for("new connections on r3", 5, || http(SITE).as_deref() == Some(r3.as_str()));
@@ -353,6 +355,17 @@ fn download(dst: &str, n: usize) {
 }
 
 impl Gated {
+    /// The id gated gave the app with this app id, once it shows up.
+    fn app(&self, app_id: &str) -> String {
+        let mut id = None;
+        wait_for(&format!("{app_id} in the app list"), 5, || {
+            let v: serde_json::Value = serde_json::from_str(&self.ctl(&["json"])).unwrap();
+            id = v["apps"].as_array().unwrap().iter().find(|a| a["appId"] == app_id).map(|a| a["id"].as_str().unwrap().to_string());
+            id.is_some()
+        });
+        id.unwrap()
+    }
+
     /// "Data today" per route, in KB, from the snapshot.
     fn today(&self) -> std::collections::HashMap<String, f64> {
         let v: serde_json::Value = serde_json::from_str(&self.ctl(&["json"])).unwrap();
@@ -366,8 +379,9 @@ fn in_sandbox_stats() {
         return; // only meaningful when sandbox_statistics runs it
     }
     let (_world, g) = setup("stats");
+    let curl = g.app("cli:curl");
     let r2 = g.tunnel("r2");
-    g.send(r#"{"cmd":"moveApp","appId":"a8","routeId":"r2"}"#);
+    g.send(&format!(r#"{{"cmd":"moveApp","appId":"{curl}","routeId":"r2"}}"#));
     wait_for("the app on r2", 5, || http(SITE).as_deref() == Some(r2.as_str()));
     // Let the ticks catch up with that test traffic before taking the baseline.
     std::thread::sleep(Duration::from_millis(2500));

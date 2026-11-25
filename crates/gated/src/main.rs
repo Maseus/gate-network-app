@@ -114,7 +114,7 @@ fn main() {
         (Enforcer::new(nl, Arc::clone(&slots), Arc::clone(&cgroups), Arc::clone(&stats)), slots, cgroups, stats)
     });
     let fakes = fake_tunnels
-        .then(|| enforcer.as_ref().map(|(_, s, c, st)| (Arc::clone(s), Arc::clone(c), Arc::clone(st))))
+        .then(|| enforcer.as_ref().map(|(_, s, _, st)| (Arc::clone(s), Arc::clone(st))))
         .flatten();
 
     // Every change to any user's Gate wakes the enforcer, and so do apps
@@ -130,12 +130,10 @@ fn main() {
     let state_for_users = state.clone();
     let server = Server::new(move |uid| {
         let driver: Arc<dyn Driver> = match &fakes {
-            Some((slots, cgroups, stats)) => {
-                Arc::new(FakeDriver::new(uid, Arc::clone(slots), Arc::clone(cgroups), Arc::clone(stats)))
-            }
+            Some((slots, stats)) => Arc::new(FakeDriver::new(uid, Arc::clone(slots), Arc::clone(stats))),
             None => Arc::new(MockDriver),
         };
-        let service = load_service(&state_for_users, uid, driver, fake_tunnels);
+        let service = load_service(&state_for_users, uid, driver, fake_tunnels, enforcing);
         let w = wake.clone();
         service.subscribe(Box::new(move |_| !matches!(w.try_send(()), Err(mpsc::TrySendError::Disconnected(_)))));
         service

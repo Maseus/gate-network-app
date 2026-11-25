@@ -84,7 +84,7 @@ fn subscribers_get_a_snapshot_now_and_after_changes() {
 fn wrong_version_is_refused() {
     let path = start();
     let mut s = UnixStream::connect(&path).unwrap();
-    write_frame(&mut s, &ClientMsg::Hello { protocol: 999, client: "old".into() }).unwrap();
+    write_frame(&mut s, &ClientMsg::Hello { protocol: 999, client: "old".into(), locale: None }).unwrap();
     match read_frame::<ServerMsg>(&mut s).unwrap() {
         Some(ServerMsg::Refused { reason }) => assert!(reason.contains("999")),
         other => panic!("expected refusal, got {other:?}"),
@@ -123,7 +123,7 @@ fn start_with_state(dir: &Path) -> PathBuf {
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).unwrap();
     let dir = dir.to_path_buf();
-    let server = Server::new(move |uid| gated::load_service(&dir, uid, Arc::new(MockDriver), false));
+    let server = Server::new(move |uid| gated::load_service(&dir, uid, Arc::new(MockDriver), false, false));
     thread::spawn(move || server.serve(listener));
     path
 }

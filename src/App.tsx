@@ -23,6 +23,12 @@ export function App() {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [savedShown, setSavedShown] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // A view preference, kept per device like the layout.
+  const [showBackground, setShowBackground] = useState(() => localStorage.getItem('gate.showBackground') === '1');
+  const toggleBackground = () => setShowBackground(v => {
+    localStorage.setItem('gate.showBackground', v ? '0' : '1');
+    return !v;
+  });
   const savedTimer = useRef<number>();
   const errorTimer = useRef<number>();
 
@@ -221,6 +227,18 @@ export function App() {
         <button type="button" className="tool tool-ghost" onClick={resetLayout}>Reset</button>
         <div className="tool-sep" aria-hidden="true" />
         <button type="button" className="tool" onClick={() => setGroupsOpen(true)}>Groups</button>
+        {snap.apps.some(a => a.background) && (
+          <button
+            type="button"
+            className="tool"
+            aria-pressed={showBackground}
+            title="Daemons and services: routable, but rarely what you're looking for"
+            onClick={toggleBackground}
+          >
+            <span className="tool-check" aria-hidden="true" />
+            Background apps ({snap.apps.filter(a => a.background).length})
+          </button>
+        )}
         <div className="saved" aria-live="polite" style={{ opacity: savedShown ? 1 : 0 }}>
           {savedShown ? 'Layout saved' : ''}
         </div>
@@ -267,6 +285,7 @@ export function App() {
           onMoveApp={(appId, routeId) => call(api.moveApp(appId, routeId))}
           onMoveGroup={(groupId, routeId) => call(api.setGroupRoute(groupId, routeId))}
           fitSignal={fitSignal}
+          showBackground={showBackground}
         />
         {selected !== null && (
           <DetailPanel

@@ -27,6 +27,8 @@ interface Props {
   onMoveGroup: (groupId: string, routeId: string) => void;
   /** Changes whenever the view should go back to zoom-to-fit (Tidy, Reset). */
   fitSignal: number;
+  /** Show background apps (decision 15). Search finds them either way. */
+  showBackground: boolean;
 }
 
 type Drag =
@@ -156,7 +158,10 @@ export function RouteMap(p: Props) {
     const route = routeId ? routes.find(r => r.id === routeId) ?? null : null;
     const key = keyOf(routeId);
     const at = pos[key];
-    const rows = snap.apps.filter(a => (eff[a.id]?.routeId ?? '') === routeId).map(a => appRow(a, route));
+    const rows = snap.apps
+      .filter(a => (eff[a.id]?.routeId ?? '') === routeId)
+      .map(a => appRow(a, route))
+      .filter(r => p.showBackground || !r.app.background || r.match);
     // Apps that are here because of a group sit under one expandable row per group.
     const grouped = new Map<string, AppRow[]>();
     const single: Entry[] = [];

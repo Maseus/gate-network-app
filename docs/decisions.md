@@ -237,6 +237,24 @@ The panel says which rule applied, e.g. "via group Browsers". Moving a single ap
 
 **Rejected:** sign-in from the start (much more up-front work on an unofficial API); dropping the Proton type (loses the Proton-specific polish).
 
+
+## 15. Which detected apps the app list shows (2026-11-25)
+
+**Problem:** on the dev machine gated found 16 units in the session, and only a few (kitty, Steam, Syncthing, KDE Connect) are apps anyone would route. The rest is desktop plumbing: D-Bus services (notifications, kwallet, KSplash, a11y), dconf, portals, Discover's notifier. Listing all of it buries the apps people care about; hiding it would leave it blocked under Block with no way to route it.
+
+**Decision: everything is listed; plumbing goes under "Background apps", collapsed by default.** Everything stays routable.
+
+- **Shown:** desktop apps and Flatpaks with a desktop entry that isn't `NoDisplay`, and `gate run` tools.
+- **Background:** desktop entries with `NoDisplay=true` (autostart daemons such as KDE Connect's), desktop ids without a desktop file, user services (Syncthing, dconf, portals), D-Bus services, and other scopes.
+- **Scopes nothing names** (`systemd-run --user --scope`, `run-r….scope`) get a new id every run, so they're listed only while running and not saved.
+- **Newly seen apps** start unrouted: their group's route if one matches (decision 6), else the unrouted policy. Under Block that means blocked, background apps included: that's what Block means, and the first-run experience (8.2) has to explain it.
+- **Names and categories** come from the desktop file (4.3), in the user's language: the app tells gated its locale when it connects.
+- **With detection on, the first-run sample has no apps**, only its routes and groups: the app list is the machine's.
+
+**Rejected:** hiding plumbing entirely (unroutable, so stuck blocked under Block); a hand-kept list of known plumbing (never complete).
+
+**Model impact:** `App` gains `background` (and `transient`, not saved, for unnamed scopes).
+
 ---
 
 **Validated (2026-11-20):** `spikes/netroute/` exercised decisions 1–3 on the dev machine (15/15 passed): cgroup-based per-app routing, fail closed when a tunnel dies, and pinning of running connections on a route change. Implementation rules are in `spikes/netroute/FINDINGS.md`. The two issues it left open were decided as 9 (DNS) and 10 (LAN).

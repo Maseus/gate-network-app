@@ -82,6 +82,8 @@ pub struct AppConfig {
     pub route_id: Option<String>,
     #[serde(default)]
     pub locked: bool,
+    #[serde(default)]
+    pub background: bool,
 }
 
 /// Data counted today, so a restart doesn't reset "Data today".
@@ -120,6 +122,7 @@ impl SavedState {
             apps: e
                 .apps
                 .iter()
+                .filter(|a| !a.transient)
                 .map(|a| AppConfig {
                     id: a.id.clone(),
                     app_id: a.app_id.clone(),
@@ -128,6 +131,7 @@ impl SavedState {
                     categories: a.categories.clone(),
                     route_id: a.route_id.clone(),
                     locked: a.locked,
+                    background: a.background,
                 })
                 .collect(),
             today: Today { day: e.today_day, kb: e.today.clone() },
@@ -165,6 +169,8 @@ impl SavedState {
                 locked: c.locked,
                 running: false,
                 tried_at: None,
+                background: c.background,
+                transient: false,
             })
             .collect();
         let today = if self.today.day == today_day { self.today.kb } else { HashMap::new() };

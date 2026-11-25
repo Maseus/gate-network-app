@@ -34,6 +34,18 @@ pub struct Engine {
     next_id: u64,
 }
 
+/// An app the OS says is running now (roadmap 4.5), with what gated knows
+/// about it from its unit and desktop file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeenApp {
+    pub app_id: String,
+    pub name: String,
+    pub kind: AppKind,
+    pub categories: Vec<String>,
+    pub background: bool,
+    pub transient: bool,
+}
+
 /// What the ticker should hand to the driver.
 #[derive(Debug, Default)]
 pub struct Plan {
@@ -109,7 +121,7 @@ impl Engine {
         loop {
             let id = format!("{prefix}{}", self.next_id);
             self.next_id += 1;
-            if self.route(&id).is_none() && self.group(&id).is_none() {
+            if self.route(&id).is_none() && self.group(&id).is_none() && !self.apps.iter().any(|a| a.id == id) {
                 return id;
             }
         }
@@ -133,6 +145,55 @@ impl Engine {
 
     fn app_mut(&mut self, id: &str) -> Result<&mut App, String> {
         self.apps.iter_mut().find(|a| a.id == id).ok_or_else(|| format!("no app {id}"))
+    }
+
+    /// Makes the app list match what's running (decision 15): apps in
+    /// `running` are running, with name, categories and background from the
+    /// OS; others aren't, and transient ones are dropped. An app seen for the
+    /// first time is added unrouted, so its group or the policy decides.
+    /// Returns whether anything changed.
+    pub fn apps_seen(&mut self, running: &[SeenApp]) -> bool {
+        let mut changed = false;
+        for seen in running {
+            match self.apps.iter_mut().find(|a| a.app_id == seen.app_id) {
+                Some(a) => {
+                    let new = (true, seen.name.as_str(), &seen.categories, seen.background, seen.transient);
+                    if (a.running, a.name.as_str(), &a.categories, a.background, a.transient) != new {
+                        a.running = true;
+                        a.name = seen.name.clone();
+                        a.categories = seen.categories.clone();
+                        a.background = seen.background;
+                        a.transient = seen.transient;
+                        changed = true;
+                    }
+                }
+                None => {
+                    let id = self.fresh_id("app-");
+                    self.apps.push(App {
+                        id,
+                        app_id: seen.app_id.clone(),
+                        name: seen.name.clone(),
+                        kind: seen.kind,
+                        categories: seen.categories.clone(),
+                        route_id: None,
+                        locked: false,
+                        running: true,
+                        tried_at: None,
+                        background: seen.background,
+                        transient: seen.transient,
+                    });
+                    changed = true;
+                }
+            }
+        }
+        let before = self.apps.len();
+        self.apps.retain(|a| !a.transient || running.iter().any(|s| s.app_id == a.app_id));
+        changed |= self.apps.len() != before;
+        for a in self.apps.iter_mut().filter(|a| a.running && !running.iter().any(|s| s.app_id == a.app_id)) {
+            a.running = false;
+            changed = true;
+        }
+        changed
     }
 
     // ---- Where traffic goes ----------------------------------------------
@@ -614,6 +675,8 @@ mod tests {
             locked: false,
             running: true,
             tried_at: None,
+            background: false,
+            transient: false,
         }
     }
 
@@ -939,5 +1002,57 @@ mod tests {
         assert!(e.set_lan(&d, LanMode::Block).is_err());
         let w = e.add_route(RouteType::Wg, "");
         assert!(e.set_lan(&w, LanMode::Block).is_ok());
+    }
+
+    fn seen(app_id: &str, cats: &[&str]) -> SeenApp {
+        SeenApp {
+            app_id: app_id.into(),
+            name: app_id.into(),
+            kind: AppKind::Desktop,
+            categories: cats.iter().map(|c| c.to_string()).collect(),
+            background: false,
+            transient: false,
+        }
+    }
+
+    #[test]
+    fn detected_apps_join_the_list() {
+        let mut e = Engine::new(vec![route("r1", RouteStatus::Up, "")], vec![], vec![category("g-web", "WebBrowser", "r1")], HashMap::new());
+        // A browser: its category group routes it. Something else: unrouted (Block).
+        assert!(e.apps_seen(&[seen("firefox", &["Network", "WebBrowser"]), seen("org.example.Tool", &[])]));
+        let id = |e: &Engine, app_id: &str| e.apps.iter().find(|a| a.app_id == app_id).map(|a| a.id.clone()).unwrap();
+        let ff = id(&e, "firefox");
+        assert_eq!(e.destination(e.apps.iter().find(|a| a.id == ff).unwrap()), Dest::Route("r1".into()));
+        let tool = id(&e, "org.example.Tool");
+        assert_eq!(e.destination(e.apps.iter().find(|a| a.id == tool).unwrap()), Dest::Blocked);
+        assert_ne!(ff, tool);
+        assert!(e.apps.iter().all(|a| a.running && a.route_id.is_none()));
+        // Seen again: nothing changes, same ids.
+        assert!(!e.apps_seen(&[seen("firefox", &["Network", "WebBrowser"]), seen("org.example.Tool", &[])]));
+        assert_eq!(id(&e, "firefox"), ff);
+        // Firefox quits: still listed, not running.
+        assert!(e.apps_seen(&[seen("org.example.Tool", &[])]));
+        assert!(!e.apps.iter().find(|a| a.id == ff).unwrap().running);
+    }
+
+    #[test]
+    fn transient_apps_go_when_they_stop() {
+        let mut e = Engine::new(vec![], vec![], vec![], HashMap::new());
+        let scope = SeenApp { transient: true, background: true, kind: AppKind::Cli, ..seen("run-r0b1c2.scope", &[]) };
+        e.apps_seen(&[scope.clone(), seen("kitty", &[])]);
+        assert_eq!(e.apps.len(), 2);
+        assert!(crate::state::SavedState::capture(&e).apps.iter().all(|a| a.app_id != "run-r0b1c2.scope"), "never saved");
+        e.apps_seen(&[seen("kitty", &[])]);
+        assert_eq!(e.apps.iter().map(|a| a.app_id.as_str()).collect::<Vec<_>>(), ["kitty"]);
+    }
+
+    #[test]
+    fn new_app_ids_never_collide() {
+        let mut e = Engine::new(vec![], vec![app("app-1", None)], vec![], HashMap::new());
+        e.apps_seen(&[seen("org.example.A", &[]), seen("org.example.B", &[])]);
+        let mut ids: Vec<&str> = e.apps.iter().map(|a| a.id.as_str()).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 3);
     }
 }

@@ -57,6 +57,10 @@ export interface App {
   running: boolean;
   /** Unix seconds of the last blocked attempt. */
   triedAt: number | null;
+  /** Desktop plumbing (daemons, services), listed under Background apps (decision 15). */
+  background: boolean;
+  /** Listed only while running (scopes with a new name every run). */
+  transient: boolean;
 }
 
 export interface Group {

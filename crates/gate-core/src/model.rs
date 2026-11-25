@@ -163,6 +163,14 @@ pub struct App {
     pub running: bool,
     /// Unix seconds of the last blocked connection attempt.
     pub tried_at: Option<u64>,
+    /// Desktop plumbing (daemons, services): listed under "Background apps"
+    /// (decision 15). Still routable.
+    #[serde(default)]
+    pub background: bool,
+    /// Listed only while running and never saved: scopes with a new name on
+    /// every run (`run-r….scope`).
+    #[serde(default)]
+    pub transient: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]

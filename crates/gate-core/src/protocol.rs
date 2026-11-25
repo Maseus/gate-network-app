@@ -35,7 +35,14 @@ pub const SOCKET_PATH: &str = "/run/gate/gated.sock";
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum ClientMsg {
-    Hello { protocol: u32, client: String },
+    Hello {
+        protocol: u32,
+        client: String,
+        /// The user's locale (`LANG`-style), for app names (decision 15).
+        /// Optional, so older clients still connect.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        locale: Option<String>,
+    },
     Request { id: u64, command: Command },
     /// Start receiving snapshots.
     Subscribe,
@@ -213,7 +220,7 @@ mod tests {
         for (i, command) in every_command().into_iter().enumerate() {
             round_trip(ClientMsg::Request { id: i as u64, command });
         }
-        round_trip(ClientMsg::Hello { protocol: PROTOCOL_VERSION, client: "gate-app".into() });
+        round_trip(ClientMsg::Hello { protocol: PROTOCOL_VERSION, client: "gate-app".into(), locale: Some("sv_SE.UTF-8".into()) });
         round_trip(ClientMsg::Subscribe);
     }
 
@@ -254,9 +261,9 @@ mod tests {
 
     #[test]
     fn handshake_checks_the_version() {
-        let ok = answer_hello(&ClientMsg::Hello { protocol: PROTOCOL_VERSION, client: "t".into() });
+        let ok = answer_hello(&ClientMsg::Hello { protocol: PROTOCOL_VERSION, client: "t".into(), locale: None });
         assert!(matches!(ok, ServerMsg::Welcome { protocol: PROTOCOL_VERSION, .. }));
-        let old = answer_hello(&ClientMsg::Hello { protocol: 0, client: "t".into() });
+        let old = answer_hello(&ClientMsg::Hello { protocol: 0, client: "t".into(), locale: None });
         assert!(matches!(old, ServerMsg::Refused { reason } if reason.contains("protocol 0")));
         assert!(matches!(answer_hello(&ClientMsg::Subscribe), ServerMsg::Refused { .. }));
     }
