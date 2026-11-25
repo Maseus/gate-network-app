@@ -10,7 +10,7 @@ From the phase 1 UI (mock backend) to a real, shippable per-app router, in small
 - New design questions are decided before the step that needs them and recorded in `docs/decisions.md`, as for 1–10. They're marked ◆ below.
 - Rules from the spikes (`spikes/netroute/FINDINGS.md`, `spikes/dnslan/FINDINGS.md`) are requirements, not suggestions.
 
-Done so far: phase 1 UI, decisions 1–10, the netroute spike (15/15) and the DNS/LAN spike (32/32).
+Done so far: phase 1 UI, decisions 1–14, the netroute spike (15/15), the DNS/LAN spike (32/32) and phase 2.
 
 ---
 
@@ -24,7 +24,7 @@ Goal: the privileged helper exists, runs the engine, and the UI talks to it. Sti
 - [x] **2.4 `gated` serves the mock.** Move `MockDriver`, the ticker and the sample data into `gated`. It listens on the socket and applies 2.3. *Verify:* run it as your user on a dev socket path; a small CLI (`gatectl snapshot`) prints the state.
 - [x] **2.5 The app becomes a client.** A `RemoteDriver` in the app connects to `gated`, forwards commands and relays snapshots. It reconnects when `gated` restarts, and the UI shows "Gate service not running". *Verify:* manual. Kill and restart `gated` while the app is open.
 - [x] **2.6 Persistence.** `gated` saves routes, groups, assignments and settings to `/var/lib/gate/state.json` (dev: a local path) and loads them at start. Sample data is used only on first run. *Verify:* unit tests for load/save/migration; restart keeps your edits.
-- [ ] **2.7 systemd unit (dev install).** `gated.service`, a `just`/script recipe to install it locally, and the socket in `/run/gate/`. *Verify:* manual. `systemctl start gated`, then the app connects.
+- [x] **2.7 systemd unit (dev install).** `gated.service`, a `just`/script recipe to install it locally, and the socket in `/run/gate/`. *Verify:* manual. `systemctl start gated`, then the app connects.
 
 ## Phase 3 — kernel enforcement, on fake tunnels
 
