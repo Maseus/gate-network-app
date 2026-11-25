@@ -2,6 +2,7 @@
 //!
 //!     gatectl status              routes and app counts
 //!     gatectl watch               one line per snapshot until Ctrl-C
+//!     gatectl json                the full snapshot, as JSON
 //!     gatectl send '<json>'       send one command, e.g. '{"cmd":"disconnect","id":"r2"}'
 //!
 //! Uses `$GATE_SOCKET` if set, else /run/gate/gated.sock.
@@ -37,6 +38,13 @@ fn main() {
                 other => die(&format!("unexpected reply: {other:?}")),
             }
         }
+        Some("json") => {
+            let client = connect(|_| {});
+            match client.request(Command::GetSnapshot) {
+                Ok(ReplyData::Snapshot(s)) => println!("{}", serde_json::to_string_pretty(&s).unwrap_or_default()),
+                other => die(&format!("unexpected reply: {other:?}")),
+            }
+        }
         Some("watch") => {
             let client = connect(|s| println!("{}", one_line(&s)));
             client.subscribe().unwrap_or_else(|e| die(&e.to_string()));
@@ -54,7 +62,7 @@ fn main() {
                 Err(msg) => die(&msg),
             }
         }
-        Some(other) => die(&format!("unknown command {other}; try status, watch or send")),
+        Some(other) => die(&format!("unknown command {other}; try status, watch, json or send")),
     }
 }
 

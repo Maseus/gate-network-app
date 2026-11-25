@@ -7,6 +7,8 @@
 //! and it answers
 //! - HTTP on port 80 with `<its name> <client address>`,
 //! - a line echo on port 7, each line prefixed with its name,
+//! - a sink on port 9 (discard: reads and drops everything), and on port 19
+//!   a source: send `N\n`, get N bytes back (for counting traffic, 3.5),
 //! - DNS on port 53 (UDP and TCP): every A query gets its own address,
 //!
 //! so an answer tells which tunnel carried the request. The child's stdin is a
@@ -23,6 +25,7 @@
 
 use crate::enforce::{live_cgroups, AppCgroups, SlotTable};
 use crate::routing::tunnel_iface;
+use crate::stats::{Stats, Ticks};
 use gate_core::driver::{Connected, Driver};
 use gate_core::model::{App, ErrorKind, Route, RouteStatus, RouteType};
 use std::collections::HashMap;
@@ -115,12 +118,14 @@ pub struct FakeDriver {
     uid: u32,
     slots: Arc<SlotTable>,
     cgroups: Arc<AppCgroups>,
+    stats: Arc<Stats>,
+    ticks: Mutex<Ticks>,
     tunnels: Mutex<HashMap<String, FarEnd>>,
 }
 
 impl FakeDriver {
-    pub fn new(uid: u32, slots: Arc<SlotTable>, cgroups: Arc<AppCgroups>) -> Self {
-        FakeDriver { uid, slots, cgroups, tunnels: Mutex::default() }
+    pub fn new(uid: u32, slots: Arc<SlotTable>, cgroups: Arc<AppCgroups>, stats: Arc<Stats>) -> Self {
+        FakeDriver { uid, slots, cgroups, stats, ticks: Mutex::default(), tunnels: Mutex::default() }
     }
 
     fn tunnels(&self) -> std::sync::MutexGuard<'_, HashMap<String, FarEnd>> {
@@ -149,9 +154,14 @@ impl Driver for FakeDriver {
         self.tunnels().remove(&route.id);
     }
 
+    /// Real bytes from Gate's counters (3.5): KB since the last tick.
     fn rates(&self, routes: &[Route], _load: &HashMap<String, usize>) -> HashMap<String, f64> {
-        // Real counters arrive with 3.5.
-        routes.iter().map(|r| (r.id.clone(), 0.0)).collect()
+        let totals = self.stats.totals();
+        let per_route = routes.iter().map(|r| {
+            let bytes = self.slots.get(self.uid, &r.id).and_then(|s| totals.get(&s).copied()).unwrap_or(0);
+            (r.id.clone(), bytes)
+        });
+        self.ticks.lock().unwrap_or_else(|e| e.into_inner()).kb(per_route.collect::<Vec<_>>())
     }
 
     fn blocked_attempts(&self, _blocked: &[&App]) -> Vec<String> {
@@ -227,6 +237,27 @@ pub fn far_end(args: &[String]) -> ! {
     let echo = TcpListener::bind("0.0.0.0:7").unwrap_or_else(|e| fail(format!("port 7: {e}")));
     let dns_udp = UdpSocket::bind("0.0.0.0:53").unwrap_or_else(|e| fail(format!("port 53: {e}")));
     let dns_tcp = TcpListener::bind("0.0.0.0:53").unwrap_or_else(|e| fail(format!("port 53/tcp: {e}")));
+    let sink = TcpListener::bind("0.0.0.0:9").unwrap_or_else(|e| fail(format!("port 9: {e}")));
+    let source = TcpListener::bind("0.0.0.0:19").unwrap_or_else(|e| fail(format!("port 19: {e}")));
+    serve_tcp(sink, |mut s| {
+        let _ = io::copy(&mut s, &mut io::sink());
+    });
+    serve_tcp(source, |s| {
+        let mut out = s.try_clone().expect("clone");
+        let mut line = String::new();
+        if BufReader::new(s).read_line(&mut line).is_err() {
+            return;
+        }
+        let Ok(mut n) = line.trim().parse::<u64>() else { return };
+        let chunk = [0u8; 16 * 1024];
+        while n > 0 {
+            let k = n.min(chunk.len() as u64) as usize;
+            if out.write_all(&chunk[..k]).is_err() {
+                return;
+            }
+            n -= k as u64;
+        }
+    });
     serve_tcp(http, {
         let tag = tag.clone();
         move |mut s| {

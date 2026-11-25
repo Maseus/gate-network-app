@@ -13,6 +13,7 @@ pub mod fake;
 pub mod netlink;
 pub mod routing;
 pub mod ruleset;
+pub mod stats;
 
 use gate_core::driver::Driver;
 use gate_core::model::Snapshot;

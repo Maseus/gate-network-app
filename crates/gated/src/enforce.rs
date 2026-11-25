@@ -19,6 +19,7 @@
 use crate::netlink::Netlink;
 use crate::routing::{self, State, TableSpec};
 use crate::ruleset::{self, Rules, Slot, BLOCK_SLOT, TABLE};
+use crate::stats::Stats;
 use gate_core::service::Service;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -228,6 +229,7 @@ pub struct Enforcer {
     nl: Netlink,
     slots: Arc<SlotTable>,
     cgroups: Arc<AppCgroups>,
+    stats: Arc<Stats>,
     /// What's in the kernel as far as we know; `None` until first applied.
     script: Option<String>,
     routing: Option<State>,
@@ -235,8 +237,8 @@ pub struct Enforcer {
 }
 
 impl Enforcer {
-    pub fn new(nl: Netlink, slots: Arc<SlotTable>, cgroups: Arc<AppCgroups>) -> Enforcer {
-        Enforcer { nl, slots, cgroups, script: None, routing: None, checked: Instant::now() }
+    pub fn new(nl: Netlink, slots: Arc<SlotTable>, cgroups: Arc<AppCgroups>, stats: Arc<Stats>) -> Enforcer {
+        Enforcer { nl, slots, cgroups, stats, script: None, routing: None, checked: Instant::now() }
     }
 
     /// Everything to enforce for these users.
@@ -282,7 +284,9 @@ impl Enforcer {
         changed |= !routing::reconcile(&mut self.nl, &overlap(&old, &want))?.is_empty();
         // 2. The new nft table.
         if script_changed {
-            nft(&script)?;
+            // Replacing the table restarts its counters; keep the totals.
+            let live = rules.routes.iter().map(|r| r.slot).collect();
+            self.stats.replacing(&live, || nft(&script))?;
             self.script = Some(script);
             changed = true;
         }

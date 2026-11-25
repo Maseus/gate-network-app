@@ -30,15 +30,15 @@ fn own_cgroup() -> Option<String> {
     (gated::ruleset::cgroup_level(&cg) == Some(5)).then_some(cg)
 }
 
-#[test]
-fn sandbox_fake_tunnels() {
+/// Re-runs this binary's test `inner` under `unshare -rn`.
+fn run_in_sandbox(inner: &str) {
     if own_cgroup().is_none() && !require() {
         return eprintln!("SKIPPED: not running in an app cgroup");
     }
     let out = Command::new("unshare")
         .arg("-rn")
         .arg(std::env::current_exe().unwrap())
-        .args(["--exact", "in_sandbox", "--nocapture", "--test-threads=1"])
+        .args(["--exact", inner, "--nocapture", "--test-threads=1"])
         .env(INNER, "1")
         .output();
     let out = match out {
@@ -51,6 +51,16 @@ fn sandbox_fake_tunnels() {
         return eprintln!("SKIPPED: {text}");
     }
     assert!(out.status.success() && text.contains("1 passed"), "{text}");
+}
+
+#[test]
+fn sandbox_fake_tunnels() {
+    run_in_sandbox("in_sandbox");
+}
+
+#[test]
+fn sandbox_statistics() {
+    run_in_sandbox("in_sandbox_stats");
 }
 
 // ---- Helpers ---------------------------------------------------------------
@@ -197,17 +207,30 @@ fn links() -> String {
 
 // ---- The test --------------------------------------------------------------
 
-#[test]
-fn in_sandbox() {
-    if std::env::var_os(INNER).is_none() {
-        return; // only meaningful when sandbox_fake_tunnels runs it
+/// A sandboxed world: a fake ISP as the uplink, and gated running the
+/// sample (from scratch) for uid 0, with its Always route (r2) up.
+struct World {
+    isp: Child,
+    dir: PathBuf,
+    socket: PathBuf,
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        let _ = self.isp.kill();
+        let _ = self.isp.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+        let _ = std::fs::remove_file(&self.socket);
     }
+}
+
+fn setup(name: &str) -> (World, Gated) {
     let cgroup = own_cgroup().expect("an app cgroup");
-    let dir = std::env::temp_dir().join(format!("gate-fake-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("gate-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     // Unix socket paths are short (108 bytes).
-    let socket = PathBuf::from(format!("/tmp/gate-fake-{}.sock", std::process::id()));
+    let socket = PathBuf::from(format!("/tmp/gate-{name}-{}.sock", std::process::id()));
 
     // ---- The uplink: a fake ISP, also a fake far end ----
     ip("link set lo up");
@@ -231,9 +254,18 @@ fn in_sandbox() {
     assert_eq!(http(SITE).as_deref(), Some("isp"), "baseline: before gated, the ISP answers");
 
     let g = Gated::start(&dir, &socket, &cgroup);
-    let report = |what: &str| format!("{what}\n--- gated log\n{}", g.log());
     g.ctl(&["status"]); // uid 0's Gate: the sample, from scratch
     wait_for("Home WireGuard (r2, always on) up", 10, || g.status("r2") == "up");
+    (World { isp, dir, socket }, g)
+}
+
+#[test]
+fn in_sandbox() {
+    if std::env::var_os(INNER).is_none() {
+        return; // only meaningful when sandbox_fake_tunnels runs it
+    }
+    let (_world, g) = setup("fake");
+    let report = |what: &str| format!("{what}\n--- gated log\n{}", g.log());
     let r2 = g.tunnel("r2");
     let (_, r2_dns) = gated::fake::addresses(u16::from_str_radix(&r2[5..], 16).unwrap());
 
@@ -290,8 +322,90 @@ fn in_sandbox() {
     assert_eq!(http(SITE), None, "after gated died, the app reached the internet");
     assert_eq!(dns_udp("127.0.0.53"), None, "after gated died, the app resolved a name");
     assert_eq!(pinned.who(), None, "the pinned connection died with its tunnel");
-    let _ = isp.kill();
-    let _ = isp.wait();
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_file(&socket);
+}
+
+// ---- Statistics (roadmap 3.5) ----------------------------------------------
+
+/// Sends `n` bytes to a far end's sink (port 9), in 50 KB pieces every
+/// `pace`, so the transfer is still going when something else happens.
+fn upload(dst: &str, n: usize, pace: Duration) {
+    let mut s = TcpStream::connect_timeout(&format!("{dst}:9").parse().unwrap(), Duration::from_secs(2)).unwrap();
+    let piece = vec![0u8; 50_000];
+    for _ in 0..n / piece.len() {
+        s.write_all(&piece).unwrap();
+        std::thread::sleep(pace);
+    }
+    s.shutdown(std::net::Shutdown::Write).unwrap();
+    let _ = s.read(&mut [0u8; 1]); // until the far end closes
+}
+
+/// Fetches `n` bytes from a far end's source (port 19).
+fn download(dst: &str, n: usize) {
+    let mut s = TcpStream::connect_timeout(&format!("{dst}:19").parse().unwrap(), Duration::from_secs(2)).unwrap();
+    writeln!(s, "{n}").unwrap();
+    let mut got = 0;
+    let mut buf = vec![0u8; 64 * 1024];
+    while got < n {
+        let k = s.read(&mut buf).unwrap();
+        assert!(k > 0, "the source stopped after {got} of {n} bytes");
+        got += k;
+    }
+}
+
+impl Gated {
+    /// "Data today" per route, in KB, from the snapshot.
+    fn today(&self) -> std::collections::HashMap<String, f64> {
+        let v: serde_json::Value = serde_json::from_str(&self.ctl(&["json"])).unwrap();
+        v["today"].as_object().unwrap().iter().map(|(k, x)| (k.clone(), x.as_f64().unwrap())).collect()
+    }
+}
+
+#[test]
+fn in_sandbox_stats() {
+    if std::env::var_os(INNER).is_none() {
+        return; // only meaningful when sandbox_statistics runs it
+    }
+    let (_world, g) = setup("stats");
+    let r2 = g.tunnel("r2");
+    g.send(r#"{"cmd":"moveApp","appId":"a8","routeId":"r2"}"#);
+    wait_for("the app on r2", 5, || http(SITE).as_deref() == Some(r2.as_str()));
+    // Let the ticks catch up with that test traffic before taking the baseline.
+    std::thread::sleep(Duration::from_millis(2500));
+    let before = g.today();
+
+    // 5 MB through r2: 4 MB up, paced over about 2 s, with the nft table
+    // replaced twice in the middle (adding a route does that, and restarts
+    // its counters), then 1 MB down.
+    let socket = g.socket.clone();
+    let changes = std::thread::spawn(move || {
+        let send = |json: &str| {
+            let out = Command::new(env!("CARGO_BIN_EXE_gatectl")).args(["send", json]).env("GATE_SOCKET", &socket).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        };
+        std::thread::sleep(Duration::from_millis(700));
+        send(r#"{"cmd":"addRoute","kind":"wg","name":"Replaces the table"}"#);
+        std::thread::sleep(Duration::from_millis(600));
+        send(r#"{"cmd":"addRoute","kind":"wg","name":"And again"}"#);
+    });
+    upload(SITE, 4_000_000, Duration::from_millis(25));
+    changes.join().unwrap();
+    download(SITE, 1_000_000);
+    std::thread::sleep(Duration::from_millis(2500));
+    let after = g.today();
+
+    let delta = |r: &str| after.get(r).copied().unwrap_or(0.0) - before.get(r).copied().unwrap_or(0.0);
+    let kb = delta("r2");
+    eprintln!("r2 counted {kb:.0} KB for 5000 KB of payload");
+    // Headers and ACKs add a little (less than per-packet maths suggests:
+    // the counters see GSO super-packets). Each table replacement loses the
+    // traffic of its few milliseconds (see stats.rs): ~1-2% here, at 2 MB/s
+    // through two replacements. Without folding the old counts in, more than
+    // half goes missing.
+    assert!((4800.0..5500.0).contains(&kb), "r2 counted {kb:.0} KB for 5000 KB of payload\n{}", g.log());
+    for r in ["r1", "r3", "r4", "r5"] {
+        assert!(delta(r).abs() < 1.0, "{r} counted {:.1} KB it didn't carry", delta(r));
+    }
+    // Idle again: throughput back to zero.
+    let v: serde_json::Value = serde_json::from_str(&g.ctl(&["json"])).unwrap();
+    assert_eq!(v["rates"]["r2"].as_f64(), Some(0.0), "r2's rate once idle");
 }

@@ -28,6 +28,7 @@ use gate_core::driver::{Driver, MockDriver};
 use gated::enforce::{self, AppCgroups, Enforcer, SlotTable};
 use gated::fake::{self, FakeDriver};
 use gated::netlink::Netlink;
+use gated::stats::Stats;
 use gated::{load_service, saved_users, state_dir, Server};
 use nix::sys::signal::{SigSet, Signal};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
@@ -107,16 +108,21 @@ fn main() {
         let mut nl = Netlink::open().unwrap_or_else(|e| die(&format!("can't enforce: {e} (gated needs CAP_NET_ADMIN)")));
         let slots = SlotTable::open(&state, &mut nl).unwrap_or_else(|e| die(&format!("can't enforce: {e} (gated needs CAP_NET_ADMIN)")));
         let cgroups = Arc::new(cgroups);
-        (Enforcer::new(nl, Arc::clone(&slots), Arc::clone(&cgroups)), slots, cgroups)
+        let stats = Arc::new(Stats::kernel());
+        (Enforcer::new(nl, Arc::clone(&slots), Arc::clone(&cgroups), Arc::clone(&stats)), slots, cgroups, stats)
     });
-    let fakes = fake_tunnels.then(|| enforcer.as_ref().map(|(_, s, c)| (Arc::clone(s), Arc::clone(c)))).flatten();
+    let fakes = fake_tunnels
+        .then(|| enforcer.as_ref().map(|(_, s, c, st)| (Arc::clone(s), Arc::clone(c), Arc::clone(st))))
+        .flatten();
 
     // Every change to any user's Gate wakes the enforcer.
     let (wake, woken) = mpsc::sync_channel::<()>(1);
     let state_for_users = state.clone();
     let server = Server::new(move |uid| {
         let driver: Arc<dyn Driver> = match &fakes {
-            Some((slots, cgroups)) => Arc::new(FakeDriver::new(uid, Arc::clone(slots), Arc::clone(cgroups))),
+            Some((slots, cgroups, stats)) => {
+                Arc::new(FakeDriver::new(uid, Arc::clone(slots), Arc::clone(cgroups), Arc::clone(stats)))
+            }
             None => Arc::new(MockDriver),
         };
         let service = load_service(&state_for_users, uid, driver, fake_tunnels);
@@ -125,7 +131,7 @@ fn main() {
         service
     });
 
-    if let Some((mut enforcer, _, _)) = enforcer {
+    if let Some((mut enforcer, ..)) = enforcer {
         // Everyone with saved settings, connected or not: a restart must not
         // drop the rules of users who haven't opened Gate yet.
         for uid in saved_users(&state) {

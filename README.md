@@ -41,6 +41,7 @@ export GATE_STATE_DIR=$HOME/.local/state/gate-dev   # settings survive restarts
 cargo run -p gated                                   # in one terminal
 cargo run -q -p gated --bin gatectl status           # routes and apps
 cargo run -q -p gated --bin gatectl watch            # live snapshots
+cargo run -q -p gated --bin gatectl json             # the full snapshot as JSON
 cargo run -q -p gated --bin gatectl send '{"cmd":"disconnect","id":"r2"}'
 ```
 
@@ -92,6 +93,7 @@ the whole thing on this machine for one test scope, and cleans up after.
 | `crates/gated/src/ruleset.rs` | nftables ruleset generator: cgroup → mark maps, DNS redirect, LAN/multicast and stale-mark drops, counters. Golden files in `tests/golden/` |
 | `crates/gated/src/routing.rs` | Per-route routing tables and `ip rule`s, reconciled over netlink (`netlink.rs`) |
 | `crates/gated/src/enforce.rs` | Applies both for all users, in a fail-closed order; stable route slots in `slots.json` |
+| `crates/gated/src/stats.rs` | Throughput and data today from the per-route nft counters, kept across table replacements |
 | `crates/gated/src/fake.rs` | Fake tunnels for tests (`--fake-tunnels`): far ends in their own network namespaces |
 | `src-tauri/src/lib.rs` | Tauri commands (each becomes a protocol command, sent off the UI thread), layout file |
 | `src-tauri/src/backend.rs` | Where commands go: gated over its socket (reconnects on its own), or the in-process mock (`GATE_MOCK=1`) |
