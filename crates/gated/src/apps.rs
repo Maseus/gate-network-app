@@ -94,19 +94,19 @@ pub fn lookup(dirs: &[DataDir], id: &str, locale: Option<&str>) -> Option<Deskto
 /// entry's name and categories where there is one, and whether it's
 /// background plumbing or, for scopes nothing names, transient.
 pub fn describe(app_id: &str, kind: AppKind, info: Option<DesktopInfo>) -> SeenApp {
-    let (name, categories, background, transient) = match (kind, info) {
-        (AppKind::Desktop | AppKind::Flatpak, Some(i)) => (i.name, i.categories, i.no_display, false),
-        (AppKind::Desktop | AppKind::Flatpak, None) => (app_id.to_string(), vec![], true, false),
-        (AppKind::Service, i) => {
-            let name = i.map(|i| i.name).unwrap_or_else(|| app_id.trim_end_matches(".service").to_string());
-            (name, vec![], true, false)
-        }
+    let (name, categories, background, transient, icon) = match (kind, info) {
+        (AppKind::Desktop | AppKind::Flatpak, Some(i)) => (i.name, i.categories, i.no_display, false, i.icon),
+        (AppKind::Desktop | AppKind::Flatpak, None) => (app_id.to_string(), vec![], true, false, None),
+        (AppKind::Service, i) => match i {
+            Some(i) => (i.name, vec![], true, false, i.icon),
+            None => (app_id.trim_end_matches(".service").to_string(), vec![], true, false, None),
+        },
         (AppKind::Cli, _) => match app_id.strip_prefix("cli:") {
-            Some(tool) => (tool.to_string(), vec![], false, false),
-            None => (app_id.to_string(), vec![], true, true),
+            Some(tool) => (tool.to_string(), vec![], false, false, None),
+            None => (app_id.to_string(), vec![], true, true, None),
         },
     };
-    SeenApp { app_id: app_id.to_string(), name, kind, categories, background, transient }
+    SeenApp { app_id: app_id.to_string(), name, kind, categories, background, transient, icon }
 }
 
 /// The system's locale (`LANG` in /etc/locale.conf), for users whose app
@@ -219,14 +219,17 @@ mod tests {
 
     #[test]
     fn describing_apps() {
-        let info = |no_display| DesktopInfo { name: "Firefox".into(), icon: None, categories: vec!["WebBrowser".into()], no_display };
+        let info = |no_display| DesktopInfo { name: "Firefox".into(), icon: Some("firefox".into()), categories: vec!["WebBrowser".into()], no_display };
         let d = describe("firefox", AppKind::Desktop, Some(info(false)));
         assert_eq!((d.name.as_str(), d.background, d.transient), ("Firefox", false, false));
         assert_eq!(d.categories, ["WebBrowser"]);
+        assert_eq!(d.icon.as_deref(), Some("firefox"));
+        assert_eq!(describe("org.kde.kdeconnect.daemon", AppKind::Service, Some(info(true))).icon.as_deref(), Some("firefox"), "services keep theirs");
         assert!(describe("org.kde.kdeconnect.daemon", AppKind::Desktop, Some(info(true))).background, "NoDisplay");
         assert!(describe("app.without.a.file", AppKind::Desktop, None).background);
         let s = describe("syncthing.service", AppKind::Service, None);
         assert_eq!((s.name.as_str(), s.background), ("syncthing", true));
+        assert_eq!(s.icon, None);
         let c = describe("cli:curl", AppKind::Cli, None);
         assert_eq!((c.name.as_str(), c.background, c.transient), ("curl", false, false));
         let t = describe("run-r0b1c2.scope", AppKind::Cli, None);

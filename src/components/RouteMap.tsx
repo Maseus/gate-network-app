@@ -3,6 +3,7 @@ import {
   type CSSProperties, type DragEvent, type HTMLAttributes, type KeyboardEvent, type PointerEvent,
 } from 'react';
 import type { App, Group, Point, Route, Size, Snapshot } from '../types';
+import { AppIcon } from './AppIcon';
 import {
   C, GRID, MAIN_HALF_H, MAIN_HALF_W, MAX_ZOOM, MIN_ZOOM, NODE_HALF_H, NODE_HALF_W, PAD, TYPES, VISIBLE_APPS,
   bound, clamp, dashed, fitView, flowing, fmtAgo, fmtRate, listGrowsUp, metaOf, mix, plural, resolve, segment,
@@ -498,7 +499,7 @@ function RouteColumn(p: ColProps) {
         onDragEnd={p.onItemDragEnd}
         style={{ opacity: p.dragging === `app:${row.app.id}` ? 0.4 : undefined }}
       >
-        <div className="app-initial" aria-hidden="true">{row.app.name[0]?.toUpperCase()}</div>
+        <AppIcon app={row.app} />
         <div className="app-text">
           <div className="app-name ellipsis">{row.app.name}</div>
           {row.note && <div className="app-note ellipsis" style={{ color: row.noteColor }}>{row.note}</div>}

@@ -6,6 +6,7 @@ pub mod client;
 pub mod desktop;
 pub mod driver;
 pub mod engine;
+pub mod icons;
 pub mod model;
 pub mod protocol;
 pub mod sample;

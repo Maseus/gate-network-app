@@ -61,6 +61,8 @@ export interface App {
   background: boolean;
   /** Listed only while running (scopes with a new name every run). */
   transient: boolean;
+  /** The desktop file's Icon= (theme name or absolute path); null shows the initial. */
+  icon: string | null;
 }
 
 export interface Group {

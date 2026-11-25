@@ -3,6 +3,7 @@
 //! gated. Every UI action becomes a protocol `Command` either way.
 
 mod backend;
+mod icons;
 
 use backend::{Backend, Local, Remote, ServiceStatus, SNAPSHOT_EVENT};
 use gate_core::client::socket_path;
@@ -180,6 +181,12 @@ fn reset_layout(app: AppHandle) -> Result<(), String> {
     }
 }
 
+/// An app's icon (`App::icon`) as a data URL, `None` for the initial (4.6).
+#[tauri::command]
+async fn app_icon(name: String, scale: u32) -> Option<String> {
+    tauri::async_runtime::spawn_blocking(move || icons::icon_url(&name, scale)).await.ok().flatten()
+}
+
 /// `GATE_MOCK=1` (or `true`) runs the built-in mock instead of connecting to gated.
 fn mock_mode() -> bool {
     std::env::var("GATE_MOCK").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -233,6 +240,7 @@ pub fn run_app() {
             load_layout,
             save_layout,
             reset_layout,
+            app_icon,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Gate");

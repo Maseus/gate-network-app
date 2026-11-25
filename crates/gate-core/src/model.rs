@@ -171,6 +171,11 @@ pub struct App {
     /// every run (`run-r….scope`).
     #[serde(default)]
     pub transient: bool,
+    /// The desktop file's `Icon=`: a theme icon name or an absolute path.
+    /// The app looks it up in the user's icon theme (4.6); `None` shows
+    /// the name's initial.
+    #[serde(default)]
+    pub icon: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]

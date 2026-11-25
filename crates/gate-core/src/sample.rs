@@ -78,6 +78,9 @@ pub fn sample_engine() -> Engine {
         tried_at,
         background: false,
         transient: false,
+        // Desktop entries usually name their icon after the app id; on a
+        // machine without the app, the UI shows the initial.
+        icon: matches!(kind, Desktop | Flatpak).then(|| app_id.into()),
     })
     .collect();
 

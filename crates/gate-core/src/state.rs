@@ -84,6 +84,8 @@ pub struct AppConfig {
     pub locked: bool,
     #[serde(default)]
     pub background: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
 }
 
 /// Data counted today, so a restart doesn't reset "Data today".
@@ -132,6 +134,7 @@ impl SavedState {
                     route_id: a.route_id.clone(),
                     locked: a.locked,
                     background: a.background,
+                    icon: a.icon.clone(),
                 })
                 .collect(),
             today: Today { day: e.today_day, kb: e.today.clone() },
@@ -171,6 +174,7 @@ impl SavedState {
                 tried_at: None,
                 background: c.background,
                 transient: false,
+                icon: c.icon,
             })
             .collect();
         let today = if self.today.day == today_day { self.today.kb } else { HashMap::new() };
@@ -293,6 +297,7 @@ mod tests {
         assert_eq!(r.apps.iter().find(|a| a.id == "a3").unwrap().route_id.as_deref(), Some("r3"));
         assert!(!r.on);
         assert!(r.apps.iter().all(|a| !a.running));
+        assert_eq!(r.apps.iter().find(|a| a.id == "a1").unwrap().icon.as_deref(), Some("firefox"), "a stopped app keeps its icon");
     }
 
     #[test]

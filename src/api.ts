@@ -39,4 +39,7 @@ export const api = {
   loadLayout: () => invoke<Layout | null>('load_layout'),
   saveLayout: (layout: Layout) => invoke<void>('save_layout', { layout }),
   resetLayout: () => invoke<void>('reset_layout'),
+
+  /** An icon name or path as a data URL, null if the theme has none (4.6). */
+  appIcon: (name: string, scale: number) => invoke<string | null>('app_icon', { name, scale }),
 };

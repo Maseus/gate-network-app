@@ -70,7 +70,7 @@ uninstall runs it. The tests exercise all of this without sudo, in
 unprivileged namespaces (`GATE_REQUIRE_SANDBOX=1` makes them fail rather
 than skip where those aren't available).
 
-With `--enforce`, the app list is the machine's: apps appear as their cgroups do (inotify), named from their desktop files, with daemons and services under "Background apps" (decision 15). `sudo dev/app-watch-check.sh` and `sudo dev/app-list-check.sh` check this on your session.
+With `--enforce`, the app list is the machine's: apps appear as their cgroups do (inotify), named from their desktop files, with daemons and services under "Background apps" (decision 15). `sudo dev/app-watch-check.sh` and `sudo dev/app-list-check.sh` check this on your session. Icons come from your icon theme (KDE's or GTK's setting, then what it inherits, then hicolor); `cargo run -p gate-core --example icons` shows what it finds, and `sudo dev/icons-check.sh` checks them in the app.
 
 Until the real drivers exist, `--fake-tunnels` gives every tunnel route a
 fake far end: a network namespace behind a veth pair that answers HTTP and

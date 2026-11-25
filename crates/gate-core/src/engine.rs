@@ -44,6 +44,7 @@ pub struct SeenApp {
     pub categories: Vec<String>,
     pub background: bool,
     pub transient: bool,
+    pub icon: Option<String>,
 }
 
 /// What the ticker should hand to the driver.
@@ -157,13 +158,14 @@ impl Engine {
         for seen in running {
             match self.apps.iter_mut().find(|a| a.app_id == seen.app_id) {
                 Some(a) => {
-                    let new = (true, seen.name.as_str(), &seen.categories, seen.background, seen.transient);
-                    if (a.running, a.name.as_str(), &a.categories, a.background, a.transient) != new {
+                    let new = (true, seen.name.as_str(), &seen.categories, seen.background, seen.transient, &seen.icon);
+                    if (a.running, a.name.as_str(), &a.categories, a.background, a.transient, &a.icon) != new {
                         a.running = true;
                         a.name = seen.name.clone();
                         a.categories = seen.categories.clone();
                         a.background = seen.background;
                         a.transient = seen.transient;
+                        a.icon = seen.icon.clone();
                         changed = true;
                     }
                 }
@@ -181,6 +183,7 @@ impl Engine {
                         tried_at: None,
                         background: seen.background,
                         transient: seen.transient,
+                        icon: seen.icon.clone(),
                     });
                     changed = true;
                 }
@@ -677,6 +680,7 @@ mod tests {
             tried_at: None,
             background: false,
             transient: false,
+            icon: None,
         }
     }
 
@@ -1012,6 +1016,7 @@ mod tests {
             categories: cats.iter().map(|c| c.to_string()).collect(),
             background: false,
             transient: false,
+            icon: None,
         }
     }
 
@@ -1030,9 +1035,19 @@ mod tests {
         // Seen again: nothing changes, same ids.
         assert!(!e.apps_seen(&[seen("firefox", &["Network", "WebBrowser"]), seen("org.example.Tool", &[])]));
         assert_eq!(id(&e, "firefox"), ff);
-        // Firefox quits: still listed, not running.
+        // Its desktop file gains an icon: the list follows.
+        let with_icon = SeenApp { icon: Some("firefox".into()), ..seen("firefox", &["Network", "WebBrowser"]) };
+        assert!(e.apps_seen(&[with_icon.clone(), seen("org.example.Tool", &[])]));
+        assert_eq!(e.apps.iter().find(|a| a.id == ff).unwrap().icon.as_deref(), Some("firefox"));
+        // Firefox quits: still listed, not running, icon kept.
         assert!(e.apps_seen(&[seen("org.example.Tool", &[])]));
-        assert!(!e.apps.iter().find(|a| a.id == ff).unwrap().running);
+        let a = e.apps.iter().find(|a| a.id == ff).unwrap();
+        assert!(!a.running);
+        assert_eq!(a.icon.as_deref(), Some("firefox"));
+        // A new app comes with its icon.
+        let kitty = SeenApp { icon: Some("kitty".into()), ..seen("kitty", &[]) };
+        assert!(e.apps_seen(&[kitty]));
+        assert_eq!(e.apps.iter().find(|a| a.app_id == "kitty").unwrap().icon.as_deref(), Some("kitty"));
     }
 
     #[test]

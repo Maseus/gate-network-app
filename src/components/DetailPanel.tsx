@@ -4,6 +4,7 @@ import type { App, AppKind, ConnectMode, LanMode, Policy, Route, Snapshot } from
 import { C, TYPES, fmtBytes, fmtRate, metaOf, mix, plural, reaches, resolve, statusOf, toneColor } from '../logic';
 import { inGroup } from './GroupsDialog';
 import { LockIcon } from './RouteMap';
+import { AppIcon } from './AppIcon';
 
 interface Props {
   snap: Snapshot;
@@ -158,7 +159,7 @@ function AppRow({ snap, app: a, call }: { snap: Snapshot; app: App; call: Props[
 
   return (
     <div className="panel-app">
-      <div className="app-initial" aria-hidden="true">{a.name[0]?.toUpperCase()}</div>
+      <AppIcon app={a} />
       <div className="panel-app-text">
         <div className="panel-app-name ellipsis" title={a.appId}>{a.name}</div>
         {(sub || fallbackGroup) && (
