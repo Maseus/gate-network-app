@@ -10,6 +10,21 @@ export type LanMode = 'allow' | 'block';
 export type AppKind = 'desktop' | 'flatpak' | 'service' | 'cli';
 export type GroupKind = 'category' | 'manual';
 
+/** A picked config file, sent to gated as contents, never a path (decision 11). */
+export interface ImportedConfig {
+  fileName: string;
+  text: string;
+}
+
+/** A WireGuard config's public parts, shown before import (5.1). No keys. */
+export interface ConfigSummary {
+  server: string;
+  addresses: string[];
+  dns: string[];
+  peers: number;
+  notes: string[];
+}
+
 export interface Route {
   id: string;
   name: string;

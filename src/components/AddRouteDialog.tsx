@@ -1,22 +1,60 @@
-import { useState, type FormEvent } from 'react';
-import type { RouteType } from '../types';
+import { useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import type { ConfigSummary, ImportedConfig, RouteType } from '../types';
+import { api } from '../api';
 import { TYPES, TYPE_ORDER } from '../logic';
 import { useFocusTrap } from '../useFocusTrap';
 
 interface Props {
   onCancel: () => void;
-  onAdd: (kind: RouteType, name: string) => void;
+  onAdd: (kind: RouteType, name: string, config: ImportedConfig | null) => void;
 }
+
+/** Types whose config Gate can import so far (5.1). OpenVPN arrives in 7.2. */
+const IMPORTS_WG: RouteType[] = ['wg', 'proton'];
+/** Real configs are well under 1 KB; gated refuses anything over 64 KB. */
+const MAX_BYTES = 64 * 1024;
+
+/** A picked file: checked, or why it can't be used. */
+type Picked = { config: ImportedConfig; summary: ConfigSummary } | { fileName: string; error: string };
 
 export function AddRouteDialog({ onCancel, onAdd }: Props) {
   const [kind, setKind] = useState<RouteType>('wg');
   const [name, setName] = useState('');
+  const [picked, setPicked] = useState<Picked | null>(null);
+  const file = useRef<HTMLInputElement>(null);
   const t = TYPES[kind];
   const ref = useFocusTrap<HTMLFormElement>();
+  const imports = IMPORTS_WG.includes(kind);
+  const ready = !imports || (picked !== null && 'summary' in picked);
+  const stem = picked && 'config' in picked ? picked.config.fileName.replace(/\.conf$/i, '') : '';
+
+  const choose = (k: RouteType) => {
+    setKind(k);
+    // A WireGuard file fits both WireGuard and Proton; anything else starts over.
+    if (!IMPORTS_WG.includes(k)) setPicked(null);
+  };
+
+  const pick = async (e: ChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0];
+    e.target.value = '';
+    if (!f) return;
+    if (f.size > MAX_BYTES) {
+      setPicked({ fileName: f.name, error: 'This file is too big to be a WireGuard config.' });
+      return;
+    }
+    try {
+      const text = await f.text();
+      const summary = await api.checkWgConfig(text);
+      setPicked({ config: { fileName: f.name, text }, summary });
+    } catch (err) {
+      setPicked({ fileName: f.name, error: String(err) });
+    }
+  };
 
   const submit = (e: FormEvent) => {
     e.preventDefault();
-    onAdd(kind, name);
+    if (!ready) return;
+    onAdd(kind, name, imports && picked && 'config' in picked ? picked.config : null);
   };
 
   return (
@@ -35,7 +73,7 @@ export function AddRouteDialog({ onCancel, onAdd }: Props) {
           <span className="label" id="add-route-type">Type</span>
           <div className="type-grid" role="group" aria-labelledby="add-route-type">
             {TYPE_ORDER.map(k => (
-              <button key={k} type="button" className="type-btn" aria-pressed={kind === k} onClick={() => setKind(k)}>
+              <button key={k} type="button" className="type-btn" aria-pressed={kind === k} onClick={() => choose(k)}>
                 <span className="mono">{TYPES[k].tag}</span>
                 <span className="sub">{TYPES[k].label}</span>
               </button>
@@ -44,22 +82,38 @@ export function AddRouteDialog({ onCancel, onAdd }: Props) {
         </div>
         <label className="field" style={{ gap: 8 }}>
           <span className="label">Name</span>
-          <input className="text-input" autoFocus value={name} placeholder={t.label} onChange={e => setName(e.target.value)} />
+          <input className="text-input" autoFocus value={name} placeholder={stem || t.label} onChange={e => setName(e.target.value)} />
         </label>
         {t.config && (
           <div className="field" style={{ gap: 8 }}>
-            <span className="label">{t.config[0]}</span>
+            <span className="label" id="add-route-config">{t.config[0]}</span>
             <div className="config-row">
-              <span className="mono">{t.config[1]}</span>
-              {/* Importing configs arrives with the real network backend. */}
-              <button type="button" className="link-btn" disabled>Browse</button>
+              <span className={'mono ellipsis' + (picked ? ' picked' : '')}>{picked ? ('config' in picked ? picked.config.fileName : picked.fileName) : t.config[1]}</span>
+              {/* OpenVPN profiles arrive with 7.2. */}
+              <button type="button" className="link-btn" disabled={!imports} aria-describedby="add-route-config" onClick={() => file.current?.click()}>
+                {picked ? 'Change' : 'Browse'}
+              </button>
+              <input ref={file} type="file" accept=".conf,text/plain" hidden onChange={pick} />
             </div>
+            {imports && picked && 'error' in picked && (
+              <div className="config-error" role="alert">{picked.error}</div>
+            )}
+            {imports && picked && 'summary' in picked && (
+              <div className="config-summary" aria-live="polite">
+                <div className="mono">
+                  {picked.summary.server}
+                  {picked.summary.dns.length > 0 && ` · DNS ${picked.summary.dns.join(', ')}`}
+                  {picked.summary.peers > 1 && ` · ${picked.summary.peers} peers`}
+                </div>
+                {picked.summary.notes.map(n => <div key={n} className="config-note">{n}</div>)}
+              </div>
+            )}
           </div>
         )}
         <div className="hint" style={{ fontSize: 13, lineHeight: 1.5 }}>{t.note}</div>
         <div className="dialog-actions">
           <button type="button" className="btn" onClick={onCancel}>Cancel</button>
-          <button type="submit" className="btn primary">Add route</button>
+          <button type="submit" className="btn primary" disabled={!ready} title={ready ? undefined : 'Choose a config file first'}>Add route</button>
         </div>
       </form>
     </div>

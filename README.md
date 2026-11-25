@@ -87,7 +87,9 @@ the whole thing on this machine for one test scope, and cleans up after.
 | `crates/gate-core/src/driver.rs` | `Driver` trait, the seam to the OS. `MockDriver` fakes connects (the work VPN is flaky on purpose), throughput, blocked attempts, apps starting and stopping |
 | `crates/gate-core/src/sample.rs` | Sample data |
 | `crates/gate-core/src/service.rs` | One user's running Gate: engine + driver + subscribers; handles protocol commands and the 1 s tick. Used by gated and, for now, in-process by the app |
-| `crates/gate-core/src/state.rs` | What gated saves per user (settings only, versioned) and the atomic, `0600` state file; damaged or newer files are moved aside |
+| `crates/gate-core/src/state.rs` | What gated saves per user (settings only, versioned) and the atomic, `0600` state file; damaged or newer files are moved aside. Imported configs (`<uid>/wg/<route>.conf`, root-only, removed with their route) |
+| `crates/gate-core/src/wgconf.rs` | WireGuard `.conf` parser (wg-quick format): errors name the line, scripts are ignored, keys never printed |
+| `crates/gate-core/src/icons.rs` | Icon theme lookup (freedesktop spec) for app icons, run by the app as the user |
 | `crates/gate-core/src/units.rs` | systemd unit name → app (decision 1 and its addendum): desktop apps, Flatpaks, services, `gate run`, terminal scopes, D-Bus services |
 | `crates/gate-core/src/desktop.rs` | Desktop entry parsing: name (by locale), icon, categories |
 | `crates/gate-core/src/client.rs` | Blocking client for gated's socket (handshake, request/reply by id, snapshot callback) |
@@ -108,6 +110,7 @@ the whole thing on this machine for one test scope, and cleans up after.
 | `src/components/RouteMap.tsx` | The map: zoom/pan view, nodes, lines, pills, dragging, app and group drag and drop |
 | `src/components/DetailPanel.tsx` | Route / Blocked detail panel: Connect setting, fallback, groups, per-app route and lock |
 | `src/components/GroupsDialog.tsx` | Group order, assignment, and manual group membership |
+| `src/components/AddRouteDialog.tsx` | New route; WireGuard and Proton import a `.conf` (checked locally first, then sent as contents). `dev/sample-configs/` has fake ones to try |
 | `src/useFocusTrap.ts` | Focus trap for the modal dialogs |
 | `src/logic.ts` | Geometry, tidy, fit/zoom maths, status text, formatting |
 

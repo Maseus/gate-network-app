@@ -89,6 +89,7 @@ pub fn load_service(state_dir: &Path, uid: u32, driver: Arc<dyn Driver>, real_tu
     };
     let service = Service::with_store(engine, driver, store);
     service.save();
+    service.prune_configs();
     service
 }
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(5);

@@ -6,8 +6,10 @@ use crate::driver::Driver;
 use crate::engine::{Engine, SeenApp};
 use crate::model::*;
 use crate::now;
-use crate::protocol::{Command, ReplyData};
-use crate::state::{SavedState, Store};
+use crate::protocol::{Command, ImportedConfig, ReplyData};
+use crate::state::{ConfigStore, SavedState, Store};
+use crate::wgconf::{self, WgConfig};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -26,6 +28,25 @@ pub struct Service {
     /// app changes are ignored from then on.
     detected: AtomicBool,
     locale: Mutex<Option<String>>,
+    configs: Configs,
+}
+
+/// Where imported tunnel configs are kept: next to the state file in gated,
+/// in memory for the in-process mock.
+enum Configs {
+    Disk(ConfigStore),
+    Memory(Mutex<HashMap<String, String>>),
+}
+
+/// Proton's resolver inside the tunnel (decision 14), for a Proton config
+/// without `DNS=`.
+const PROTON_DNS: &str = "10.2.0.1";
+
+/// The file name as the route card shows it: no directories, no control
+/// characters, at most 64 characters.
+fn file_label(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("");
+    base.chars().filter(|c| !c.is_control()).take(64).collect::<String>().trim().to_string()
 }
 
 /// The ticking counters ("data today") are saved this often, in ticks (seconds).
@@ -46,10 +67,14 @@ impl Service {
             engine: Mutex::new(engine),
             driver,
             subscribers: Mutex::new(Vec::new()),
-            store,
             ticks: AtomicU64::new(0),
             detected: AtomicBool::new(false),
             locale: Mutex::new(None),
+            configs: match &store {
+                Some(s) => Configs::Disk(s.configs()),
+                None => Configs::Memory(Mutex::new(HashMap::new())),
+            },
+            store,
         })
     }
 
@@ -167,16 +192,20 @@ impl Service {
             SetConnectMode { id, mode } => none(self.mutate(|e| e.set_connect_mode(&id, mode))),
             SetDns { id, mode, server } => none(self.mutate(|e| e.set_dns(&id, mode, server.as_deref()))),
             SetLan { id, lan } => none(self.mutate(|e| e.set_lan(&id, lan))),
-            AddRoute { kind, name } => self.mutate(|e| Ok(ReplyData::Id(e.add_route(kind, &name)))),
+            AddRoute { kind, name, config } => self.add_route(kind, &name, config),
             DeleteRoute { id } => {
                 let route = self.engine().route(&id).cloned();
                 if let Some(r) = &route {
                     self.driver.disconnect(r);
                 }
-                none(self.mutate(|e| {
+                let out = none(self.mutate(|e| {
                     e.delete_route(&id, now());
                     Ok(())
-                }))
+                }));
+                if route.is_some() {
+                    self.delete_config(&id);
+                }
+                out
             }
             RenameRoute { id, name } => none(self.mutate(|e| {
                 let name = name.trim();
@@ -195,6 +224,81 @@ impl Service {
             SetGroupRoute { id, route_id } => none(self.mutate(|e| e.set_group_route(&id, &route_id))),
             SetGroupApps { id, app_ids } => none(self.mutate(|e| e.set_group_apps(&id, app_ids))),
             MoveGroup { id, index } => none(self.mutate(|e| e.move_group(&id, index))),
+        }
+    }
+
+    /// Adds a route; WireGuard and Proton routes may bring an imported
+    /// config (5.1). The config is checked first, so a bad file adds
+    /// nothing, and stored before the route shows up.
+    fn add_route(&self, kind: RouteType, name: &str, config: Option<ImportedConfig>) -> Result<ReplyData, String> {
+        let Some(config) = config else {
+            return self.mutate(|e| Ok(ReplyData::Id(e.add_route(kind, name))));
+        };
+        if !matches!(kind, RouteType::Wg | RouteType::Proton) {
+            return Err(format!("a {} route doesn't take a WireGuard config", kind.label()));
+        }
+        let parsed = wgconf::parse(&config.text).map_err(|e| format!("can't use this config: {e}"))?;
+        let file = file_label(&config.file_name);
+        let name = match name.trim() {
+            "" => file.strip_suffix(".conf").unwrap_or(&file).to_string(),
+            n => n.to_string(),
+        };
+        let dns = parsed.interface.dns.first().map(|d| d.to_string()).or_else(|| (kind == RouteType::Proton).then(|| PROTON_DNS.into()));
+        self.mutate(|e| {
+            let id = e.add_route(kind, &name);
+            if let Err(err) = self.save_config(&id, &config.text) {
+                e.delete_route(&id, now());
+                return Err(format!("couldn't store the config: {err}"));
+            }
+            let r = e.route_mut(&id).expect("just added");
+            r.server = if file.is_empty() { parsed.server().to_string() } else { file };
+            r.tunnel_dns = dns;
+            Ok(ReplyData::Id(id))
+        })
+    }
+
+    fn save_config(&self, id: &str, text: &str) -> std::io::Result<()> {
+        match &self.configs {
+            Configs::Disk(c) => c.save(id, text),
+            Configs::Memory(m) => {
+                m.lock().unwrap_or_else(|e| e.into_inner()).insert(id.into(), text.into());
+                Ok(())
+            }
+        }
+    }
+
+    fn delete_config(&self, id: &str) {
+        match &self.configs {
+            Configs::Disk(c) => {
+                if let Err(e) = c.delete(id) {
+                    eprintln!("gate: couldn't remove the config of route {id}: {e}");
+                }
+            }
+            Configs::Memory(m) => {
+                m.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+            }
+        }
+    }
+
+    /// A route's imported WireGuard config, parsed; `Ok(None)` if it has
+    /// none. For the driver (5.2): the keys stay in gated.
+    pub fn route_config(&self, id: &str) -> Result<Option<WgConfig>, String> {
+        let text = match &self.configs {
+            Configs::Disk(c) => c.load(id).map_err(|e| format!("can't read the config: {e}"))?,
+            Configs::Memory(m) => m.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned(),
+        };
+        text.map(|t| wgconf::parse(&t).map_err(|e| format!("the stored config is damaged: {e}"))).transpose()
+    }
+
+    /// Removes stored configs whose route is gone (deleted while gated was
+    /// down, or a crash mid-import). Call once after loading.
+    pub fn prune_configs(&self) {
+        let Configs::Disk(c) = &self.configs else { return };
+        let ids: Vec<String> = self.engine().routes.iter().map(|r| r.id.clone()).collect();
+        match c.prune(&ids.iter().map(String::as_str).collect::<Vec<_>>()) {
+            Ok(gone) if !gone.is_empty() => eprintln!("gate: removed configs of routes that no longer exist: {}", gone.join(", ")),
+            Ok(_) => {}
+            Err(e) => eprintln!("gate: couldn't tidy {}: {e}", c.dir().display()),
         }
     }
 
@@ -258,6 +362,8 @@ mod tests {
     use super::*;
     use crate::driver::Connected;
     use std::collections::HashMap;
+    use crate::protocol::ImportedConfig;
+    use crate::state::Loaded;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
@@ -303,7 +409,7 @@ mod tests {
             n.fetch_add(1, Ordering::SeqCst);
             true
         }));
-        let ReplyData::Id(id) = s.handle(Command::AddRoute { kind: RouteType::Wg, name: "Test".into() }).unwrap() else {
+        let ReplyData::Id(id) = s.handle(Command::AddRoute { kind: RouteType::Wg, name: "Test".into(), config: None }).unwrap() else {
             panic!("expected an id");
         };
         assert!(s.snapshot().routes.iter().any(|r| r.id == id && r.name == "Test"));
@@ -363,6 +469,99 @@ mod tests {
         let Loaded::Found(saved) = Store::for_user(&dir, 1).load() else { panic!("not saved") };
         let again = Service::new(saved.restore(crate::now() / 86_400), Arc::new(InstantDriver));
         assert_eq!(again.snapshot().routes[0].name, "ISP");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // Example keys from the wg(8) man page, as in wgconf's tests.
+    const CONF: &str = "[Interface]\nPrivateKey = yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=\nAddress = 10.2.0.2/32\nDNS = 10.2.0.1\n[Peer]\nPublicKey = xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = 185.159.157.1:51820\n";
+
+    fn import(kind: RouteType, name: &str, file: &str, text: &str) -> Command {
+        Command::AddRoute { kind, name: name.into(), config: Some(ImportedConfig { file_name: file.into(), text: text.into() }) }
+    }
+
+    fn added(s: &Arc<Service>, cmd: Command) -> Route {
+        let ReplyData::Id(id) = s.handle(cmd).unwrap() else { panic!("expected an id") };
+        s.snapshot().routes.into_iter().find(|r| r.id == id).unwrap()
+    }
+
+    #[test]
+    fn importing_a_wireguard_config() {
+        let dir = std::env::temp_dir().join(format!("gate-service-import-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::for_user(&dir, 1);
+        let s = Service::with_store(crate::sample::sample_engine(), Arc::new(InstantDriver), Store::for_user(&dir, 1));
+        let r = added(&s, import(RouteType::Wg, "", "/home/u/Downloads/home-vpn.conf", CONF));
+        assert_eq!((r.name.as_str(), r.server.as_str()), ("home-vpn", "home-vpn.conf"), "named after the file; no directories");
+        assert_eq!(r.tunnel_dns.as_deref(), Some("10.2.0.1"));
+        assert_eq!(store.configs().load(&r.id).unwrap().as_deref(), Some(CONF), "stored as imported");
+        let cfg = s.route_config(&r.id).unwrap().unwrap();
+        assert_eq!(cfg.server().to_string(), "185.159.157.1:51820");
+        // Saved: a restarted gated still has it, and the snapshot never carries a key.
+        let Loaded::Found(saved) = store.load() else { panic!("not saved") };
+        let again = Service::with_store(saved.restore(crate::now() / 86_400), Arc::new(InstantDriver), Store::for_user(&dir, 1));
+        assert!(again.route_config(&r.id).unwrap().is_some());
+        let snap = serde_json::to_string(&again.snapshot()).unwrap();
+        assert!(!snap.contains("yAnz5TF") && !snap.contains("xTIBA5"), "no keys in snapshots");
+        // A route without a config has none; deleting a route removes its config.
+        assert_eq!(s.route_config("r1").unwrap(), None);
+        s.handle(Command::DeleteRoute { id: r.id.clone() }).unwrap();
+        assert_eq!(store.configs().load(&r.id).unwrap(), None);
+        assert_eq!(s.route_config(&r.id).unwrap(), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_bad_config_adds_nothing() {
+        let s = service();
+        let before = s.snapshot().routes.len();
+        let e = s.handle(import(RouteType::Wg, "x", "a.conf", &CONF.replace("Endpoint", "Endpont"))).unwrap_err();
+        assert_eq!(e, "can't use this config: line 8: unknown key Endpont in [Peer]");
+        let e = s.handle(import(RouteType::Tor, "x", "a.conf", CONF)).unwrap_err();
+        assert!(e.contains("doesn't take a WireGuard config"), "{e}");
+        assert_eq!(s.snapshot().routes.len(), before);
+    }
+
+    #[test]
+    fn a_config_that_cant_be_stored_adds_nothing() {
+        let dir = std::env::temp_dir().join(format!("gate-service-nostore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // A file where the wg directory would go.
+        std::fs::create_dir_all(dir.join("1")).unwrap();
+        std::fs::write(dir.join("1/wg"), "in the way").unwrap();
+        let s = Service::with_store(crate::sample::sample_engine(), Arc::new(InstantDriver), Store::for_user(&dir, 1));
+        let before = s.snapshot().routes.len();
+        let e = s.handle(import(RouteType::Wg, "x", "a.conf", CONF)).unwrap_err();
+        assert!(e.starts_with("couldn't store the config"), "{e}");
+        assert_eq!(s.snapshot().routes.len(), before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn proton_configs_and_odd_file_names() {
+        let s = service();
+        let r = added(&s, import(RouteType::Proton, "Proton CH", "wg-CH-12.conf", &CONF.replace("DNS = 10.2.0.1\n", "")));
+        assert_eq!((r.name.as_str(), r.server.as_str()), ("Proton CH", "wg-CH-12.conf"));
+        assert_eq!(r.tunnel_dns.as_deref(), Some("10.2.0.1"), "Proton's resolver when the file has no DNS=");
+        let r = added(&s, import(RouteType::Wg, "", "", &CONF.replace("DNS = 10.2.0.1\n", "")));
+        assert_eq!(r.server, "185.159.157.1:51820", "no file name: the endpoint");
+        assert_eq!(r.name, "WireGuard");
+        assert_eq!(r.tunnel_dns, None, "a WireGuard config without DNS= has none");
+        let r = added(&s, import(RouteType::Wg, "", "C:\\Users\\me\\bad\u{7}name.conf", CONF));
+        assert_eq!(r.server, "badname.conf");
+        assert!(s.route_config(&r.id).unwrap().is_some(), "the mock keeps configs in memory");
+    }
+
+    #[test]
+    fn stale_configs_are_pruned_on_load() {
+        let dir = std::env::temp_dir().join(format!("gate-service-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let c = Store::for_user(&dir, 1).configs();
+        c.save("r1", CONF).unwrap();
+        c.save("r-gone", CONF).unwrap();
+        let s = Service::with_store(crate::sample::sample_engine(), Arc::new(InstantDriver), Store::for_user(&dir, 1));
+        s.prune_configs();
+        assert!(c.load("r1").unwrap().is_some());
+        assert_eq!(c.load("r-gone").unwrap(), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

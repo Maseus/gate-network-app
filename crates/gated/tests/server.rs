@@ -146,6 +146,40 @@ fn settings_survive_a_gated_restart() {
 }
 
 #[test]
+fn imported_configs_are_stored_root_only_and_tidied_on_restart() {
+    use gate_core::model::RouteType;
+    use gate_core::protocol::ImportedConfig;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    // Example keys from the wg(8) man page, never used for a real tunnel.
+    const CONF: &str = "[Interface]\nPrivateKey = yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=\nAddress = 10.2.0.2/32\nDNS = 10.2.0.1\n[Peer]\nPublicKey = xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = 185.159.157.1:51820\n";
+    let dir = std::env::temp_dir().join(format!("gated-test-import-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let uid = std::fs::metadata(&dir).unwrap().uid();
+    let wg = dir.join(uid.to_string()).join("wg");
+
+    let c = client(&start_with_state(&dir));
+    let config = Some(ImportedConfig { file_name: "home.conf".into(), text: CONF.into() });
+    let ReplyData::Id(id) = c.request(Command::AddRoute { kind: RouteType::Wg, name: String::new(), config }).unwrap() else { panic!("expected an id") };
+    let stored = wg.join(format!("{id}.conf"));
+    assert_eq!(std::fs::read_to_string(&stored).unwrap(), CONF);
+    assert_eq!(std::fs::metadata(&stored).unwrap().permissions().mode() & 0o777, 0o600);
+    let s = snapshot(&c);
+    let r = s.routes.iter().find(|r| r.id == id).unwrap();
+    assert_eq!((r.name.as_str(), r.server.as_str(), r.tunnel_dns.as_deref()), ("home", "home.conf", Some("10.2.0.1")));
+    assert!(!serde_json::to_string(&s).unwrap().contains("yAnz5TF"), "the key never comes back");
+    c.close();
+
+    // A config whose route is gone (say, a crash mid-delete) goes on restart; the live one stays.
+    std::fs::write(wg.join("r-gone.conf"), CONF).unwrap();
+    let s = snapshot(&client(&start_with_state(&dir)));
+    assert!(s.routes.iter().any(|r| r.id == id));
+    assert!(stored.exists());
+    assert!(!wg.join("r-gone.conf").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn client_notices_when_the_connection_ends() {
     let path = start();
     let (tx, rx) = mpsc::channel();

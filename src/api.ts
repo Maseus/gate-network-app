@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import type { ConnectMode, DnsMode, LanMode, Layout, Policy, RouteType, ServiceStatus, Snapshot } from './types';
+import type { ConfigSummary, ConnectMode, DnsMode, ImportedConfig, LanMode, Layout, Policy, RouteType, ServiceStatus, Snapshot } from './types';
 
 export const api = {
   /** null until the service has sent a first snapshot. */
@@ -20,7 +20,9 @@ export const api = {
   /** server: only needed for custom; null keeps the stored one. */
   setDns: (id: string, mode: DnsMode, server: string | null) => invoke<void>('set_dns', { id, mode, server }),
   setLan: (id: string, lan: LanMode) => invoke<void>('set_lan', { id, lan }),
-  addRoute: (kind: RouteType, name: string) => invoke<string>('add_route', { kind, name }),
+  addRoute: (kind: RouteType, name: string, config: ImportedConfig | null) => invoke<string>('add_route', { kind, name, config }),
+  /** Checks a WireGuard config locally before import; rejects with the reason. */
+  checkWgConfig: (text: string) => invoke<ConfigSummary>('check_wg_config', { text }),
   deleteRoute: (id: string) => invoke<void>('delete_route', { id }),
   renameRoute: (id: string, name: string) => invoke<void>('rename_route', { id, name }),
   setFallback: (id: string, fallback: string) => invoke<void>('set_fallback', { id, fallback }),

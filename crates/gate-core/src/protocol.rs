@@ -32,6 +32,23 @@ pub const SOCKET_PATH: &str = "/run/gate/gated.sock";
 
 // ---- Messages ----------------------------------------------------------------
 
+/// A config file the user picked, as sent to gated. It holds a private key:
+/// its `Debug` shows only the file name and size, so a logged command
+/// can't leak it.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportedConfig {
+    /// The file's name (shown on the route card), not a path gated opens.
+    pub file_name: String,
+    pub text: String,
+}
+
+impl std::fmt::Debug for ImportedConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ImportedConfig({:?}, {} bytes)", self.file_name, self.text.len())
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum ClientMsg {
@@ -72,7 +89,14 @@ pub enum Command {
     SetConnectMode { id: String, mode: ConnectMode },
     SetDns { id: String, mode: DnsMode, server: Option<String> },
     SetLan { id: String, lan: LanMode },
-    AddRoute { kind: RouteType, name: String },
+    /// WireGuard and Proton routes carry the imported `.conf` (5.1): its
+    /// contents, never a path (decision 11).
+    AddRoute {
+        kind: RouteType,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        config: Option<ImportedConfig>,
+    },
     DeleteRoute { id: String },
     RenameRoute { id: String, name: String },
     SetFallback { id: String, fallback: String },
@@ -198,7 +222,8 @@ mod tests {
             SetDns { id: id(), mode: DnsMode::Custom, server: Some("9.9.9.9".into()) },
             SetDns { id: id(), mode: DnsMode::Tunnel, server: None },
             SetLan { id: id(), lan: LanMode::Block },
-            AddRoute { kind: RouteType::Wg, name: "Home".into() },
+            AddRoute { kind: RouteType::Wg, name: "Home".into(), config: None },
+            AddRoute { kind: RouteType::Proton, name: String::new(), config: Some(ImportedConfig { file_name: "ch-12.conf".into(), text: "[Interface]\n".into() }) },
             DeleteRoute { id: id() },
             RenameRoute { id: id(), name: "Work".into() },
             SetFallback { id: id(), fallback: String::new() },
@@ -239,6 +264,16 @@ mod tests {
         round_trip(ServerMsg::Reply { id: 9, outcome: Outcome::Ok { data: ReplyData::Snapshot(Box::new(snap)) } });
         round_trip(ServerMsg::Reply { id: 10, outcome: Outcome::Err { message: "no route r9".into() } });
         round_trip(ServerMsg::Refused { reason: "x".into() });
+    }
+
+    #[test]
+    fn imported_configs_dont_show_in_debug_output() {
+        let cmd = Command::AddRoute { kind: RouteType::Wg, name: "x".into(), config: Some(ImportedConfig { file_name: "a.conf".into(), text: "PrivateKey = SECRET".into() }) };
+        let dbg = format!("{cmd:?}");
+        assert!(!dbg.contains("SECRET") && dbg.contains("\"a.conf\", 19 bytes"), "{dbg}");
+        // Older clients' AddRoute (no config) still parses.
+        let old: Command = serde_json::from_str(r#"{"cmd":"addRoute","kind":"wg","name":"Home"}"#).unwrap();
+        assert_eq!(old, Command::AddRoute { kind: RouteType::Wg, name: "Home".into(), config: None });
     }
 
     #[test]

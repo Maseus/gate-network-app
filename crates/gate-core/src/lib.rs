@@ -2,6 +2,7 @@
 //! (driver) and sample data. No Tauri and no OS access, so the app and `gated`
 //! share it.
 
+pub mod b64;
 pub mod client;
 pub mod desktop;
 pub mod driver;
@@ -13,6 +14,7 @@ pub mod sample;
 pub mod service;
 pub mod state;
 pub mod units;
+pub mod wgconf;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

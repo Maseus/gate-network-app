@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 /// Bumped when the format changes incompatibly; add a migration when it does.
@@ -248,17 +248,98 @@ impl Store {
     /// Writes atomically: temp file, fsync, rename, fsync the directory. A
     /// crash leaves either the old file or the new one, never a mix.
     pub fn save(&self, state: &SavedState) -> io::Result<()> {
-        let dir = self.path.parent().expect("state path has a parent");
-        fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
         let json = serde_json::to_vec_pretty(state).map_err(io::Error::other)?;
-        let tmp = self.path.with_extension("json.tmp");
-        {
-            let mut f = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-            f.write_all(&json)?;
-            f.sync_all()?;
+        write_private(&self.path, &json)
+    }
+
+    /// This user's imported tunnel configs, next to the state file.
+    pub fn configs(&self) -> ConfigStore {
+        ConfigStore { dir: self.path.parent().expect("state path has a parent").join("wg") }
+    }
+}
+
+/// Writes `bytes` to `path` atomically (temp file, fsync, rename, fsync the
+/// directory), readable by its owner only. The directory is created 0700.
+fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let dir = path.parent().expect("path has a parent");
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    {
+        let mut f = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path)?;
+    File::open(dir)?.sync_all()
+}
+
+/// One user's imported WireGuard configs (roadmap 5.1):
+/// `<dir>/<uid>/wg/<route id>.conf`, as imported, readable by root only
+/// (decision 11). They hold private keys, so nothing reads them back to
+/// the UI; gated parses them when it brings a tunnel up.
+pub struct ConfigStore {
+    dir: PathBuf,
+}
+
+impl ConfigStore {
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Route ids are Gate's own (`r1`, `r-new3`); anything else can't name a file.
+    fn path(&self, route_id: &str) -> io::Result<PathBuf> {
+        let ok = !route_id.is_empty() && route_id.len() <= 64 && route_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if !ok {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("\"{route_id}\" isn't a route id")));
         }
-        fs::rename(&tmp, &self.path)?;
-        File::open(dir)?.sync_all()
+        Ok(self.dir.join(format!("{route_id}.conf")))
+    }
+
+    pub fn save(&self, route_id: &str, text: &str) -> io::Result<()> {
+        let path = self.path(route_id)?;
+        write_private(&path, text.as_bytes())?;
+        // An older directory may have looser permissions; this one holds keys.
+        fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700))
+    }
+
+    pub fn load(&self, route_id: &str) -> io::Result<Option<String>> {
+        match fs::read_to_string(self.path(route_id)?) {
+            Ok(t) => Ok(Some(t)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Removes a route's config; a missing one is fine.
+    pub fn delete(&self, route_id: &str) -> io::Result<()> {
+        match fs::remove_file(self.path(route_id)?) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    /// Removes configs of routes that no longer exist, and temp files left
+    /// by a crash. Returns the file names removed.
+    pub fn prune(&self, routes: &[&str]) -> io::Result<Vec<String>> {
+        let entries = match fs::read_dir(&self.dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(e) => return Err(e),
+        };
+        let mut removed = vec![];
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let keep = name.strip_suffix(".conf").is_some_and(|id| routes.contains(&id));
+            if !keep && entry.file_type()?.is_file() {
+                fs::remove_file(entry.path())?;
+                removed.push(name);
+            }
+        }
+        removed.sort();
+        Ok(removed)
     }
 }
 
@@ -334,6 +415,46 @@ mod tests {
         assert_eq!(mode(store.path().parent().unwrap()), 0o700);
         assert!(!store.path().with_extension("json.tmp").exists(), "temp file renamed away");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn configs_are_private_and_go_with_their_route() {
+        let dir = temp_dir("configs");
+        let store = Store::for_user(&dir, 1000);
+        let c = store.configs();
+        assert_eq!(c.dir(), dir.join("1000/wg"));
+        assert_eq!(c.load("r1").unwrap(), None);
+        assert!(c.prune(&[]).unwrap().is_empty(), "nothing there yet");
+        c.save("r1", "[Interface]\n").unwrap();
+        c.save("r-new2", "two").unwrap();
+        assert_eq!(c.load("r1").unwrap().as_deref(), Some("[Interface]\n"));
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&c.dir().join("r1.conf")), 0o600);
+        assert_eq!(mode(c.dir()), 0o700);
+        assert_eq!(mode(c.dir().parent().unwrap()), 0o700);
+        // A looser directory is tightened on the next save.
+        fs::set_permissions(c.dir(), fs::Permissions::from_mode(0o755)).unwrap();
+        c.save("r1", "again").unwrap();
+        assert_eq!(mode(c.dir()), 0o700);
+        assert!(!c.dir().join("r1.conf.tmp").exists());
+        c.delete("r1").unwrap();
+        assert_eq!(c.load("r1").unwrap(), None);
+        c.delete("r1").unwrap();
+        // Leftovers from deleted routes and crashes go; live routes' stay.
+        c.save("r9", "old").unwrap();
+        fs::write(c.dir().join("r-new2.conf.tmp"), "half").unwrap();
+        assert_eq!(c.prune(&["r-new2"]).unwrap(), ["r-new2.conf.tmp", "r9.conf"]);
+        assert_eq!(c.load("r-new2").unwrap().as_deref(), Some("two"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn config_names_cant_leave_the_directory() {
+        let c = Store::for_user(&temp_dir("names"), 1).configs();
+        for bad in ["", "../state", "a/b", "r1.conf", "..", &"x".repeat(65)] {
+            assert_eq!(c.save(bad, "x").unwrap_err().kind(), io::ErrorKind::InvalidInput, "{bad}");
+            assert!(c.load(bad).is_err() && c.delete(bad).is_err());
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api';
-import type { Point, RouteType, ServiceStatus, Size, Snapshot } from './types';
+import type { ImportedConfig, Point, RouteType, ServiceStatus, Size, Snapshot } from './types';
 import { defaultPositions, fmtRate, freeSpot, plural, tidyPositions } from './logic';
 import { RouteMap } from './components/RouteMap';
 import { DetailPanel } from './components/DetailPanel';
@@ -159,9 +159,9 @@ export function App() {
     setFitSignal(n => n + 1);
   };
 
-  const addRoute = async (kind: RouteType, name: string) => {
+  const addRoute = async (kind: RouteType, name: string, config: ImportedConfig | null) => {
     try {
-      const id = await api.addRoute(kind, name);
+      const id = await api.addRoute(kind, name, config);
       setAdding(false);
       setSelected(id);
       if (pos) {

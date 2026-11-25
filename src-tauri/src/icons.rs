@@ -2,6 +2,7 @@
 //! finds the file in the user's icon theme and hands the UI a data URL (the
 //! page's CSP allows `data:` images and nothing from the file system).
 
+use gate_core::b64;
 use gate_core::icons::{base_dirs, configured_theme, IconLookup};
 use std::collections::HashMap;
 use std::io::Read;
@@ -35,24 +36,6 @@ fn lookup() -> &'static IconLookup {
     })
 }
 
-const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-fn base64(data: &[u8]) -> String {
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
-        let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(B64[(n >> (18 - 6 * i) & 63) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
-}
-
 fn data_url(path: &Path) -> Option<String> {
     let mime = match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
         "png" => "image/png",
@@ -64,7 +47,7 @@ fn data_url(path: &Path) -> Option<String> {
     if bytes.is_empty() || bytes.len() as u64 > MAX_BYTES {
         return None;
     }
-    Some(format!("data:{mime};base64,{}", base64(&bytes)))
+    Some(format!("data:{mime};base64,{}", b64::encode(&bytes)))
 }
 
 /// The icon as a data URL, or `None` (the UI shows the initial). Looked up
@@ -85,15 +68,6 @@ pub fn icon_url(name: &str, scale: u32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn base64_matches_the_rfc() {
-        // RFC 4648 §10.
-        for (i, o) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg=="), ("fooba", "Zm9vYmE="), ("foobar", "Zm9vYmFy")] {
-            assert_eq!(base64(i.as_bytes()), o);
-        }
-        assert_eq!(base64(&[0xff, 0xfe, 0x00]), "//4A");
-    }
 
     #[test]
     fn data_urls() {
