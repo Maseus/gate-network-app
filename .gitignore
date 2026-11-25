@@ -3,3 +3,5 @@ dist/
 src-tauri/target/
 src-tauri/gen/
 /target/
+# Left by a failing golden-file test (crates/gated/tests/ruleset.rs)
+*.nft.new

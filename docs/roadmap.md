@@ -30,11 +30,11 @@ Goal: the privileged helper exists, runs the engine, and the UI talks to it. Sti
 
 Goal: `gated` owns the real nftables ruleset and routing tables, proven against veth fake tunnels like the spikes. No VPN yet.
 
-- [ ] **3.1 Ruleset generator.** A pure function from state to nft script: the `inet gate` table, app→mark map, marking chain (DNS before the local return), DNS DNAT/drop, the multicast/broadcast drop for LAN Block, the 127/8 guard, and counters. *Verify:* golden-file tests, plus the sandbox loads every generated ruleset.
+- [x] **3.1 Ruleset generator.** A pure function from state to nft script: the `inet gate` table, app→mark map, marking chain (DNS before the local return), DNS DNAT/drop, the multicast/broadcast drop for LAN Block, the 127/8 guard, and counters. *Verify:* golden-file tests, plus the sandbox loads every generated ruleset. Done in `crates/gated/src/ruleset.rs`; marks are `0x4761_<slot>`, and any Gate mark that isn't a live route is dropped.
 - [ ] **3.2 Route tables.** Per route: one table, `ip rule fwmark`, `default via <iface>` plus a `blackhole` default, an IPv6 blackhole, and LAN entries. Uses rtnetlink (no shelling out to `ip`). *Verify:* sandbox with veth pairs.
-- [ ] **3.3 Apply and reconcile.** Atomic apply (one `nft -f` transaction). On start, adopt or replace an existing `gate` table rather than failing. **Never remove rules on an unexpected exit**, only on explicit pause, quit or uninstall (decision 2). *Verify:* sandbox: apply, change, re-apply, kill -9, restart.
+- [ ] **3.3 Apply and reconcile.** Atomic apply (one `nft -f` transaction). On start, adopt or replace an existing `gate` table rather than failing. **Never remove rules on an unexpected exit**, only on explicit pause, quit or uninstall (decision 2). **Keep route slots stable** (persist the uid + route → slot table, never reuse a slot soon): conntrack keeps pinned connections' marks across gated restarts, so a slot that moved to another route would carry them there. *Verify:* sandbox: apply, change, re-apply, kill -9, restart.
 - [ ] **3.4 Fake-tunnel driver.** A test driver whose "tunnels" are veth + namespace, as in the spikes, so phases 3–5 can be exercised end to end without a VPN. *Verify:* manual with sudo; the spikes' checks rewritten as an integration test.
-- [ ] **3.5 Statistics.** Real throughput and "data today" from per-route nft counters, replacing the mock's random rates. *Verify:* the integration test transfers known bytes.
+- [ ] **3.5 Statistics.** Real throughput and "data today" from per-route nft counters, replacing the mock's random rates. Every apply replaces the table, which resets its counters, so gated keeps running totals across applies. *Verify:* the integration test transfers known bytes.
 
 ## Phase 4 — real app detection
 
@@ -43,7 +43,7 @@ Goal: Gate sees the apps you actually run, identified as in decision 1.
 - [x] ◆ **4.1 Decide: how a system service watches the user's session.** Decided (#12): inotify on the cgroup tree (verified); replaces D-Bus watching.
 - [ ] **4.2 Unit name → app ID.** A pure parser for the decision 1 table (KDE `app-…@uuid.service`, GNOME scopes, Flatpak, services, `gate-…` scopes). *Verify:* unit tests from real unit names collected on your machine.
 - [ ] **4.3 Desktop file lookup.** Name, icon and freedesktop `Categories` from the desktop file ID, which feed category groups. *Verify:* unit tests with fixture desktop files.
-- [ ] **4.4 Watch the cgroup tree.** inotify on `app.slice` / `system.slice` plus an initial listing (decision 12). On every start, re-add the map element with `destroy` + `add`, and rebuild the map atomically to drop stale elements (netroute rules 1–2). *Verify:* manual. Open and close Firefox and watch it appear.
+- [ ] **4.4 Watch the cgroup tree.** inotify on `app.slice` / `system.slice` plus an initial listing (decision 12). On every start, re-add the map element with `destroy` + `add`, and rebuild the map atomically to drop stale elements (netroute rules 1–2). A cgroup that vanishes before the apply makes nft reject the whole transaction: pass only live paths and retry without the ones that vanished. Paths with systemd `\xNN` escapes load fine (checked in 3.1). *Verify:* manual. Open and close Firefox and watch it appear.
 - [ ] **4.5 Real app list.** Replace the mock app list. Real running/stopped state. Newly seen apps appear unrouted (or routed by their group). *Verify:* manual, plus checking the start-up race fails closed under Block.
 - [ ] **4.6 Icons in the UI.** App initials become real icons. *Verify:* manual.
 
