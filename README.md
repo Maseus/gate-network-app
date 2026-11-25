@@ -87,6 +87,7 @@ the whole thing on this machine for one test scope, and cleans up after.
 | `crates/gate-core/src/service.rs` | One user's running Gate: engine + driver + subscribers; handles protocol commands and the 1 s tick. Used by gated and, for now, in-process by the app |
 | `crates/gate-core/src/state.rs` | What gated saves per user (settings only, versioned) and the atomic, `0600` state file; damaged or newer files are moved aside |
 | `crates/gate-core/src/units.rs` | systemd unit name → app (decision 1 and its addendum): desktop apps, Flatpaks, services, `gate run`, terminal scopes, D-Bus services |
+| `crates/gate-core/src/desktop.rs` | Desktop entry parsing: name (by locale), icon, categories |
 | `crates/gate-core/src/client.rs` | Blocking client for gated's socket (handshake, request/reply by id, snapshot callback) |
 | `crates/gate-core/src/protocol.rs` | App ↔ gated protocol: length-prefixed JSON frames, handshake, commands, replies, snapshot push |
 | `packaging/` | systemd unit for gated and the dev install script |
@@ -95,6 +96,7 @@ the whole thing on this machine for one test scope, and cleans up after.
 | `crates/gated/src/routing.rs` | Per-route routing tables and `ip rule`s, reconciled over netlink (`netlink.rs`) |
 | `crates/gated/src/enforce.rs` | Applies both for all users, in a fail-closed order; stable route slots in `slots.json` |
 | `crates/gated/src/stats.rs` | Throughput and data today from the per-route nft counters, kept across table replacements |
+| `crates/gated/src/apps.rs` | Finds a user's desktop files safely as root (validated ids, owner checks, no FIFOs, size cap) |
 | `crates/gated/src/fake.rs` | Fake tunnels for tests (`--fake-tunnels`): far ends in their own network namespaces |
 | `src-tauri/src/lib.rs` | Tauri commands (each becomes a protocol command, sent off the UI thread), layout file |
 | `src-tauri/src/backend.rs` | Where commands go: gated over its socket (reconnects on its own), or the in-process mock (`GATE_MOCK=1`) |

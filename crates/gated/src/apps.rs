@@ -1,0 +1,182 @@
+//! Finding an app's desktop file (roadmap 4.3), for one user.
+//!
+//! gated runs as root and reads files in the user's home, by a desktop id
+//! that comes from a unit name the user chose. So:
+//! - ids are checked before they become file names (no `/`, `..`, ...),
+//! - the opened file must be a regular file owned by whoever owns the
+//!   directory it was found in (the user for their own directories, root for
+//!   system ones). That's checked on the open file, so a symlink to a file the
+//!   user can't read (`/etc/shadow`) is refused, however it's reached,
+//! - files are opened non-blocking (a FIFO can't stall gated) and capped at
+//!   64 KB.
+//!
+//! The installed unit can't see /home yet (`ProtectHome=yes`); it needs
+//! `ProtectHome=read-only` once gated uses this (4.5).
+
+use gate_core::desktop::{self, DesktopInfo};
+use std::fs::OpenOptions;
+use std::io::{self, Read};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+const MAX_BYTES: u64 = 64 * 1024;
+
+/// A `share` directory (holding `applications/`) and who must own its files.
+#[derive(Clone, Debug)]
+pub struct DataDir {
+    pub path: PathBuf,
+    pub owner: u32,
+}
+
+/// Where `uid`'s desktop files are, most important first (XDG base dirs,
+/// with the defaults: root can't see the user's environment).
+pub fn data_dirs(uid: u32) -> Vec<DataDir> {
+    let mut dirs = vec![];
+    if let Ok(Some(user)) = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid)) {
+        let share = user.dir.join(".local/share");
+        dirs.push(DataDir { path: share.join("flatpak/exports/share"), owner: uid });
+        dirs.push(DataDir { path: share, owner: uid });
+    }
+    for system in ["/var/lib/flatpak/exports/share", "/usr/local/share", "/usr/share"] {
+        dirs.push(DataDir { path: system.into(), owner: 0 });
+    }
+    dirs
+}
+
+/// Reads `path` if it exists. Errors for anything the checks refuse.
+fn read_checked(path: &Path, owner: u32) -> io::Result<Option<String>> {
+    let mut f = match OpenOptions::new().read(true).custom_flags(libc_flags()).open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let meta = f.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    if meta.uid() != owner {
+        return Err(io::Error::other(format!("owned by uid {}, expected {owner}", meta.uid())));
+    }
+    if meta.len() > MAX_BYTES {
+        return Err(io::Error::other("too large for a desktop file"));
+    }
+    let mut buf = Vec::new();
+    f.by_ref().take(MAX_BYTES).read_to_end(&mut buf)?;
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
+/// O_NONBLOCK | O_NOCTTY: opening a FIFO or a tty returns at once.
+fn libc_flags() -> i32 {
+    nix::fcntl::OFlag::O_NONBLOCK.bits() | nix::fcntl::OFlag::O_NOCTTY.bits()
+}
+
+/// The desktop entry for `id`, from the first directory that has one. A
+/// file that exists but isn't usable (`Hidden=true`, another Type) hides
+/// those after it, as the spec says. A refused file is skipped.
+pub fn lookup(dirs: &[DataDir], id: &str, locale: Option<&str>) -> Option<DesktopInfo> {
+    for dir in dirs {
+        for rel in desktop::candidates(id) {
+            let path = dir.path.join("applications").join(&rel);
+            match read_checked(&path, dir.owner) {
+                Ok(Some(text)) => return desktop::parse(&text, locale),
+                Ok(None) => {}
+                Err(e) => eprintln!("gated: not using {}: {e}", path.display()),
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{Duration, Instant};
+
+    struct Tmp(PathBuf);
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn me() -> u32 {
+        nix::unistd::getuid().as_raw()
+    }
+
+    /// A "user" and a "system" share dir, both owned by the test's user.
+    fn dirs(name: &str) -> (Tmp, Vec<DataDir>) {
+        let root = std::env::temp_dir().join(format!("gate-apps-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for d in ["user/applications", "system/applications"] {
+            fs::create_dir_all(root.join(d)).unwrap();
+        }
+        let dirs = vec![DataDir { path: root.join("user"), owner: me() }, DataDir { path: root.join("system"), owner: me() }];
+        (Tmp(root), dirs)
+    }
+
+    fn entry(name: &str) -> String {
+        format!("[Desktop Entry]\nType=Application\nName={name}\nCategories=Network;\n")
+    }
+
+    #[test]
+    fn user_entries_come_first() {
+        let (t, d) = dirs("order");
+        fs::write(t.0.join("system/applications/org.example.App.desktop"), entry("System copy")).unwrap();
+        assert_eq!(lookup(&d, "org.example.App", None).unwrap().name, "System copy");
+        fs::write(t.0.join("user/applications/org.example.App.desktop"), entry("User copy")).unwrap();
+        assert_eq!(lookup(&d, "org.example.App", None).unwrap().name, "User copy");
+        // Hidden=true in the user's copy deletes it, system copy included.
+        fs::write(t.0.join("user/applications/org.example.App.desktop"), "[Desktop Entry]\nType=Application\nName=x\nHidden=true\n").unwrap();
+        assert_eq!(lookup(&d, "org.example.App", None), None);
+    }
+
+    #[test]
+    fn subdirectories_prefix_the_id() {
+        let (t, d) = dirs("subdir");
+        fs::create_dir_all(t.0.join("user/applications/wine/Programs")).unwrap();
+        fs::write(t.0.join("user/applications/wine/Programs/Notepad.desktop"), entry("Notepad")).unwrap();
+        assert_eq!(lookup(&d, "wine-Programs-Notepad", None).unwrap().name, "Notepad");
+    }
+
+    #[test]
+    fn refuses_what_root_shouldnt_read() {
+        let (t, mut d) = dirs("refuse");
+        let apps = t.0.join("user/applications");
+        // A link to a root-owned file: refused on the opened file's owner.
+        std::os::unix::fs::symlink("/etc/os-release", apps.join("evil.desktop")).unwrap();
+        assert!(read_checked(&apps.join("evil.desktop"), me()).is_err());
+        assert_eq!(lookup(&d, "evil", None), None);
+        // Files owned by someone else than the directory's owner.
+        fs::write(apps.join("theirs.desktop"), entry("Theirs")).unwrap();
+        d[0].owner = me() + 1;
+        assert_eq!(lookup(&d, "theirs", None), None);
+        d[0].owner = me();
+        assert!(lookup(&d, "theirs", None).is_some());
+        // Too big.
+        fs::write(apps.join("big.desktop"), entry("Big") + &"#".repeat(70_000)).unwrap();
+        assert_eq!(lookup(&d, "big", None), None);
+        // Not a file name.
+        assert_eq!(lookup(&d, "../applications/theirs", None), None);
+    }
+
+    #[test]
+    fn a_fifo_cant_stall_gated() {
+        let (t, d) = dirs("fifo");
+        nix::unistd::mkfifo(&t.0.join("user/applications/stall.desktop"), nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let start = Instant::now();
+        assert_eq!(lookup(&d, "stall", None), None);
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    /// On a machine that has kitty's desktop file, the real directories work.
+    #[test]
+    fn this_machines_dirs() {
+        let d = data_dirs(me());
+        assert!(d.iter().any(|x| x.path.ends_with(".local/share") && x.owner == me()));
+        if Path::new("/usr/share/applications/kitty.desktop").exists() {
+            let k = lookup(&d, "kitty", Some("en_US.UTF-8")).expect("kitty's desktop file");
+            assert!(k.categories.contains(&"TerminalEmulator".to_string()));
+        }
+    }
+}

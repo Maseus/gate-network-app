@@ -8,6 +8,7 @@
 //! - Handshake deadline, frame size limit (see `protocol`) and a connection cap
 //!   keep one misbehaving local user from exhausting gated.
 
+pub mod apps;
 pub mod enforce;
 pub mod fake;
 pub mod netlink;

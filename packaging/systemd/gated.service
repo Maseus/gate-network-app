@@ -42,8 +42,8 @@ ProtectKernelTunables=yes
 # Phase 4 reads /sys/fs/cgroup; read-only (which this gives) is enough.
 ProtectControlGroups=yes
 ProtectSystem=strict
-# Phase 4.3 reads users' desktop files (~/.local/share/applications):
-# this becomes read-only then.
+# Phase 4.5 reads users' desktop files (~/.local/share/applications, with
+# the checks in crates/gated/src/apps.rs): this becomes read-only then.
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

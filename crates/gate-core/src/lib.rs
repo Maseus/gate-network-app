@@ -3,6 +3,7 @@
 //! share it.
 
 pub mod client;
+pub mod desktop;
 pub mod driver;
 pub mod engine;
 pub mod model;
