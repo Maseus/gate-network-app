@@ -24,6 +24,14 @@ Answers to the open questions in the design handoff, decided one at a time.
 
 **Model impact:** `App` gains `appId` (stable identity) and a `kind` (`desktop` | `flatpak` | `service` | `cli`). `id` stays as Gate's internal key.
 
+**Addendum (2026-11-25, roadmap 4.2), from the units on the dev machine:**
+
+- **Terminals put shells in their own scopes**, not in the terminal's unit: kitty uses `kitty-<pid>-<n>.scope` (one per window), VTE terminals `vte-spawn-<uuid>.scope`, tmux `tmux-spawn-<uuid>.scope`. These belong to the terminal's app, so "CLI tools share the terminal's route" still holds. gated resolves which terminal by process (4.4). Without this, every terminal shell would count as an unknown app and be blocked under Block (6.1).
+- **D-Bus activated services** (`app-dbus\x2d:1.2\x2d<bus name>.slice`, and `system-dbus…` for system ones) are services identified by bus name, e.g. `org.kde.kwalletd6`.
+- **Other scopes** (`systemd-run --user --scope`, `run-r….scope`) are CLI apps identified by unit name.
+- **Ignored:** slices that only group other units, sockets, mounts, swap, and `gated.service` itself.
+- Parser: `crates/gate-core/src/units.rs`.
+
 ## 2. Kill-switch guarantee: crash, boot, pause (2026-11-20)
 
 **Decisions:**

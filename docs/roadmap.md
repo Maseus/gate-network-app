@@ -41,9 +41,9 @@ Goal: `gated` owns the real nftables ruleset and routing tables, proven against 
 Goal: Gate sees the apps you actually run, identified as in decision 1.
 
 - [x] ◆ **4.1 Decide: how a system service watches the user's session.** Decided (#12): inotify on the cgroup tree (verified); replaces D-Bus watching.
-- [ ] **4.2 Unit name → app ID.** A pure parser for the decision 1 table (KDE `app-…@uuid.service`, GNOME scopes, Flatpak, services, `gate-…` scopes). *Verify:* unit tests from real unit names collected on your machine.
+- [x] **4.2 Unit name → app ID.** A pure parser for the decision 1 table (KDE `app-…@uuid.service`, GNOME scopes, Flatpak, services, `gate-…` scopes). *Verify:* unit tests from real unit names collected on your machine. Done in `crates/gate-core/src/units.rs`, with every unit on the dev machine as fixtures; found terminal scopes and D-Bus services, recorded in decision 1's addendum.
 - [ ] **4.3 Desktop file lookup.** Name, icon and freedesktop `Categories` from the desktop file ID, which feed category groups. *Verify:* unit tests with fixture desktop files.
-- [ ] **4.4 Watch the cgroup tree.** inotify on `app.slice` / `system.slice` plus an initial listing (decision 12). On every start, re-add the map element with `destroy` + `add`, and rebuild the map atomically to drop stale elements (netroute rules 1–2). Do this with element updates, not a table replacement: replacements restart the traffic counters (3.5). A cgroup that vanishes before the apply makes nft reject the whole transaction: pass only live paths and retry without the ones that vanished. Paths with systemd `\xNN` escapes load fine (checked in 3.1). *Verify:* manual. Open and close Firefox and watch it appear.
+- [ ] **4.4 Watch the cgroup tree.** inotify on `app.slice` / `system.slice` plus an initial listing (decision 12). On every start, re-add the map element with `destroy` + `add`, and rebuild the map atomically to drop stale elements (netroute rules 1–2). Do this with element updates, not a table replacement: replacements restart the traffic counters (3.5). A cgroup that vanishes before the apply makes nft reject the whole transaction: pass only live paths and retry without the ones that vanished. Paths with systemd `\xNN` escapes load fine (checked in 3.1). *Verify:* manual. Open and close Firefox and watch it appear. Terminal scopes (`Unit::Terminal`) map to their terminal's app: for kitty the pid is in the name; otherwise the parent of the scope's first process. D-Bus slices hold their service one level down, which the level-5 map entry for the slice covers.
 - [ ] **4.5 Real app list.** Replace the mock app list. Real running/stopped state. Newly seen apps appear unrouted (or routed by their group). *Verify:* manual, plus checking the start-up race fails closed under Block.
 - [ ] **4.6 Icons in the UI.** App initials become real icons. *Verify:* manual.
 
@@ -62,7 +62,7 @@ Goal: route a real app through a real WireGuard tunnel, with no leaks. **The fir
 
 Goal: decision 2 completely: crash, boot, pause.
 
-- [ ] **6.1 Unrouted policy.** Block drops unmarked traffic from the user's session cgroups (never system services); Allow direct lets it through. *Verify:* fake-tunnel integration test plus manual.
+- [ ] **6.1 Unrouted policy.** Block drops unmarked traffic from the user's session cgroups (never system services), so terminal scopes must already be mapped to their terminal (4.4); Allow direct lets it through. *Verify:* fake-tunnel integration test plus manual.
 - [ ] **6.2 Blocked attempts.** Per-app drop counters (or nft log to `gated`) feed "tried 2 min ago" and the flash. *Verify:* manual. `curl` from an unrouted terminal.
 - [ ] **6.3 Pause and Always protected.** Pause removes routing except for locked apps. *Verify:* integration test.
 - [ ] **6.4 Crash safety.** `kill -9 gated` keeps everything blocked; restart reconciles; the UI shows the service as down meanwhile. *Verify:* manual, scripted.

@@ -86,6 +86,7 @@ the whole thing on this machine for one test scope, and cleans up after.
 | `crates/gate-core/src/sample.rs` | Sample data |
 | `crates/gate-core/src/service.rs` | One user's running Gate: engine + driver + subscribers; handles protocol commands and the 1 s tick. Used by gated and, for now, in-process by the app |
 | `crates/gate-core/src/state.rs` | What gated saves per user (settings only, versioned) and the atomic, `0600` state file; damaged or newer files are moved aside |
+| `crates/gate-core/src/units.rs` | systemd unit name → app (decision 1 and its addendum): desktop apps, Flatpaks, services, `gate run`, terminal scopes, D-Bus services |
 | `crates/gate-core/src/client.rs` | Blocking client for gated's socket (handshake, request/reply by id, snapshot callback) |
 | `crates/gate-core/src/protocol.rs` | App ↔ gated protocol: length-prefixed JSON frames, handshake, commands, replies, snapshot push |
 | `packaging/` | systemd unit for gated and the dev install script |
