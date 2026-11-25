@@ -1,0 +1,164 @@
+//! Roadmap 3.2: per-route tables and rules, against a real kernel.
+//!
+//! `sandbox_routing` re-runs this test binary under `unshare -rn`, so
+//! `in_sandbox` gets a fresh network namespace where it is root: veth pairs
+//! stand in for the uplink and a tunnel, and the netlink code changes real
+//! routing state. Nothing on the host is touched. Without unprivileged
+//! namespaces the test says so and passes, unless `GATE_REQUIRE_SANDBOX=1`.
+
+use gate_core::model::LanMode;
+use gated::netlink::Netlink;
+use gated::routing::*;
+use gated::ruleset::Slot;
+use std::process::Command;
+
+const INNER: &str = "GATE_ROUTING_SANDBOX";
+
+#[test]
+fn sandbox_routing() {
+    let exe = std::env::current_exe().unwrap();
+    let out = Command::new("unshare")
+        .arg("-rn")
+        .arg(exe)
+        .args(["--exact", "in_sandbox", "--nocapture", "--test-threads=1"])
+        .env(INNER, "1")
+        .output();
+    let require = std::env::var_os("GATE_REQUIRE_SANDBOX").is_some();
+    let out = match out {
+        Ok(o) => o,
+        Err(e) if !require => return eprintln!("SKIPPED: no unshare ({e})"),
+        Err(e) => panic!("{e}"),
+    };
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    if !out.status.success() && text.contains("unshare:") && !require {
+        return eprintln!("SKIPPED: {text}");
+    }
+    assert!(out.status.success() && text.contains("1 passed"), "sandbox run failed:\n{text}");
+}
+
+/// Runs a setup or inspection command; returns (success, output).
+fn ip(args: &str) -> (bool, String) {
+    let out = Command::new("ip").args(args.split_whitespace()).output().unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    (out.status.success(), text)
+}
+
+fn must(args: &str) -> String {
+    let (ok, out) = ip(args);
+    assert!(ok, "ip {args}: {out}");
+    out
+}
+
+/// Where a packet to `dst` with `mark` goes: `Some(device)`, or `None` when
+/// the kernel has no way out for it (blackhole).
+fn route_get(dst: &str, mark: Option<u32>) -> Option<String> {
+    let fam = if dst.contains(':') { "-6 " } else { "" };
+    let mark = mark.map(|m| format!(" mark {m:#x}")).unwrap_or_default();
+    let (ok, out) = ip(&format!("{fam}route get {dst}{mark}"));
+    if !ok {
+        return None;
+    }
+    let words: Vec<&str> = out.split_whitespace().collect();
+    words.windows(2).find(|w| w[0] == "dev").map(|w| w[1].to_string())
+}
+
+#[test]
+fn in_sandbox() {
+    if std::env::var_os(INNER).is_none() {
+        return; // only meaningful when sandbox_routing runs it
+    }
+    // An uplink with IPv4 and IPv6 defaults in main, and one tunnel.
+    must("link set lo up");
+    must("link add up0 type veth peer name up0p");
+    must("link set up0 up");
+    must("link set up0p up");
+    must("addr add 192.168.50.2/24 dev up0");
+    must("addr add 2001:db8:50::2/64 dev up0 nodad");
+    must("route add default via 192.168.50.1 dev up0");
+    must("-6 route add default via 2001:db8:50::1 dev up0");
+    must("link add gate-t1 type veth peer name gate-t1p");
+    must("link set gate-t1 up");
+    must("link set gate-t1p up");
+    must("addr add 10.200.0.1/30 dev gate-t1");
+
+    // Other software's routing, which Gate must leave alone. One rule even
+    // shares Gate's priority, one table sits just outside Gate's range.
+    must("rule add fwmark 0x1 table 100 priority 9000");
+    must("route add blackhole default table 100");
+    must("route add 10.0.0.0/8 dev up0 table 0x47620001");
+    let foreign_rules = must("rule show");
+    // A leftover in Gate's range (say, from an older gated): must be removed.
+    must("rule add fwmark 0x47610009 table 0x47610009 priority 1234");
+    must("route add 10.9.0.0/16 dev up0 table 0x47610009");
+
+    let lan = vec![
+        LanNet { net: "192.168.50.0/24".parse().unwrap(), dev: "up0".into() },
+        LanNet { net: "169.254.0.0/16".parse().unwrap(), dev: "up0".into() },
+        LanNet { net: "fe80::/10".parse().unwrap(), dev: "up0".into() },
+    ];
+    let specs = |lan1| {
+        vec![
+            TableSpec { slot: Slot(1), tunnel: Some("gate-t1".into()), lan: lan1 },
+            // A tunnel that isn't up.
+            TableSpec { slot: Slot(2), tunnel: Some("gate-t2".into()), lan: LanMode::Allow },
+            // Tor: no interface, LAN blocked.
+            TableSpec { slot: Slot(3), tunnel: None, lan: LanMode::Block },
+        ]
+    };
+    let (m1, m2, m3) = (Slot(1).mark(), Slot(2).mark(), Slot(3).mark());
+    let mut nl = Netlink::open().unwrap();
+
+    // ---- First apply --------------------------------------------------------
+    let want = desired(&specs(LanMode::Allow), &lan, iface_up);
+    let t1 = iface_up("gate-t1").expect("gate-t1 is up");
+    assert!(want.routes.iter().any(|r| r.kind == Kind::Dev(t1)), "the tunnel route is wanted: {want:?}");
+    let ops = reconcile(&mut nl, &want).unwrap();
+    assert!(!ops.is_empty());
+    assert!(ops.iter().any(|o| matches!(o, Op::DelRule(r) if r.table == 0x47610009)), "{ops:?}");
+    assert!(ops.iter().any(|o| matches!(o, Op::DelRoute(r) if r.table == 0x47610009)), "{ops:?}");
+    assert_eq!(read(&mut nl).unwrap(), want);
+    assert!(must(&format!("route show table {m1:#x}")).contains("proto 71"));
+    // Applying again changes nothing.
+    assert_eq!(reconcile(&mut nl, &want).unwrap(), vec![]);
+
+    // ---- Where packets go ---------------------------------------------------
+    assert_eq!(route_get("1.1.1.1", None).as_deref(), Some("up0"), "unmarked: main table");
+    assert_eq!(route_get("1.1.1.1", Some(m1)).as_deref(), Some("gate-t1"), "route 1: its tunnel");
+    assert_eq!(route_get("192.168.50.7", Some(m1)).as_deref(), Some("up0"), "route 1, LAN Allow: the uplink");
+    assert_eq!(route_get("169.254.1.1", Some(m1)).as_deref(), Some("up0"), "route 1, link-local: the uplink");
+    assert_eq!(route_get("2001:db8::1", None).as_deref(), Some("up0"), "unmarked IPv6: main table");
+    assert_eq!(route_get("2001:db8::1", Some(m1)), None, "route 1, IPv6: blackholed");
+    assert_eq!(route_get("1.1.1.1", Some(m2)), None, "route 2, tunnel down: blackholed");
+    assert_eq!(route_get("192.168.50.7", Some(m2)).as_deref(), Some("up0"), "route 2, LAN Allow: the uplink");
+    assert_eq!(route_get("1.1.1.1", Some(m3)), None, "Tor: blackholed");
+    assert_eq!(route_get("192.168.50.7", Some(m3)), None, "Tor, LAN Block: blackholed");
+
+    // ---- The tunnel dies ----------------------------------------------------
+    must("link del gate-t1");
+    assert_eq!(route_get("1.1.1.1", Some(m1)), None, "dead tunnel: blackholed, nothing falls through");
+    // The kernel already dropped the tunnel's route; nothing else to do.
+    let want = desired(&specs(LanMode::Allow), &lan, iface_up);
+    assert_eq!(reconcile(&mut nl, &want).unwrap(), vec![]);
+    // It comes back (a new interface, so a new index).
+    must("link add gate-t1 type veth peer name gate-t1p");
+    must("link set gate-t1 up");
+    let want = desired(&specs(LanMode::Allow), &lan, iface_up);
+    let ops = reconcile(&mut nl, &want).unwrap();
+    assert_eq!(ops.len(), 1, "{ops:?}");
+    assert_eq!(route_get("1.1.1.1", Some(m1)).as_deref(), Some("gate-t1"));
+
+    // ---- Local network: Allow → Block, in place -----------------------------
+    let want = desired(&specs(LanMode::Block), &lan, iface_up);
+    let ops = reconcile(&mut nl, &want).unwrap();
+    assert_eq!(ops.len(), 3, "one replacement per LAN entry: {ops:?}");
+    assert_eq!(route_get("192.168.50.7", Some(m1)), None, "LAN Block: blackholed");
+    assert_eq!(route_get("1.1.1.1", Some(m1)).as_deref(), Some("gate-t1"), "the tunnel is unaffected");
+
+    // ---- Teardown leaves other software's routing as it was -----------------
+    reconcile(&mut nl, &State::default()).unwrap();
+    assert_eq!(read(&mut nl).unwrap(), State::default());
+    assert_eq!(must("rule show"), foreign_rules);
+    assert!(must("route show table 100").contains("blackhole default"));
+    assert!(must("route show table 0x47620001").contains("10.0.0.0/8"));
+    assert_eq!(route_get("1.1.1.1", Some(m1)).as_deref(), Some("up0"), "no Gate rule left: main table");
+}

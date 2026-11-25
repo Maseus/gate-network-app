@@ -8,6 +8,8 @@
 //! - Handshake deadline, frame size limit (see `protocol`) and a connection cap
 //!   keep one misbehaving local user from exhausting gated.
 
+pub mod netlink;
+pub mod routing;
 pub mod ruleset;
 
 use gate_core::driver::MockDriver;
