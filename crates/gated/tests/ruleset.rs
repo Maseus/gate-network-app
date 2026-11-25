@@ -33,7 +33,7 @@ fn sample_cgroups() -> HashMap<String, Vec<String>> {
         .map(|a| {
             let paths = match a.kind {
                 // Two windows, two units.
-                AppKind::Desktop if a.app_id == "org.mozilla.firefox" => vec![
+                AppKind::Desktop if a.app_id == "firefox" => vec![
                     format!("{USER}/app-{}@0a1b.service", a.app_id),
                     format!("{USER}/app-{}@9f8e.service", a.app_id),
                 ],
@@ -133,7 +133,7 @@ fn sample_rules_follow_the_engine() {
         rules.apps.iter().filter(|a| a.cgroup.contains(path_part)).map(|a| a.target).collect()
     };
     // Firefox: Browsers group → ProtonVPN (r3), both windows.
-    assert_eq!(target("org.mozilla.firefox"), vec![Target::Route(Slot(3)); 2]);
+    assert_eq!(target("app-firefox@"), vec![Target::Route(Slot(3)); 2]);
     // Slack is on Work OpenVPN (r4, Down), which falls back to Home WireGuard (r2).
     assert_eq!(target("com.slack.Slack"), vec![Target::Route(Slot(2))]);
     // Spotify and Docker are unrouted under Block.

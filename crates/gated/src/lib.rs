@@ -15,6 +15,7 @@ pub mod netlink;
 pub mod routing;
 pub mod ruleset;
 pub mod stats;
+pub mod watch;
 
 use gate_core::driver::Driver;
 use gate_core::model::Snapshot;

@@ -258,19 +258,45 @@ fn check(rules: &Rules) -> Result<(), Error> {
     Ok(())
 }
 
+fn by_level(apps: &[AppRules]) -> BTreeMap<usize, Vec<&AppRules>> {
+    let mut by_level: BTreeMap<usize, Vec<&AppRules>> = LEVELS.iter().map(|l| (*l, vec![])).collect();
+    for a in apps {
+        by_level.get_mut(&cgroup_level(&a.cgroup).expect("checked")).expect("a known level").push(a);
+    }
+    for apps in by_level.values_mut() {
+        apps.sort_by(|a, b| a.cgroup.cmp(&b.cgroup));
+    }
+    by_level
+}
+
+/// Just the app → mark maps, refilled in one transaction: for apps starting
+/// and stopping, which shouldn't replace the table (that would restart its
+/// counters, 3.5). Flushing is also the only way to drop the element of a
+/// cgroup that's gone: nft can't name it by path any more (netroute rule 2).
+/// The table must already have `rules`' routes.
+pub fn elements(rules: &Rules) -> Result<String, Error> {
+    check(rules)?;
+    let mut s = String::new();
+    for (level, apps) in by_level(&rules.apps).iter().rev() {
+        writeln!(s, "flush map inet {TABLE} app_l{level}").unwrap();
+        if !apps.is_empty() {
+            writeln!(s, "add element inet {TABLE} app_l{level} {{").unwrap();
+            for a in apps {
+                writeln!(s, "\t\"{}\" : {:#010x},", a.cgroup, a.target.mark()).unwrap();
+            }
+            writeln!(s, "}}").unwrap();
+        }
+    }
+    Ok(s)
+}
+
 /// The `nft -f` script that replaces the `inet gate` table with `rules`.
 /// Deterministic: routes sorted by slot, apps by path.
 pub fn ruleset(rules: &Rules) -> Result<String, Error> {
     check(rules)?;
     let mut routes: Vec<&RouteRules> = rules.routes.iter().collect();
     routes.sort_by_key(|r| r.slot);
-    let mut by_level: BTreeMap<usize, Vec<&AppRules>> = LEVELS.iter().map(|l| (*l, vec![])).collect();
-    for a in &rules.apps {
-        by_level.get_mut(&cgroup_level(&a.cgroup).unwrap()).unwrap().push(a);
-    }
-    for apps in by_level.values_mut() {
-        apps.sort_by(|a, b| a.cgroup.cmp(&b.cgroup));
-    }
+    let by_level = by_level(&rules.apps);
 
     let block = Target::Block.mark();
     let mut s = String::new();

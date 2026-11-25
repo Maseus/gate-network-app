@@ -23,7 +23,7 @@
 //! This is a test fixture, so it builds interfaces with `ip`; gated's own
 //! routing goes over netlink.
 
-use crate::enforce::{live_cgroups, AppCgroups, SlotTable};
+use crate::enforce::{AppSources, SlotTable};
 use crate::routing::tunnel_iface;
 use crate::stats::{Stats, Ticks};
 use gate_core::driver::{Connected, Driver};
@@ -117,15 +117,15 @@ fn start(slot: u16) -> io::Result<(FarEnd, Ipv4Addr)> {
 pub struct FakeDriver {
     uid: u32,
     slots: Arc<SlotTable>,
-    cgroups: Arc<AppCgroups>,
+    apps: Arc<AppSources>,
     stats: Arc<Stats>,
     ticks: Mutex<Ticks>,
     tunnels: Mutex<HashMap<String, FarEnd>>,
 }
 
 impl FakeDriver {
-    pub fn new(uid: u32, slots: Arc<SlotTable>, cgroups: Arc<AppCgroups>, stats: Arc<Stats>) -> Self {
-        FakeDriver { uid, slots, cgroups, stats, ticks: Mutex::default(), tunnels: Mutex::default() }
+    pub fn new(uid: u32, slots: Arc<SlotTable>, apps: Arc<AppSources>, stats: Arc<Stats>) -> Self {
+        FakeDriver { uid, slots, apps, stats, ticks: Mutex::default(), tunnels: Mutex::default() }
     }
 
     fn tunnels(&self) -> std::sync::MutexGuard<'_, HashMap<String, FarEnd>> {
@@ -168,12 +168,11 @@ impl Driver for FakeDriver {
         vec![] // 6.2
     }
 
-    /// Apps given with `--app-cgroup` run while one of their cgroups exists.
+    /// An app runs while one of its cgroups exists (watched tree, `--app-cgroup`).
     fn app_changes(&self, apps: &[App]) -> Vec<(String, bool)> {
         apps.iter()
-            .filter(|a| self.cgroups.contains_key(&a.app_id))
             .filter_map(|a| {
-                let running = !live_cgroups(&self.cgroups, &a.app_id).is_empty();
+                let running = !self.apps.paths(self.uid, &a.app_id).is_empty();
                 (running != a.running).then(|| (a.id.clone(), running))
             })
             .collect()

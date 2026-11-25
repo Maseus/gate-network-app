@@ -20,6 +20,7 @@ use crate::netlink::Netlink;
 use crate::routing::{self, State, TableSpec};
 use crate::ruleset::{self, Rules, Slot, BLOCK_SLOT, TABLE};
 use crate::stats::Stats;
+use crate::watch::Tree;
 use gate_core::service::Service;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -212,33 +213,80 @@ fn overlap(old: &State, new: &State) -> State {
     s
 }
 
-/// App id → the cgroups its instances run in. Given on the command line
-/// (`--app-cgroup`) until gated detects apps itself (4.4).
+/// App id → cgroups, given on the command line (`--app-cgroup`, dev and
+/// tests): for any user, on top of what the tree shows.
 pub type AppCgroups = HashMap<String, Vec<String>>;
 
-/// The configured cgroups that exist right now: one that's gone would make
-/// nft refuse the whole table.
-pub fn live_cgroups(config: &AppCgroups, app_id: &str) -> Vec<String> {
-    config
-        .get(app_id)
-        .map(|paths| paths.iter().filter(|p| Path::new("/sys/fs/cgroup").join(p).is_dir()).cloned().collect())
-        .unwrap_or_default()
+fn exists(cgroup: &str) -> bool {
+    Path::new(crate::watch::CGROUP_ROOT).join(cgroup).is_dir()
+}
+
+/// Where apps run: the watched cgroup tree (4.4), plus `--app-cgroup`.
+pub struct AppSources {
+    pub config: AppCgroups,
+    pub tree: Option<Mutex<Tree>>,
+}
+
+impl AppSources {
+    /// The cgroups `uid`'s app `app_id` runs in now. Only existing ones: a
+    /// cgroup that's gone would make nft refuse the whole transaction.
+    pub fn paths(&self, uid: u32, app_id: &str) -> Vec<String> {
+        let mut paths: Vec<String> = self.config.get(app_id).into_iter().flatten().filter(|p| exists(p)).cloned().collect();
+        if let Some(tree) = &self.tree {
+            paths.extend(tree.lock().unwrap_or_else(|e| e.into_inner()).paths(uid, app_id));
+        }
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+
+    /// Rescans the tree and logs apps starting and stopping.
+    fn scan(&self) {
+        let Some(tree) = &self.tree else { return };
+        let c = tree.lock().unwrap_or_else(|e| e.into_inner()).scan();
+        for (verb, list) in [("started", &c.started), ("stopped", &c.stopped)] {
+            for (_, s) in list {
+                eprintln!("gated: uid {}: {} {verb} ({})", s.uid, s.app_id, s.unit);
+            }
+        }
+    }
+}
+
+/// Runs `build(rules)` through nft; if nft refuses it while some of the
+/// rules' cgroups have vanished meanwhile, drops those and tries again.
+/// Returns the rules as applied.
+fn apply_live(mut rules: Rules, build: impl Fn(&Rules) -> io::Result<String>, run: impl Fn(&str) -> io::Result<()>) -> io::Result<Rules> {
+    for _ in 0..3 {
+        match run(&build(&rules)?) {
+            Ok(()) => return Ok(rules),
+            Err(e) => {
+                let before = rules.apps.len();
+                rules.apps.retain(|a| exists(&a.cgroup));
+                if rules.apps.len() == before {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    Err(io::Error::other("apps kept vanishing while applying the rules"))
 }
 
 pub struct Enforcer {
     nl: Netlink,
     slots: Arc<SlotTable>,
-    cgroups: Arc<AppCgroups>,
+    apps: Arc<AppSources>,
     stats: Arc<Stats>,
-    /// What's in the kernel as far as we know; `None` until first applied.
-    script: Option<String>,
+    /// What's in the kernel as far as we know, `None` until first applied:
+    /// the table without its app elements, and those elements.
+    structure: Option<String>,
+    elements: Option<String>,
     routing: Option<State>,
     checked: Instant,
 }
 
 impl Enforcer {
-    pub fn new(nl: Netlink, slots: Arc<SlotTable>, cgroups: Arc<AppCgroups>, stats: Arc<Stats>) -> Enforcer {
-        Enforcer { nl, slots, cgroups, stats, script: None, routing: None, checked: Instant::now() }
+    pub fn new(nl: Netlink, slots: Arc<SlotTable>, apps: Arc<AppSources>, stats: Arc<Stats>) -> Enforcer {
+        Enforcer { nl, slots, apps, stats, structure: None, elements: None, routing: None, checked: Instant::now() }
     }
 
     /// Everything to enforce for these users.
@@ -254,7 +302,7 @@ impl Enforcer {
                 live.iter().filter(|(u, _)| u == uid).filter_map(|(_, r)| Some((r.clone(), self.slots.get(*uid, r)?))).collect();
             service.with_engine(|e| {
                 let cgroups: HashMap<String, Vec<String>> =
-                    e.apps.iter().map(|a| (a.id.clone(), live_cgroups(&self.cgroups, &a.app_id))).collect();
+                    e.apps.iter().map(|a| (a.id.clone(), self.apps.paths(*uid, &a.app_id))).collect();
                 rules.extend(ruleset::user_rules(e, &slots, &cgroups));
                 // A tunnel's interface is named after its slot; routing
                 // only uses it while it exists and is up.
@@ -266,14 +314,23 @@ impl Enforcer {
 
     /// Brings the kernel in line with `users`. Returns whether it changed anything.
     pub fn sync(&mut self, users: &[(u32, Arc<Service>)]) -> io::Result<bool> {
+        self.apps.scan();
         let (rules, tables) = self.wanted(users)?;
-        let script = ruleset::ruleset(&rules).map_err(io::Error::other)?;
+        let routes_only = Rules { routes: rules.routes.clone(), apps: vec![] };
+        let structure = ruleset::ruleset(&routes_only).map_err(io::Error::other)?;
+        let elements = ruleset::elements(&rules).map_err(io::Error::other)?;
         // Local networks arrive with 5.6.
         let want = routing::desired(&tables, &[], routing::iface_up);
-        let script_changed = self.script.as_deref() != Some(script.as_str());
+        let structure_changed = self.structure.as_deref() != Some(structure.as_str());
+        let elements_changed = self.elements.as_deref() != Some(elements.as_str());
         let routing_changed = self.routing.as_ref() != Some(&want);
-        if !script_changed && !routing_changed && self.checked.elapsed() < ROUTING_RECHECK {
-            return Ok(false);
+        if !structure_changed && !routing_changed && self.checked.elapsed() < ROUTING_RECHECK {
+            if elements_changed {
+                // Apps started or stopped: only the maps change.
+                let applied = apply_live(rules, |r| ruleset::elements(r).map_err(io::Error::other), nft)?;
+                self.elements = Some(ruleset::elements(&applied).map_err(io::Error::other)?);
+            }
+            return Ok(elements_changed);
         }
         let mut changed = false;
         // 1. Routing for both the old and the new marks.
@@ -282,12 +339,17 @@ impl Enforcer {
             None => routing::read(&mut self.nl)?,
         };
         changed |= !routing::reconcile(&mut self.nl, &overlap(&old, &want))?.is_empty();
-        // 2. The new nft table.
-        if script_changed {
+        // 2. The new nft table, or just its maps.
+        if structure_changed {
             // Replacing the table restarts its counters; keep the totals.
             let live = rules.routes.iter().map(|r| r.slot).collect();
-            self.stats.replacing(&live, || nft(&script))?;
-            self.script = Some(script);
+            let applied = self.stats.replacing(&live, || apply_live(rules, |r| ruleset::ruleset(r).map_err(io::Error::other), nft))?;
+            self.structure = Some(structure);
+            self.elements = Some(ruleset::elements(&applied).map_err(io::Error::other)?);
+            changed = true;
+        } else if elements_changed {
+            let applied = apply_live(rules, |r| ruleset::elements(r).map_err(io::Error::other), nft)?;
+            self.elements = Some(ruleset::elements(&applied).map_err(io::Error::other)?);
             changed = true;
         }
         // 3. Routing for the new marks only.
@@ -368,6 +430,20 @@ mod tests {
         let keys: BTreeSet<_> = both.routes.iter().map(|r| (r.table, r.dst, r.metric)).collect();
         assert_eq!(keys.len(), both.routes.len());
         assert!(both.routes.iter().any(|r| r.kind == Kind::Dev(7)));
+    }
+
+    #[test]
+    fn apply_live_drops_vanished_cgroups_and_retries() {
+        use crate::ruleset::{AppRules, Target};
+        let gone = "user.slice/user-1000.slice/user@1000.service/app.slice/gone.service";
+        let rules = Rules { routes: vec![], apps: vec![AppRules { cgroup: gone.into(), target: Target::Block }] };
+        let build = |r: &Rules| Ok(format!("{} apps", r.apps.len()));
+        // nft refuses while the vanished cgroup is in: retried without it.
+        let applied = apply_live(rules.clone(), build, |s| if s == "1 apps" { Err(io::Error::other("refused")) } else { Ok(()) }).unwrap();
+        assert!(applied.apps.is_empty());
+        // Refused for another reason (nothing vanished): the error comes back.
+        let none = Rules::default();
+        assert!(apply_live(none, build, |_| Err(io::Error::other("refused"))).is_err());
     }
 
     #[test]

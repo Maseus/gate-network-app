@@ -25,7 +25,8 @@
 
 use gate_core::client::socket_path;
 use gate_core::driver::{Driver, MockDriver};
-use gated::enforce::{self, AppCgroups, Enforcer, SlotTable};
+use gated::enforce::{self, AppCgroups, AppSources, Enforcer, SlotTable};
+use gated::watch::{self, Tree};
 use gated::fake::{self, FakeDriver};
 use gated::netlink::Netlink;
 use gated::stats::Stats;
@@ -107,7 +108,8 @@ fn main() {
     let enforcer = enforcing.then(|| {
         let mut nl = Netlink::open().unwrap_or_else(|e| die(&format!("can't enforce: {e} (gated needs CAP_NET_ADMIN)")));
         let slots = SlotTable::open(&state, &mut nl).unwrap_or_else(|e| die(&format!("can't enforce: {e} (gated needs CAP_NET_ADMIN)")));
-        let cgroups = Arc::new(cgroups);
+        // Apps from the cgroup tree (4.4), plus any given with --app-cgroup.
+        let cgroups = Arc::new(AppSources { config: cgroups, tree: Some(std::sync::Mutex::new(Tree::kernel())) });
         let stats = Arc::new(Stats::kernel());
         (Enforcer::new(nl, Arc::clone(&slots), Arc::clone(&cgroups), Arc::clone(&stats)), slots, cgroups, stats)
     });
@@ -115,8 +117,16 @@ fn main() {
         .then(|| enforcer.as_ref().map(|(_, s, c, st)| (Arc::clone(s), Arc::clone(c), Arc::clone(st))))
         .flatten();
 
-    // Every change to any user's Gate wakes the enforcer.
+    // Every change to any user's Gate wakes the enforcer, and so do apps
+    // starting and stopping.
     let (wake, woken) = mpsc::sync_channel::<()>(1);
+    if enforcer.is_some() {
+        let w = wake.clone();
+        watch::watch(watch::CGROUP_ROOT.into(), move || {
+            let _ = w.try_send(());
+        })
+        .unwrap_or_else(|e| die(&format!("can't watch the cgroup tree: {e}")));
+    }
     let state_for_users = state.clone();
     let server = Server::new(move |uid| {
         let driver: Arc<dyn Driver> = match &fakes {

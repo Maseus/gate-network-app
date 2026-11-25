@@ -97,6 +97,7 @@ the whole thing on this machine for one test scope, and cleans up after.
 | `crates/gated/src/enforce.rs` | Applies both for all users, in a fail-closed order; stable route slots in `slots.json` |
 | `crates/gated/src/stats.rs` | Throughput and data today from the per-route nft counters, kept across table replacements |
 | `crates/gated/src/apps.rs` | Finds a user's desktop files safely as root (validated ids, owner checks, no FIFOs, size cap) |
+| `crates/gated/src/watch.rs` | Which apps run, from the cgroup tree: listing, inotify, terminal scopes resolved through `/proc` |
 | `crates/gated/src/fake.rs` | Fake tunnels for tests (`--fake-tunnels`): far ends in their own network namespaces |
 | `src-tauri/src/lib.rs` | Tauri commands (each becomes a protocol command, sent off the UI thread), layout file |
 | `src-tauri/src/backend.rs` | Where commands go: gated over its socket (reconnects on its own), or the in-process mock (`GATE_MOCK=1`) |

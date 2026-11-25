@@ -7,8 +7,8 @@ table inet gate {
 	map app_l5 {
 		typeof socket cgroupv2 level 5 : meta mark
 		elements = {
-			"user.slice/user-1000.slice/user@1000.service/app.slice/app-org.mozilla.firefox@0a1b.service" : 0x4761ffff,
-			"user.slice/user-1000.slice/user@1000.service/app.slice/app-org.mozilla.firefox@9f8e.service" : 0x4761ffff,
+			"user.slice/user-1000.slice/user@1000.service/app.slice/app-firefox@0a1b.service" : 0x4761ffff,
+			"user.slice/user-1000.slice/user@1000.service/app.slice/app-firefox@9f8e.service" : 0x4761ffff,
 			"user.slice/user-1000.slice/user@1000.service/app.slice/app-org.qbittorrent.qBittorrent@1c2d.service" : 0x4761ffff,
 		}
 	}

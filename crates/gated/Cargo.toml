@@ -9,6 +9,6 @@ gate-core = { path = "../gate-core" }
 netlink-packet-core = "0.9.0"
 netlink-packet-route = "0.34"
 netlink-sys = "0.9.0"
-nix = { version = "0.29", features = ["socket", "signal", "net", "sched", "user", "fs"] }
+nix = { version = "0.29", features = ["socket", "signal", "net", "sched", "user", "fs", "inotify"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1"

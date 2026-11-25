@@ -45,7 +45,7 @@ pub fn sample_engine() -> Engine {
     #[rustfmt::skip]
     let apps = [
         // id, app id, name, kind, categories, own route, locked, running, tried
-        ("a1", "org.mozilla.firefox", "Firefox", Desktop, "Network WebBrowser", None, true, true, None),
+        ("a1", "firefox", "Firefox", Desktop, "Network WebBrowser", None, true, true, None),
         ("a2", "org.signal.Signal", "Signal", Flatpak, "Network InstantMessaging Chat", Some("r5"), true, false, None),
         ("a3", "org.mozilla.Thunderbird", "Thunderbird", Desktop, "Network Email", Some("r2"), false, true, None),
         ("a4", "com.slack.Slack", "Slack", Flatpak, "Network InstantMessaging", Some("r4"), false, true, None),
