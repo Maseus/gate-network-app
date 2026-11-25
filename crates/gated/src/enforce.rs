@@ -27,7 +27,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Re-check the kernel's routing this often even when nothing changed, so
@@ -126,6 +126,59 @@ impl Slots {
     }
 }
 
+/// The slot table shared by the enforcer and the drivers (which name tunnel
+/// interfaces after slots), saved on every change.
+pub struct SlotTable {
+    slots: Mutex<Slots>,
+    path: PathBuf,
+}
+
+impl SlotTable {
+    /// Loads `<state_dir>/slots.json`. If it's lost, numbering starts above
+    /// every slot still in the kernel, so no new route takes over a slot
+    /// pinned connections may still use.
+    pub fn open(state_dir: &Path, nl: &mut Netlink) -> io::Result<Arc<SlotTable>> {
+        let in_kernel = routing::read(nl)?;
+        let above = in_kernel.routes.iter().map(|r| (r.table & 0xffff) as u16).max().unwrap_or(0);
+        let path = state_dir.join("slots.json");
+        Ok(Arc::new(SlotTable { slots: Mutex::new(Slots::load(&path, above)), path }))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Slots> {
+        self.slots.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn get(&self, uid: u32, route: &str) -> Option<Slot> {
+        self.lock().get(uid, route)
+    }
+
+    /// The route's slot, assigning (and saving) one if it has none yet.
+    pub fn slot(&self, uid: u32, route: &str) -> io::Result<Slot> {
+        let mut s = self.lock();
+        if let Some(slot) = s.get(uid, route) {
+            return Ok(slot);
+        }
+        let mut live: BTreeSet<(u32, String)> = s.slots.keys().filter_map(|k| {
+            let (u, r) = k.split_once('/')?;
+            Some((u.parse().ok()?, r.to_string()))
+        }).collect();
+        live.insert((uid, route.to_string()));
+        s.update(&live);
+        s.save(&self.path)?;
+        s.get(uid, route).ok_or_else(|| io::Error::other("all route slots are taken"))
+    }
+
+    /// Keeps exactly `live`'s slots. Saved before the kernel uses them, so a
+    /// crash can't lose a slot in use.
+    fn update(&self, live: &BTreeSet<(u32, String)>) -> io::Result<()> {
+        let mut s = self.lock();
+        if s.update(live) {
+            s.save(&self.path)?;
+        }
+        Ok(())
+    }
+}
+
 // ---- nft -------------------------------------------------------------------
 
 /// Runs one nft script as one transaction.
@@ -158,10 +211,23 @@ fn overlap(old: &State, new: &State) -> State {
     s
 }
 
+/// App id → the cgroups its instances run in. Given on the command line
+/// (`--app-cgroup`) until gated detects apps itself (4.4).
+pub type AppCgroups = HashMap<String, Vec<String>>;
+
+/// The configured cgroups that exist right now: one that's gone would make
+/// nft refuse the whole table.
+pub fn live_cgroups(config: &AppCgroups, app_id: &str) -> Vec<String> {
+    config
+        .get(app_id)
+        .map(|paths| paths.iter().filter(|p| Path::new("/sys/fs/cgroup").join(p).is_dir()).cloned().collect())
+        .unwrap_or_default()
+}
+
 pub struct Enforcer {
     nl: Netlink,
-    slots: Slots,
-    slots_path: PathBuf,
+    slots: Arc<SlotTable>,
+    cgroups: Arc<AppCgroups>,
     /// What's in the kernel as far as we know; `None` until first applied.
     script: Option<String>,
     routing: Option<State>,
@@ -169,16 +235,8 @@ pub struct Enforcer {
 }
 
 impl Enforcer {
-    /// Opens netlink and loads the slots kept in `state_dir`.
-    pub fn new(state_dir: &Path) -> io::Result<Enforcer> {
-        let mut nl = Netlink::open()?;
-        // If slots.json is lost, number above every slot still in the kernel,
-        // so no new route takes over a slot pinned connections may still use.
-        let in_kernel = routing::read(&mut nl)?;
-        let above = in_kernel.routes.iter().map(|r| (r.table & 0xffff) as u16).max().unwrap_or(0);
-        let slots_path = state_dir.join("slots.json");
-        let slots = Slots::load(&slots_path, above);
-        Ok(Enforcer { nl, slots, slots_path, script: None, routing: None, checked: Instant::now() })
+    pub fn new(nl: Netlink, slots: Arc<SlotTable>, cgroups: Arc<AppCgroups>) -> Enforcer {
+        Enforcer { nl, slots, cgroups, script: None, routing: None, checked: Instant::now() }
     }
 
     /// Everything to enforce for these users.
@@ -187,18 +245,18 @@ impl Enforcer {
             .iter()
             .flat_map(|(uid, s)| s.with_engine(|e| e.routes.iter().map(|r| (*uid, r.id.clone())).collect::<Vec<_>>()))
             .collect();
-        if self.slots.update(&live) {
-            // Saved before the kernel uses them, so a crash can't lose a slot in use.
-            self.slots.save(&self.slots_path)?;
-        }
+        self.slots.update(&live)?;
         let (mut rules, mut tables) = (Rules::default(), vec![]);
         for (uid, service) in users {
             let slots: HashMap<String, Slot> =
                 live.iter().filter(|(u, _)| u == uid).filter_map(|(_, r)| Some((r.clone(), self.slots.get(*uid, r)?))).collect();
             service.with_engine(|e| {
-                // No cgroups (phase 4) or tunnel interfaces (3.4, 5.2) yet.
-                rules.extend(ruleset::user_rules(e, &slots, &HashMap::new()));
-                tables.extend(routing::user_tables(e, &slots, |_| None));
+                let cgroups: HashMap<String, Vec<String>> =
+                    e.apps.iter().map(|a| (a.id.clone(), live_cgroups(&self.cgroups, &a.app_id))).collect();
+                rules.extend(ruleset::user_rules(e, &slots, &cgroups));
+                // A tunnel's interface is named after its slot; routing
+                // only uses it while it exists and is up.
+                tables.extend(routing::user_tables(e, &slots, |r| slots.get(&r.id).map(|s| routing::tunnel_iface(*s))));
             });
         }
         Ok((rules, tables))

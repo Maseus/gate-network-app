@@ -3,8 +3,14 @@
 //! and with `--enforce` keeps the kernel's nftables table and routing in line
 //! with every user's settings (roadmap 3.3).
 //!
-//!     gated [--enforce] [--socket PATH] [--state-dir DIR]
+//!     gated [--enforce [--fake-tunnels] [--app-cgroup APP_ID=PATH]...]
+//!           [--socket PATH] [--state-dir DIR]
 //!     gated --remove-rules        take Gate's rules out of the kernel (uninstall)
+//!
+//! Development and tests only, until the real drivers and app detection exist:
+//! `--fake-tunnels` gives tunnel routes fake far ends instead of mock ones
+//! (roadmap 3.4, `fake.rs`), and `--app-cgroup` says which cgroup an app runs
+//! in (repeatable; phase 4 replaces it).
 //!
 //! Enforcing needs CAP_NET_ADMIN. The rules stay in place when gated exits,
 //! whether it crashed or was stopped (decision 2): only `--remove-rules`
@@ -18,7 +24,10 @@
 //!     GATE_STATE_DIR=$HOME/.local/state/gate-dev cargo run -p gated
 
 use gate_core::client::socket_path;
-use gated::enforce::{self, Enforcer};
+use gate_core::driver::{Driver, MockDriver};
+use gated::enforce::{self, AppCgroups, Enforcer, SlotTable};
+use gated::fake::{self, FakeDriver};
+use gated::netlink::Netlink;
 use gated::{load_service, saved_users, state_dir, Server};
 use nix::sys::signal::{SigSet, Signal};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
@@ -29,6 +38,10 @@ use std::time::Duration;
 use std::{env, fs, process, thread};
 
 fn main() {
+    let all: Vec<String> = env::args().collect();
+    if all.get(1).map(String::as_str) == Some("--fake-far-end") {
+        fake::far_end(&all[2..]);
+    }
     let mut args = env::args().skip(1);
     // Block the shutdown signals before any thread starts (threads inherit the
     // mask), then take them on one thread with sigwait: no thread is ever
@@ -41,9 +54,21 @@ fn main() {
     let mut path = socket_path();
     let mut state = state_dir();
     let mut enforcing = false;
+    let mut fake_tunnels = false;
+    let mut cgroups = AppCgroups::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--enforce" => enforcing = true,
+            "--fake-tunnels" => fake_tunnels = true,
+            "--app-cgroup" => {
+                let spec = args.next().unwrap_or_else(|| die("--app-cgroup needs APP_ID=PATH"));
+                let (app, path) = spec.split_once('=').unwrap_or_else(|| die("--app-cgroup needs APP_ID=PATH"));
+                let path = path.trim_start_matches('/');
+                if gated::ruleset::cgroup_level(path).is_none() {
+                    die(&format!("--app-cgroup: not a cgroup path gated accepts: {path}"));
+                }
+                cgroups.entry(app.to_string()).or_default().push(path.to_string());
+            }
             "--remove-rules" => {
                 enforce::remove_all().unwrap_or_else(|e| die(&format!("can't remove Gate's rules: {e}")));
                 eprintln!("gated: removed Gate's nftables table and routing");
@@ -52,7 +77,7 @@ fn main() {
             "--socket" => path = args.next().map(PathBuf::from).unwrap_or_else(|| die("--socket needs a path")),
             "--state-dir" => state = args.next().map(PathBuf::from).unwrap_or_else(|| die("--state-dir needs a path")),
             "-h" | "--help" => {
-                println!("usage: gated [--enforce] [--socket PATH] [--state-dir DIR]");
+                println!("usage: gated [--enforce [--fake-tunnels] [--app-cgroup APP_ID=PATH]...] [--socket PATH] [--state-dir DIR]");
                 println!("       gated --remove-rules");
                 println!("  socket:    $GATE_SOCKET, else /run/gate/gated.sock");
                 println!("  state dir: $GATE_STATE_DIR, else /var/lib/gate");
@@ -62,27 +87,45 @@ fn main() {
         }
     }
 
+    if (fake_tunnels || !cgroups.is_empty()) && !enforcing {
+        die("--fake-tunnels and --app-cgroup need --enforce");
+    }
     let listener = bind(&path).unwrap_or_else(|e| die(&e));
     eprintln!(
         "gated {}: listening on {}, state in {} ({})",
         env!("CARGO_PKG_VERSION"),
         path.display(),
         state.display(),
-        if enforcing { "enforcing" } else { "mock backend, not enforcing" }
+        match (enforcing, fake_tunnels) {
+            (true, true) => "enforcing, fake tunnels",
+            (true, false) => "enforcing, mock tunnels",
+            _ => "mock backend, not enforcing",
+        }
     );
+
+    let enforcer = enforcing.then(|| {
+        let mut nl = Netlink::open().unwrap_or_else(|e| die(&format!("can't enforce: {e} (gated needs CAP_NET_ADMIN)")));
+        let slots = SlotTable::open(&state, &mut nl).unwrap_or_else(|e| die(&format!("can't enforce: {e} (gated needs CAP_NET_ADMIN)")));
+        let cgroups = Arc::new(cgroups);
+        (Enforcer::new(nl, Arc::clone(&slots), Arc::clone(&cgroups)), slots, cgroups)
+    });
+    let fakes = fake_tunnels.then(|| enforcer.as_ref().map(|(_, s, c)| (Arc::clone(s), Arc::clone(c)))).flatten();
 
     // Every change to any user's Gate wakes the enforcer.
     let (wake, woken) = mpsc::sync_channel::<()>(1);
     let state_for_users = state.clone();
     let server = Server::new(move |uid| {
-        let service = load_service(&state_for_users, uid);
+        let driver: Arc<dyn Driver> = match &fakes {
+            Some((slots, cgroups)) => Arc::new(FakeDriver::new(uid, Arc::clone(slots), Arc::clone(cgroups))),
+            None => Arc::new(MockDriver),
+        };
+        let service = load_service(&state_for_users, uid, driver, fake_tunnels);
         let w = wake.clone();
         service.subscribe(Box::new(move |_| !matches!(w.try_send(()), Err(mpsc::TrySendError::Disconnected(_)))));
         service
     });
 
-    if enforcing {
-        let mut enforcer = Enforcer::new(&state).unwrap_or_else(|e| die(&format!("can't enforce: {e} (gated needs CAP_NET_ADMIN)")));
+    if let Some((mut enforcer, _, _)) = enforcer {
         // Everyone with saved settings, connected or not: a restart must not
         // drop the rules of users who haven't opened Gate yet.
         for uid in saved_users(&state) {

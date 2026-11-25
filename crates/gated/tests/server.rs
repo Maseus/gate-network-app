@@ -123,7 +123,7 @@ fn start_with_state(dir: &Path) -> PathBuf {
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).unwrap();
     let dir = dir.to_path_buf();
-    let server = Server::new(move |uid| gated::load_service(&dir, uid));
+    let server = Server::new(move |uid| gated::load_service(&dir, uid, Arc::new(MockDriver), false));
     thread::spawn(move || server.serve(listener));
     path
 }

@@ -47,6 +47,12 @@ pub const TUNNEL_METRIC: u32 = 10;
 pub const LAN_METRIC: u32 = 10;
 pub const BLACKHOLE_METRIC: u32 = 4000;
 
+/// The name of a route's tunnel interface (`gate-0002`), whichever driver
+/// creates it. Fits the kernel's 15 characters.
+pub fn tunnel_iface(slot: Slot) -> String {
+    format!("gate-{:04x}", slot.0)
+}
+
 /// A route's table number is its mark.
 pub fn table_of(slot: Slot) -> u32 {
     slot.mark()

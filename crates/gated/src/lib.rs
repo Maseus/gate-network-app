@@ -9,11 +9,12 @@
 //!   keep one misbehaving local user from exhausting gated.
 
 pub mod enforce;
+pub mod fake;
 pub mod netlink;
 pub mod routing;
 pub mod ruleset;
 
-use gate_core::driver::MockDriver;
+use gate_core::driver::Driver;
 use gate_core::model::Snapshot;
 use gate_core::protocol::{answer_hello, read_frame, write_frame, ClientMsg, Outcome, ServerMsg};
 use gate_core::service::Service;
@@ -50,11 +51,21 @@ pub fn saved_users(state_dir: &Path) -> Vec<u32> {
     uids
 }
 
-/// A user's service: their saved settings if any, else the sample (first run).
-/// Mock backend until phase 3.
-pub fn load_service(state_dir: &Path, uid: u32) -> Arc<Service> {
+/// A user's service: their saved settings if any, else the sample (first run),
+/// driving tunnels through `driver`. With `real_tunnels`, the sample starts
+/// as after a restart (routes Idle, apps not running) instead of with the
+/// mock's statuses, since no tunnel is up yet.
+pub fn load_service(state_dir: &Path, uid: u32, driver: Arc<dyn Driver>, real_tunnels: bool) -> Arc<Service> {
     let store = Store::for_user(state_dir, uid);
     let today = gate_core::now() / 86_400;
+    let sample = || {
+        let e = gate_core::sample::sample_engine();
+        if real_tunnels {
+            gate_core::state::SavedState::capture(&e).restore(today)
+        } else {
+            e
+        }
+    };
     let engine = match store.load() {
         Loaded::Found(saved) => {
             eprintln!("gated: uid {uid}: loaded {}", store.path().display());
@@ -62,14 +73,14 @@ pub fn load_service(state_dir: &Path, uid: u32) -> Arc<Service> {
         }
         Loaded::Missing => {
             eprintln!("gated: uid {uid}: no saved state, starting from the sample");
-            gate_core::sample::sample_engine()
+            sample()
         }
         Loaded::MovedAside { reason, to } => {
             eprintln!("gated: uid {uid}: can't use {}: {reason}. Kept it as {}; starting from the sample", store.path().display(), to.display());
-            gate_core::sample::sample_engine()
+            sample()
         }
     };
-    let service = Service::with_store(engine, Arc::new(MockDriver), store);
+    let service = Service::with_store(engine, driver, store);
     service.save();
     service
 }

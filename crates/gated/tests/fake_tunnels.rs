@@ -1,0 +1,297 @@
+//! Roadmap 3.4: end to end through fake tunnels, the spikes' checks as a
+//! test. Runs gated (`--enforce --fake-tunnels`) in an unprivileged user and
+//! network namespace, with a fake ISP as the uplink, and the sample's `curl`
+//! app mapped to this test's own cgroup, so the test's own connections are
+//! that app's.
+//!
+//! Every far end (the ISP and each tunnel) answers HTTP with its name, and
+//! DNS with its own address, so each answer says which way traffic went.
+//! Skips (passes) without unprivileged namespaces or outside an app cgroup,
+//! unless `GATE_REQUIRE_SANDBOX=1`.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+const INNER: &str = "GATE_FAKE_TUNNELS_SANDBOX";
+const ISP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+/// Somewhere on "the internet".
+const SITE: &str = "203.0.113.5";
+
+fn require() -> bool {
+    std::env::var_os("GATE_REQUIRE_SANDBOX").is_some()
+}
+
+fn own_cgroup() -> Option<String> {
+    let cg = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let cg = cg.trim().strip_prefix("0::/")?.to_string();
+    (gated::ruleset::cgroup_level(&cg) == Some(5)).then_some(cg)
+}
+
+#[test]
+fn sandbox_fake_tunnels() {
+    if own_cgroup().is_none() && !require() {
+        return eprintln!("SKIPPED: not running in an app cgroup");
+    }
+    let out = Command::new("unshare")
+        .arg("-rn")
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", "in_sandbox", "--nocapture", "--test-threads=1"])
+        .env(INNER, "1")
+        .output();
+    let out = match out {
+        Ok(o) => o,
+        Err(e) if !require() => return eprintln!("SKIPPED: no unshare ({e})"),
+        Err(e) => panic!("{e}"),
+    };
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    if !out.status.success() && text.starts_with("unshare:") && !require() {
+        return eprintln!("SKIPPED: {text}");
+    }
+    assert!(out.status.success() && text.contains("1 passed"), "{text}");
+}
+
+// ---- Helpers ---------------------------------------------------------------
+
+fn ip(args: &str) {
+    let out = Command::new("ip").args(args.split_whitespace()).output().unwrap();
+    assert!(out.status.success(), "ip {args}: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// The far end's name from an HTTP request to `dst`, or `None` if it failed.
+fn http(dst: &str) -> Option<String> {
+    let addr: SocketAddr = format!("{dst}:80").parse().unwrap();
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    s.write_all(b"GET / HTTP/1.0\r\n\r\n").ok()?;
+    let mut body = String::new();
+    s.read_to_string(&mut body).ok()?;
+    body.split("\r\n\r\n").nth(1)?.split_whitespace().next().map(String::from)
+}
+
+fn dns_query(id: u16) -> Vec<u8> {
+    let mut q = vec![(id >> 8) as u8, id as u8, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    q.extend_from_slice(b"\x07example\x03com\x00\x00\x01\x00\x01");
+    q
+}
+
+/// The A record a lookup sent to `server` gets, or `None`.
+fn dns_udp(server: &str) -> Option<Ipv4Addr> {
+    let s = UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    s.send_to(&dns_query(7), format!("{server}:53")).ok()?;
+    let mut buf = [0u8; 512];
+    let n = s.recv(&mut buf).ok()?;
+    (n >= 16).then(|| Ipv4Addr::new(buf[n - 4], buf[n - 3], buf[n - 2], buf[n - 1]))
+}
+
+fn dns_tcp(server: &str) -> Option<Ipv4Addr> {
+    let addr: SocketAddr = format!("{server}:53").parse().unwrap();
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    let q = dns_query(8);
+    s.write_all(&(q.len() as u16).to_be_bytes()).ok()?;
+    s.write_all(&q).ok()?;
+    let mut len = [0u8; 2];
+    s.read_exact(&mut len).ok()?;
+    let mut r = vec![0; u16::from_be_bytes(len) as usize];
+    s.read_exact(&mut r).ok()?;
+    let n = r.len();
+    (n >= 16).then(|| Ipv4Addr::new(r[n - 4], r[n - 3], r[n - 2], r[n - 1]))
+}
+
+/// A long-lived connection to a far end's line echo.
+struct Echo(BufReader<TcpStream>);
+
+impl Echo {
+    fn open(dst: &str) -> Echo {
+        let s = TcpStream::connect_timeout(&format!("{dst}:7").parse().unwrap(), Duration::from_secs(2)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        Echo(BufReader::new(s))
+    }
+
+    /// Which far end answers on this connection now.
+    fn who(&mut self) -> Option<String> {
+        self.0.get_mut().write_all(b"ping\n").ok()?;
+        let mut line = String::new();
+        self.0.read_line(&mut line).ok()?;
+        line.split_whitespace().next().map(String::from)
+    }
+}
+
+fn wait_for(what: &str, secs: u64, mut ok: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < end {
+        if ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    panic!("timed out waiting for: {what}");
+}
+
+struct Gated {
+    child: Child,
+    dir: PathBuf,
+    socket: PathBuf,
+}
+
+impl Gated {
+    fn start(dir: &Path, socket: &Path, cgroup: &str) -> Gated {
+        let child = Command::new(env!("CARGO_BIN_EXE_gated"))
+            .args(["--enforce", "--fake-tunnels", "--app-cgroup", &format!("cli:curl={cgroup}")])
+            .arg("--state-dir")
+            .arg(dir.join("state"))
+            .arg("--socket")
+            .arg(socket)
+            .stdin(Stdio::null())
+            .stderr(std::fs::File::create(dir.join("gated.log")).unwrap())
+            .spawn()
+            .unwrap();
+        let g = Gated { child, dir: dir.to_path_buf(), socket: socket.to_path_buf() };
+        wait_for("gated's socket", 5, || socket.exists());
+        g
+    }
+
+    fn ctl(&self, args: &[&str]) -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_gatectl")).args(args).env("GATE_SOCKET", &self.socket).output().unwrap();
+        assert!(out.status.success(), "gatectl {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn send(&self, json: &str) {
+        self.ctl(&["send", json]);
+    }
+
+    /// A route's status word in `gatectl status` (up, down, off, connecting).
+    fn status(&self, route: &str) -> String {
+        let status = self.ctl(&["status"]);
+        let line = status.lines().find(|l| l.split_whitespace().next() == Some(route)).unwrap_or_default().to_string();
+        ["up", "down", "off", "connecting"].iter().find(|w| line.split_whitespace().any(|x| x == **w)).unwrap_or(&"?").to_string()
+    }
+
+    /// The tunnel interface (= far end name) of a route, from slots.json.
+    fn tunnel(&self, route: &str) -> String {
+        let text = std::fs::read_to_string(self.dir.join("state/slots.json")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        format!("gate-{:04x}", v["slots"][format!("0/{route}")].as_u64().expect("route has a slot"))
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.dir.join("gated.log")).unwrap_or_default()
+    }
+}
+
+impl Drop for Gated {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn links() -> String {
+    String::from_utf8_lossy(&Command::new("ip").args(["-o", "link"]).output().unwrap().stdout).into_owned()
+}
+
+// ---- The test --------------------------------------------------------------
+
+#[test]
+fn in_sandbox() {
+    if std::env::var_os(INNER).is_none() {
+        return; // only meaningful when sandbox_fake_tunnels runs it
+    }
+    let cgroup = own_cgroup().expect("an app cgroup");
+    let dir = std::env::temp_dir().join(format!("gate-fake-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // Unix socket paths are short (108 bytes).
+    let socket = PathBuf::from(format!("/tmp/gate-fake-{}.sock", std::process::id()));
+
+    // ---- The uplink: a fake ISP, also a fake far end ----
+    ip("link set lo up");
+    let mut isp = Command::new(env!("CARGO_BIN_EXE_gated"))
+        .args(["--fake-far-end", "isp", &format!("{ISP}/31"), "192.0.2.0"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut isp_out = BufReader::new(isp.stdout.take().unwrap());
+    let mut line = String::new();
+    isp_out.read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "netns");
+    ip(&format!("link add up0 type veth peer name eth0 netns {}", isp.id()));
+    ip("addr add 192.0.2.0/31 dev up0");
+    ip("link set up0 up");
+    line.clear();
+    isp_out.read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "up");
+    ip("route add default via 192.0.2.1 dev up0");
+    assert_eq!(http(SITE).as_deref(), Some("isp"), "baseline: before gated, the ISP answers");
+
+    let g = Gated::start(&dir, &socket, &cgroup);
+    let report = |what: &str| format!("{what}\n--- gated log\n{}", g.log());
+    g.ctl(&["status"]); // uid 0's Gate: the sample, from scratch
+    wait_for("Home WireGuard (r2, always on) up", 10, || g.status("r2") == "up");
+    let r2 = g.tunnel("r2");
+    let (_, r2_dns) = gated::fake::addresses(u16::from_str_radix(&r2[5..], 16).unwrap());
+
+    // ---- Unrouted under Block: nothing gets out ----
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(http(SITE), None, "{}", report("unrouted app under Block reached the internet"));
+    assert_eq!(dns_udp(&ISP.to_string()), None, "unrouted app under Block resolved a name");
+
+    // ---- Allow direct: the ISP, with system DNS ----
+    g.send(r#"{"cmd":"setPolicy","policy":"direct"}"#);
+    wait_for("unrouted app going direct", 5, || http(SITE).as_deref() == Some("isp"));
+    assert_eq!(dns_udp(&ISP.to_string()), Some(ISP), "direct: the ISP's DNS");
+    g.send(r#"{"cmd":"setPolicy","policy":"block"}"#);
+    wait_for("Block again", 5, || http(SITE).is_none());
+
+    // ---- On a tunnel: traffic and every lookup go through it ----
+    g.send(r#"{"cmd":"moveApp","appId":"a8","routeId":"r2"}"#);
+    wait_for("the app on r2", 5, || http(SITE).as_deref() == Some(r2.as_str()));
+    assert_eq!(dns_udp("127.0.0.53"), Some(r2_dns), "a lookup to the resolved stub goes to r2's DNS (decision 9)");
+    assert_eq!(dns_udp(&ISP.to_string()), Some(r2_dns), "a lookup to the ISP's server goes to r2's DNS too");
+    assert_eq!(dns_tcp("127.0.0.53"), Some(r2_dns), "DNS over TCP as well");
+
+    // ---- A route change: new connections move, open ones stay (decision 3) ----
+    let mut pinned = Echo::open(SITE);
+    assert_eq!(pinned.who().as_deref(), Some(r2.as_str()));
+    g.send(r#"{"cmd":"moveApp","appId":"a8","routeId":"r3"}"#);
+    wait_for("ProtonVPN (r3) up on demand", 10, || g.status("r3") == "up");
+    let r3 = g.tunnel("r3");
+    wait_for("new connections on r3", 5, || http(SITE).as_deref() == Some(r3.as_str()));
+    assert_eq!(pinned.who().as_deref(), Some(r2.as_str()), "the open connection stays on r2");
+
+    // ---- r3 drops: its apps use the fallback, nothing leaks (decision 3) ----
+    g.send(r#"{"cmd":"setFallback","id":"r3","fallback":"r2"}"#);
+    ip(&format!("link del {r3}"));
+    let mut seen = vec![];
+    wait_for("the fallback (r2) carrying the app", 10, || {
+        let who = http(SITE);
+        seen.push(who.clone());
+        who.as_deref() == Some(r2.as_str())
+    });
+    // r3 retries (2 s), comes back, and takes new connections after 10 s stable.
+    wait_for("switch back to r3", 30, || {
+        let who = http(SITE);
+        seen.push(who.clone());
+        who.as_deref() == Some(r3.as_str())
+    });
+    assert!(!seen.contains(&Some("isp".into())), "{}", report(&format!("traffic leaked to the ISP: {seen:?}")));
+
+    // ---- gated is killed: tunnels die with it, and everything stays blocked ----
+    let mut g = g;
+    g.child.kill().unwrap(); // SIGKILL
+    g.child.wait().unwrap();
+    wait_for("the tunnels to go away with gated", 10, || !links().contains("gate-"));
+    assert_eq!(http(SITE), None, "after gated died, the app reached the internet");
+    assert_eq!(dns_udp("127.0.0.53"), None, "after gated died, the app resolved a name");
+    assert_eq!(pinned.who(), None, "the pinned connection died with its tunnel");
+    let _ = isp.kill();
+    let _ = isp.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&socket);
+}

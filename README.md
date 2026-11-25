@@ -69,6 +69,12 @@ uninstall runs it. The tests exercise all of this without sudo, in
 unprivileged namespaces (`GATE_REQUIRE_SANDBOX=1` makes them fail rather
 than skip where those aren't available).
 
+Until the real drivers exist, `--fake-tunnels` gives every tunnel route a
+fake far end: a network namespace behind a veth pair that answers HTTP and
+DNS with its own name, and dies with gated. `--app-cgroup APP_ID=PATH`
+stands in for app detection (phase 4). `sudo dev/fake-tunnel-check.sh` runs
+the whole thing on this machine for one test scope, and cleans up after.
+
 ## Layout
 
 | Path | What |
@@ -86,6 +92,7 @@ than skip where those aren't available).
 | `crates/gated/src/ruleset.rs` | nftables ruleset generator: cgroup → mark maps, DNS redirect, LAN/multicast and stale-mark drops, counters. Golden files in `tests/golden/` |
 | `crates/gated/src/routing.rs` | Per-route routing tables and `ip rule`s, reconciled over netlink (`netlink.rs`) |
 | `crates/gated/src/enforce.rs` | Applies both for all users, in a fail-closed order; stable route slots in `slots.json` |
+| `crates/gated/src/fake.rs` | Fake tunnels for tests (`--fake-tunnels`): far ends in their own network namespaces |
 | `src-tauri/src/lib.rs` | Tauri commands (each becomes a protocol command, sent off the UI thread), layout file |
 | `src-tauri/src/backend.rs` | Where commands go: gated over its socket (reconnects on its own), or the in-process mock (`GATE_MOCK=1`) |
 | `src/components/ServiceDown.tsx` | Shown until the app has heard from gated |
