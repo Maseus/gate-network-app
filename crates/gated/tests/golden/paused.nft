@@ -31,6 +31,8 @@ table inet gate {
 
 	chain mark_out {
 		type route hook output priority mangle; policy accept;
+		# Gate's tunnels' own packets: always out the normal way, never into a tunnel.
+		meta mark 0x47620000 return
 		# Existing connections keep the route they started on (decision 3).
 		ct mark & 0xffff0000 == 0x47610000 meta mark set ct mark return
 		# DNS is marked before the local return, so lookups to the resolved stub are too (decision 9).

@@ -5,7 +5,8 @@
 //! is never a moment with half a ruleset. Its shape is the one the spikes
 //! verified (`spikes/netroute/FINDINGS.md`, `spikes/dnslan/FINDINGS.md`):
 //!
-//! - **`mark_out`** (route hook, output, mangle): existing connections keep the
+//! - **`mark_out`** (route hook, output, mangle): Gate's tunnels' own packets
+//!   ([`TUNNEL_MARK`]) are left alone first. Existing connections keep the
 //!   mark they started with (decision 3). Port 53 is marked by cgroup *before*
 //!   the local-destination return, so lookups to the resolved stub are caught
 //!   (decision 9). Everything else is marked after it.
@@ -44,6 +45,12 @@ pub const MARK_BASE: u32 = 0x4761_0000;
 pub const MARK_MASK: u32 = 0xffff_0000;
 /// The slot of the "blocked" mark: apps with nowhere to go (decision 2).
 pub const BLOCK_SLOT: u16 = 0xffff;
+/// The mark on Gate's tunnels' own encrypted packets (WireGuard's socket
+/// `fwmark`, 5.2). `mark_out` leaves it alone and no `ip rule` matches it,
+/// so they always leave through the main table, whichever cgroup the
+/// tunnel's kernel socket was created from. Outside `MARK_BASE`'s range,
+/// so the stale-mark drop ignores it.
+pub const TUNNEL_MARK: u32 = 0x4762_0000;
 
 /// Every tunnel interface gated creates is named `gate-…` (roadmap 5.2).
 pub const IFACE_PREFIX: &str = "gate-";
@@ -339,6 +346,8 @@ pub fn ruleset(rules: &Rules) -> Result<String, Error> {
     w!("");
     w!("\tchain mark_out {{");
     w!("\t\ttype route hook output priority mangle; policy accept;");
+    w!("\t\t# Gate's tunnels' own packets: always out the normal way, never into a tunnel.");
+    w!("\t\tmeta mark {TUNNEL_MARK:#010x} return");
     w!("\t\t# Existing connections keep the route they started on (decision 3).");
     w!("\t\tct mark & {MARK_MASK:#010x} == {MARK_BASE:#010x} meta mark set ct mark return");
     w!("\t\t# DNS is marked before the local return, so lookups to the resolved stub are too (decision 9).");

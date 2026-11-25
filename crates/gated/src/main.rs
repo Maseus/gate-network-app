@@ -1,16 +1,17 @@
 //! gated: Gate's privileged helper (decision 2). It serves each user's Gate
-//! over its socket (mock backend for tunnels and apps until phases 3.4-5),
-//! and with `--enforce` keeps the kernel's nftables table and routing in line
-//! with every user's settings (roadmap 3.3).
+//! over its socket, and with `--enforce` keeps the kernel's nftables table
+//! and routing in line with every user's settings (roadmap 3.3) and brings
+//! WireGuard and Proton tunnels up for real (5.2, `tunnel.rs`). Without
+//! `--enforce`, tunnels and apps are the mock's.
 //!
 //!     gated [--enforce [--fake-tunnels] [--app-cgroup APP_ID=PATH]...]
 //!           [--socket PATH] [--state-dir DIR]
 //!     gated --remove-rules        take Gate's rules out of the kernel (uninstall)
+//!     gated --wg-show IFACE       a tunnel's state, like `wg show` (no private keys)
 //!
-//! Development and tests only, until the real drivers and app detection exist:
-//! `--fake-tunnels` gives tunnel routes fake far ends instead of mock ones
-//! (roadmap 3.4, `fake.rs`), and `--app-cgroup` says which cgroup an app runs
-//! in (repeatable; phase 4 replaces it).
+//! Development and tests only: `--fake-tunnels` gives tunnel routes fake far
+//! ends instead of real tunnels (roadmap 3.4, `fake.rs`), and `--app-cgroup`
+//! says which cgroup an app runs in (repeatable).
 //!
 //! Enforcing needs CAP_NET_ADMIN. The rules stay in place when gated exits,
 //! whether it crashed or was stopped (decision 2): only `--remove-rules`
@@ -28,6 +29,7 @@ use gate_core::driver::{Driver, MockDriver};
 use gated::enforce::{self, AppCgroups, AppSources, Enforcer, SlotTable};
 use gated::watch::{self, Tree};
 use gated::fake::{self, FakeDriver};
+use gated::tunnel::{self, TunnelDriver};
 use gated::netlink::Netlink;
 use gated::stats::Stats;
 use gated::{load_service, saved_users, state_dir, Server};
@@ -71,9 +73,14 @@ fn main() {
                 }
                 cgroups.entry(app.to_string()).or_default().push(path.to_string());
             }
+            "--wg-show" => {
+                let iface = args.next().unwrap_or_else(|| die("--wg-show needs an interface"));
+                wg_show(&iface).unwrap_or_else(|e| die(&format!("{iface}: {e}")));
+                return;
+            }
             "--remove-rules" => {
                 enforce::remove_all().unwrap_or_else(|e| die(&format!("can't remove Gate's rules: {e}")));
-                eprintln!("gated: removed Gate's nftables table and routing");
+                eprintln!("gated: removed Gate's nftables table, routing and tunnels");
                 return;
             }
             "--socket" => path = args.next().map(PathBuf::from).unwrap_or_else(|| die("--socket needs a path")),
@@ -81,6 +88,7 @@ fn main() {
             "-h" | "--help" => {
                 println!("usage: gated [--enforce [--fake-tunnels] [--app-cgroup APP_ID=PATH]...] [--socket PATH] [--state-dir DIR]");
                 println!("       gated --remove-rules");
+                println!("       gated --wg-show IFACE      a tunnel's peers, handshakes and traffic (no private keys)");
                 println!("  socket:    $GATE_SOCKET, else /run/gate/gated.sock");
                 println!("  state dir: $GATE_STATE_DIR, else /var/lib/gate");
                 return;
@@ -100,7 +108,7 @@ fn main() {
         state.display(),
         match (enforcing, fake_tunnels) {
             (true, true) => "enforcing, fake tunnels",
-            (true, false) => "enforcing, mock tunnels",
+            (true, false) => "enforcing, real tunnels",
             _ => "mock backend, not enforcing",
         }
     );
@@ -111,11 +119,18 @@ fn main() {
         // Apps from the cgroup tree (4.4), plus any given with --app-cgroup.
         let cgroups = Arc::new(AppSources { config: cgroups, tree: Some(std::sync::Mutex::new(Tree::kernel())) });
         let stats = Arc::new(Stats::kernel());
+        if !fake_tunnels {
+            // Tunnels an earlier gated left (a crash): their routes start
+            // disconnected, so nothing should still be using them.
+            match tunnel::remove_stale(&mut nl) {
+                Ok(gone) if !gone.is_empty() => eprintln!("gated: removed leftover tunnels {}", gone.join(", ")),
+                Ok(_) => {}
+                Err(e) => eprintln!("gated: couldn't check for leftover tunnels: {e}"),
+            }
+        }
         (Enforcer::new(nl, Arc::clone(&slots), Arc::clone(&cgroups), Arc::clone(&stats)), slots, cgroups, stats)
     });
-    let fakes = fake_tunnels
-        .then(|| enforcer.as_ref().map(|(_, s, _, st)| (Arc::clone(s), Arc::clone(st))))
-        .flatten();
+    let kernel = enforcer.as_ref().map(|(_, s, _, st)| (Arc::clone(s), Arc::clone(st)));
 
     // Every change to any user's Gate wakes the enforcer, and so do apps
     // starting and stopping.
@@ -126,14 +141,25 @@ fn main() {
             let _ = w.try_send(());
         })
         .unwrap_or_else(|e| die(&format!("can't watch the cgroup tree: {e}")));
+        // A tunnel coming, going or being re-created (new index) needs its
+        // routes at once; the blackhole covers the moment in between.
+        let w = wake.clone();
+        gated::netlink::Netlink::watch_links(move || {
+            let _ = w.try_send(());
+        })
+        .unwrap_or_else(|e| die(&format!("can't watch network interfaces: {e}")));
     }
     let state_for_users = state.clone();
     let server = Server::new(move |uid| {
-        let driver: Arc<dyn Driver> = match &fakes {
-            Some((slots, stats)) => Arc::new(FakeDriver::new(uid, Arc::clone(slots), Arc::clone(stats))),
+        let driver: Arc<dyn Driver> = match &kernel {
+            Some((slots, stats)) if fake_tunnels => Arc::new(FakeDriver::new(uid, Arc::clone(slots), Arc::clone(stats))),
+            Some((slots, stats)) => {
+                let configs = gate_core::state::Store::for_user(&state_for_users, uid).configs();
+                Arc::new(TunnelDriver::new(uid, Arc::clone(slots), Arc::clone(stats), configs))
+            }
             None => Arc::new(MockDriver),
         };
-        let service = load_service(&state_for_users, uid, driver, fake_tunnels, enforcing);
+        let service = load_service(&state_for_users, uid, driver, enforcing, enforcing);
         let w = wake.clone();
         service.subscribe(Box::new(move |_| !matches!(w.try_send(()), Err(mpsc::TrySendError::Disconnected(_)))));
         service
@@ -208,6 +234,42 @@ fn bind(path: &Path) -> Result<UnixListener, String> {
     // Any local user may connect; each only ever sees their own state (decision 11).
     fs::set_permissions(path, fs::Permissions::from_mode(0o666)).map_err(|e| e.to_string())?;
     Ok(listener)
+}
+
+/// `wg show` for one interface, from the kernel: public keys, endpoints,
+/// handshake ages and traffic. Needs CAP_NET_ADMIN.
+fn wg_show(iface: &str) -> std::io::Result<()> {
+    let index = nix::net::if_::if_nametoindex(iface).map_err(std::io::Error::from)?;
+    let dev = gated::genl::Wg::open()?.get_device(index)?;
+    let b64 = |k: &[u8; 32]| gate_core::b64::encode(k);
+    let size = |b: u64| match b {
+        b if b >= 1 << 20 => format!("{:.1} MiB", b as f64 / (1 << 20) as f64),
+        b if b >= 1 << 10 => format!("{:.1} KiB", b as f64 / 1024.0),
+        b => format!("{b} B"),
+    };
+    println!("interface: {iface}");
+    if let Some(k) = &dev.public_key {
+        println!("  public key: {}", b64(k));
+    }
+    println!("  listening port: {}", dev.listen_port);
+    println!("  fwmark: {:#x}", dev.fwmark);
+    for p in &dev.peers {
+        println!("\npeer: {}", b64(&p.public_key));
+        if let Some(e) = p.endpoint {
+            println!("  endpoint: {e}");
+        }
+        let ips: Vec<String> = p.allowed_ips.iter().map(|(ip, len)| format!("{ip}/{len}")).collect();
+        println!("  allowed ips: {}", ips.join(", "));
+        match p.last_handshake.and_then(|t| t.elapsed().ok()) {
+            Some(age) => println!("  latest handshake: {} s ago", age.as_secs()),
+            None => println!("  latest handshake: none"),
+        }
+        println!("  transfer: {} received, {} sent", size(p.rx_bytes), size(p.tx_bytes));
+        if p.keepalive > 0 {
+            println!("  persistent keepalive: every {} s", p.keepalive);
+        }
+    }
+    Ok(())
 }
 
 fn die(msg: &str) -> ! {

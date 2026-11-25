@@ -405,7 +405,9 @@ pub fn remove_all() -> io::Result<()> {
     if have_table {
         nft(&format!("delete table inet {TABLE}\n"))?;
     }
-    routing::reconcile(&mut Netlink::open()?, &State::default())?;
+    let mut nl = Netlink::open()?;
+    routing::reconcile(&mut nl, &State::default())?;
+    crate::tunnel::remove_stale(&mut nl)?;
     Ok(())
 }
 

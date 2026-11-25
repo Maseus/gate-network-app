@@ -1,0 +1,540 @@
+//! Roadmap 5.2: real WireGuard, end to end, without root or a server. Runs in
+//! an unprivileged user and network namespace (the client side, where Gate's
+//! driver works) with a second network namespace as "the server": its own
+//! WireGuard interface, reachable over a veth pair that stands in for the
+//! internet. Every handshake here is a real one, done by the kernel.
+//!
+//! Skips (passes) without unprivileged namespaces or kernel WireGuard,
+//! unless `GATE_REQUIRE_SANDBOX=1`.
+
+use gate_core::b64;
+use gate_core::driver::Driver;
+use gate_core::engine::new_route;
+use gate_core::model::{ErrorKind, Route, RouteStatus, RouteType};
+use gate_core::state::Store;
+use gated::enforce::SlotTable;
+use gated::genl::{DeviceConfig, PeerConfig, Wg};
+use gated::netlink::Netlink;
+use gated::routing::{iface_up, tunnel_iface};
+use gated::stats::{Reading, Stats};
+use gated::tunnel::{self, TunnelDriver};
+use std::io::Read;
+use std::net::UdpSocket;
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const INNER: &str = "GATE_WIREGUARD_SANDBOX";
+const UID: u32 = 1000;
+
+fn require() -> bool {
+    std::env::var_os("GATE_REQUIRE_SANDBOX").is_some()
+}
+
+#[test]
+fn sandbox_wireguard() {
+    run_in_sandbox("in_sandbox");
+}
+
+#[test]
+fn sandbox_gated_real_tunnel() {
+    // gated marks by cgroup: this test's own connections must be an app's.
+    if own_cgroup().is_none() && !require() {
+        return eprintln!("SKIPPED: not running in an app cgroup");
+    }
+    run_in_sandbox("in_sandbox_gated");
+}
+
+fn own_cgroup() -> Option<String> {
+    let cg = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let cg = cg.trim().strip_prefix("0::/")?.to_string();
+    (gated::ruleset::cgroup_level(&cg) == Some(5)).then_some(cg)
+}
+
+/// Re-runs this binary's test `inner` under `unshare -rn`.
+fn run_in_sandbox(inner: &str) {
+    if std::env::var_os(INNER).is_some() {
+        return; // the inner run only runs `inner`
+    }
+    let out = Command::new("unshare")
+        .arg("-rn")
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", inner, "--nocapture", "--test-threads=1"])
+        .env(INNER, "1")
+        .output();
+    let out = match out {
+        Ok(o) => o,
+        Err(e) if !require() => return eprintln!("SKIPPED: no unshare ({e})"),
+        Err(e) => panic!("{e}"),
+    };
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    if !require() && (text.starts_with("unshare:") || text.contains("SKIPPED")) {
+        return eprintln!("SKIPPED: {text}");
+    }
+    assert!(out.status.success() && text.contains("1 passed") && text.contains("all checks passed"), "{text}");
+    eprintln!("{inner}: all checks passed");
+}
+
+// ---- Helpers ---------------------------------------------------------------
+
+fn sh(cmd: &str, args: &str) -> String {
+    let out = Command::new(cmd).args(args.split_whitespace()).output().unwrap();
+    assert!(out.status.success(), "{cmd} {args}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn ip(args: &str) -> String {
+    sh("ip", args)
+}
+
+fn random_key() -> [u8; 32] {
+    let mut k = [0; 32];
+    std::fs::File::open("/dev/urandom").unwrap().read_exact(&mut k).unwrap();
+    k
+}
+
+/// The server's namespace: a child process sitting in a network namespace
+/// of its own. Gone (with everything in it) when dropped.
+struct Server {
+    child: Child,
+}
+
+impl Server {
+    fn start() -> Server {
+        let child = Command::new("unshare").args(["-n", "sleep", "120"]).stdin(Stdio::null()).spawn().unwrap();
+        let pid = child.id();
+        // Wait until the child is in its own namespace.
+        let mine = std::fs::read_link("/proc/self/ns/net").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while std::fs::read_link(format!("/proc/{pid}/ns/net")).ok().is_none_or(|n| n == mine) {
+            assert!(Instant::now() < deadline, "the server namespace didn't appear");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Server { child }
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn ip(&self, args: &str) -> String {
+        sh("nsenter", &format!("-t {} -n ip {args}", self.pid()))
+    }
+
+    /// Runs `f` on a thread inside the server's namespace (sockets opened
+    /// there stay there).
+    fn run<T: Send + 'static>(&self, f: impl FnOnce() -> T + Send + 'static) -> T {
+        let ns = std::fs::File::open(format!("/proc/{}/ns/net", self.pid())).unwrap();
+        std::thread::spawn(move || {
+            nix::sched::setns(ns, nix::sched::CloneFlags::CLONE_NEWNET).unwrap();
+            f()
+        })
+        .join()
+        .unwrap()
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A key's public half, from the kernel (a throwaway interface).
+fn public_key(private: [u8; 32]) -> [u8; 32] {
+    ip("link add wgtmp type wireguard");
+    let index = nix::net::if_::if_nametoindex("wgtmp").unwrap();
+    let mut wg = Wg::open().unwrap();
+    wg.set_device(index, &DeviceConfig { private_key: private, listen_port: None, fwmark: 0, peers: vec![] }).unwrap();
+    let public = wg.get_device(index).unwrap().public_key.unwrap();
+    ip("link del wgtmp");
+    public
+}
+
+fn config(client: [u8; 32], server: [u8; 32], endpoint: &str) -> String {
+    format!(
+        "[Interface]\nPrivateKey = {}\nAddress = 10.9.0.2/32\nDNS = 10.9.0.1\nMTU = 1380\n\n[Peer]\nPublicKey = {}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = {endpoint}\n",
+        b64::encode(&client),
+        b64::encode(&server)
+    )
+}
+
+fn route(id: &str, status: RouteStatus) -> Route {
+    let mut r = new_route(id.into(), id.into(), RouteType::Wg, "test.conf".into());
+    r.status = status;
+    r
+}
+
+fn sysctl(iface: &str, key: &str) -> String {
+    std::fs::read_to_string(format!("/proc/sys/net/ipv4/conf/{iface}/{key}")).unwrap().trim().to_string()
+}
+
+/// The server peer's (last handshake, rx bytes), as the server sees it.
+fn server_view(server: &Server) -> (bool, u64) {
+    server.run(|| {
+        let index = nix::net::if_::if_nametoindex("wgsrv").unwrap();
+        let dev = Wg::open().unwrap().get_device(index).unwrap();
+        let p = &dev.peers[0];
+        (p.last_handshake.is_some(), p.rx_bytes)
+    })
+}
+
+// ---- The test ----------------------------------------------------------------
+
+#[test]
+fn in_sandbox() {
+    if std::env::var_os(INNER).is_none() {
+        return;
+    }
+    if let Err(e) = Wg::open() {
+        if !require() {
+            return println!("SKIPPED: no kernel WireGuard here ({e})");
+        }
+        panic!("{e}");
+    }
+    ip("link set lo up");
+
+    // "The internet": a veth pair, 192.0.2.2 here, 192.0.2.1 at the server.
+    let server = Server::start();
+    ip(&format!("link add isp0 type veth peer name eth0 netns {}", server.pid()));
+    ip("addr add 192.0.2.2/24 dev isp0");
+    ip("link set isp0 up");
+    server.ip("link set lo up");
+    server.ip("addr add 192.0.2.1/24 dev eth0");
+    server.ip("link set eth0 up");
+
+    // The server: wgsrv, 10.9.0.1, listening on 51820.
+    let (client_key, server_key) = (random_key(), random_key());
+    let client_pub = public_key(client_key);
+    server.ip("link add wgsrv type wireguard");
+    let server_pub = server.run(move || {
+        let index = nix::net::if_::if_nametoindex("wgsrv").unwrap();
+        let mut wg = Wg::open().unwrap();
+        let peer = PeerConfig {
+            public_key: client_pub,
+            preshared_key: None,
+            endpoint: None,
+            allowed_ips: vec![("10.9.0.2".parse().unwrap(), 32)],
+            keepalive: 0,
+        };
+        wg.set_device(index, &DeviceConfig { private_key: server_key, listen_port: Some(51820), fwmark: 0, peers: vec![peer] }).unwrap();
+        wg.get_device(index).unwrap().public_key.unwrap()
+    });
+    server.ip("addr add 10.9.0.1/24 dev wgsrv");
+    server.ip("link set wgsrv up");
+
+    // Gate's side: a state dir with the imported config, slots, the driver.
+    let dir = std::env::temp_dir().join(format!("gate-wg-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let configs = Store::for_user(&dir, UID).configs();
+    configs.save("r1", &config(client_key, server_pub, "192.0.2.1:51820")).unwrap();
+    let mut nl = Netlink::open().unwrap();
+    let slots = SlotTable::open(&dir, &mut nl).unwrap();
+    let stats = Arc::new(Stats::new(|| Ok(Reading::new())));
+    let driver = TunnelDriver::new(UID, Arc::clone(&slots), stats, Store::for_user(&dir, UID).configs())
+        .with_handshake_timeout(Duration::from_secs(2));
+
+    // 1. Connect: up only after a real handshake.
+    let up = driver.connect(&route("r1", RouteStatus::Connecting)).expect("connects");
+    assert!(up.latency >= 1);
+    let iface = tunnel_iface(slots.get(UID, "r1").unwrap());
+    let first_index = iface_up(&iface).expect("the tunnel interface is up");
+    assert!(server_view(&server).0, "the server saw the handshake");
+    let link = ip(&format!("-d -o link show dev {iface}"));
+    assert!(link.contains("wireguard") && link.contains("mtu 1380"), "{link}");
+    assert!(ip(&format!("-o addr show dev {iface}")).contains("10.9.0.2/32"));
+    assert_eq!((sysctl(&iface, "rp_filter").as_str(), sysctl(&iface, "route_localnet").as_str()), ("2", "1"));
+    // What the kernel holds matches the config: peer, endpoint, AllowedIPs, keepalive.
+    let dev = Wg::open().unwrap().get_device(first_index).unwrap();
+    assert_eq!(dev.peers.len(), 1);
+    let p = &dev.peers[0];
+    assert_eq!(p.public_key, server_pub);
+    assert_eq!(p.endpoint, Some("192.0.2.1:51820".parse().unwrap()));
+    assert_eq!(p.allowed_ips.len(), 2);
+    assert_eq!(p.keepalive, tunnel::DEFAULT_KEEPALIVE, "the config has none: the default");
+    assert_eq!(dev.fwmark, gated::ruleset::TUNNEL_MARK, "the tunnel's own packets carry Gate's tunnel mark");
+
+    // 2. No routes in the main table (IPv4 or IPv6): only the route's own table gets one (routing.rs).
+    for fam in ["-4", "-6"] {
+        let main = ip(&format!("{fam} route show table main"));
+        assert!(!main.contains(&iface), "main table ({fam}) uses the tunnel:\n{main}");
+    }
+
+    // 3. Traffic through it reaches the server, encrypted (its rx counter grows).
+    let before = server_view(&server).1;
+    ip(&format!("route add 10.9.0.1/32 dev {iface} table 99"));
+    ip("rule add to 10.9.0.1/32 table 99 priority 100");
+    let s = UdpSocket::bind("0.0.0.0:0").unwrap();
+    for _ in 0..5 {
+        s.send_to(&[0u8; 500], "10.9.0.1:9").unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while server_view(&server).1 < before + 2500 {
+        assert!(Instant::now() < deadline, "the server didn't receive our packets");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    ip("rule del to 10.9.0.1/32 table 99 priority 100");
+
+    // 4. Reconnecting builds a fresh interface (new index); the old one goes.
+    driver.connect(&route("r1", RouteStatus::Up)).expect("reconnects");
+    let second_index = iface_up(&iface).unwrap();
+    assert_ne!(first_index, second_index, "a re-created interface has a new index");
+    assert_eq!(tunnel::gate_links(&mut nl).unwrap().len(), 1);
+
+    // 5. A tunnel that vanishes is reported lost; Down routes aren't.
+    assert!(driver.dropped(&[route("r1", RouteStatus::Up)]).is_empty());
+    ip(&format!("link del {iface}"));
+    assert!(driver.dropped(&[route("r1", RouteStatus::Failed)]).is_empty(), "only Up routes can be lost");
+    let lost = driver.dropped(&[route("r1", RouteStatus::Up)]);
+    assert_eq!(lost, [("r1".to_string(), ErrorKind::Network, "Connection lost".to_string())]);
+
+    // 6. Disconnect removes the interface.
+    driver.connect(&route("r1", RouteStatus::Connecting)).unwrap();
+    driver.disconnect(&route("r1", RouteStatus::Up));
+    assert!(iface_up(&iface).is_none() && nix::net::if_::if_nametoindex(iface.as_str()).is_err());
+
+    // 7. Failures say why, and leave no interface behind.
+    let e = driver.connect(&route("r-none", RouteStatus::Connecting)).unwrap_err();
+    assert_eq!(e.0, ErrorKind::Config);
+    assert!(e.1.starts_with("No config imported"), "{}", e.1);
+    configs.save("r-wrong", &config(client_key, random_key(), "192.0.2.1:51820")).unwrap();
+    let t = Instant::now();
+    let e = driver.connect(&route("r-wrong", RouteStatus::Connecting)).unwrap_err();
+    assert_eq!(e, (ErrorKind::Network, "No answer from 192.0.2.1:51820 within 2 s".into()), "a server that doesn't know us");
+    assert!(t.elapsed() < Duration::from_secs(4));
+    configs.save("r-name", &config(client_key, server_pub, "nonexistent.invalid:51820")).unwrap();
+    let e = driver.connect(&route("r-name", RouteStatus::Connecting)).unwrap_err();
+    assert_eq!(e.0, ErrorKind::Network);
+    assert!(e.1.contains("can't find the server nonexistent.invalid"), "{}", e.1);
+    configs.save("r-bad", "[Interface]\nnonsense\n").unwrap();
+    let e = driver.connect(&route("r-bad", RouteStatus::Connecting)).unwrap_err();
+    assert_eq!(e.0, ErrorKind::Config);
+    assert!(e.1.starts_with("The stored config is damaged: line 2"), "{}", e.1);
+    // The kernel refuses part of the setup (the port is taken): the half-built interface goes.
+    let taken = UdpSocket::bind("0.0.0.0:51830").unwrap();
+    let text = config(client_key, server_pub, "192.0.2.1:51820").replace("MTU = 1380\n", "MTU = 1380\nListenPort = 51830\n");
+    configs.save("r-port", &text).unwrap();
+    let e = driver.connect(&route("r-port", RouteStatus::Connecting)).unwrap_err();
+    assert_eq!(e.0, ErrorKind::Network);
+    assert!(e.1.contains("can't bring gate-") && e.1.contains("Address already in use"), "{}", e.1);
+    drop(taken);
+    assert!(tunnel::gate_links(&mut nl).unwrap().is_empty(), "failed connects leave nothing");
+
+    // 8. Leftovers from an earlier gated: Gate's WireGuard links go, a fake tunnel (veth) stays.
+    ip("link add gate-00fe type wireguard");
+    ip("link add gate-00ff type veth peer name fake-peer");
+    assert_eq!(tunnel::remove_stale(&mut nl).unwrap(), ["gate-00fe"]);
+    assert!(nix::net::if_::if_nametoindex("gate-00ff").is_ok());
+
+    let _ = std::fs::remove_dir_all(&dir);
+    println!("wireguard sandbox: all checks passed");
+}
+
+// ---- gated with a real tunnel ---------------------------------------------------
+
+/// The body of an HTTP answer from `dst`: the fake internet says
+/// `<name> <the address it saw us as>`, so it tells tunnel from direct.
+fn http(dst: &str) -> Option<String> {
+    use std::io::Write;
+    let addr: std::net::SocketAddr = format!("{dst}:80").parse().unwrap();
+    let mut s = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1)).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(1))).ok()?;
+    s.write_all(b"GET / HTTP/1.0\r\n\r\n").ok()?;
+    let mut body = String::new();
+    s.read_to_string(&mut body).ok()?;
+    Some(body.split("\r\n\r\n").nth(1)?.trim().to_string())
+}
+
+fn wait_for(what: &str, secs: u64, mut ok: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < end {
+        if ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("timed out waiting for: {what}");
+}
+
+fn ctl(socket: &std::path::Path, args: &[&str]) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_gatectl")).args(args).env("GATE_SOCKET", socket).output().unwrap();
+    assert!(out.status.success(), "gatectl {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn route_status(socket: &std::path::Path, id: &str) -> String {
+    let v: serde_json::Value = serde_json::from_str(&ctl(socket, &["json"])).unwrap();
+    v["routes"].as_array().unwrap().iter().find(|r| r["id"] == id).map(|r| r["status"].as_str().unwrap().to_string()).unwrap_or_default()
+}
+
+/// gated (real tunnels) with one WireGuard route, Always on, carrying this
+/// test's own connections (`cli:curl`, mapped to our cgroup); no fallback,
+/// so its traffic is blocked whenever the tunnel isn't there.
+#[test]
+fn in_sandbox_gated() {
+    if std::env::var_os(INNER).is_none() {
+        return;
+    }
+    if let Err(e) = Wg::open() {
+        if !require() {
+            return println!("SKIPPED: no kernel WireGuard here ({e})");
+        }
+        panic!("{e}");
+    }
+    use gate_core::engine::Engine;
+    use gate_core::model::{App, AppKind, Policy};
+    use gate_core::state::SavedState;
+    const SITE: &str = "203.0.113.5";
+
+    // The uplink: the fake internet (every IPv4 address answers), which also
+    // runs the WireGuard server.
+    ip("link set lo up");
+    let mut isp = Command::new(env!("CARGO_BIN_EXE_gated"))
+        .args(["--fake-far-end", "isp", "192.0.2.1/31", "192.0.2.0"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut out = std::io::BufReader::new(isp.stdout.take().unwrap());
+    let mut line = String::new();
+    use std::io::BufRead;
+    out.read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "netns");
+    ip(&format!("link add up0 type veth peer name eth0 netns {}", isp.id()));
+    ip("addr add 192.0.2.0/31 dev up0");
+    ip("link set up0 up");
+    line.clear();
+    out.read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "up");
+    ip("route add default via 192.0.2.1 dev up0");
+    assert_eq!(http(SITE).as_deref(), Some("isp 192.0.2.0"), "baseline: direct, as ourselves");
+
+    let server = Server { child: isp };
+    let (client_key, server_key) = (random_key(), random_key());
+    let client_pub = public_key(client_key);
+    server.ip("link add wgsrv type wireguard");
+    let server_pub = server.run(move || {
+        let index = nix::net::if_::if_nametoindex("wgsrv").unwrap();
+        let mut wg = Wg::open().unwrap();
+        let peer = PeerConfig { public_key: client_pub, preshared_key: None, endpoint: None, allowed_ips: vec![("10.9.0.2".parse().unwrap(), 32)], keepalive: 0 };
+        wg.set_device(index, &DeviceConfig { private_key: server_key, listen_port: Some(51820), fwmark: 0, peers: vec![peer] }).unwrap();
+        wg.get_device(index).unwrap().public_key.unwrap()
+    });
+    server.ip("addr add 10.9.0.1/24 dev wgsrv");
+    server.ip("link set wgsrv up");
+    // Every address is local there; answers to the tunnel go back into it.
+    server.ip("route add 10.9.0.2/32 dev wgsrv table local");
+
+    // Gate's state: just the app (this test's connections), unrouted, under Block.
+    let dir = std::env::temp_dir().join(format!("gate-wg-gated-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let socket = std::path::PathBuf::from(format!("/tmp/gate-wg-{}.sock", std::process::id()));
+    let app = App {
+        id: "a1".into(), app_id: "cli:curl".into(), name: "curl".into(), kind: AppKind::Cli, categories: vec![],
+        route_id: None, locked: false, running: true, tried_at: None, background: false, transient: false, icon: None,
+    };
+    let mut engine = Engine::new(vec![], vec![app], vec![], Default::default());
+    engine.policy = Policy::Block;
+    Store::for_user(&dir.join("state"), 0).save(&SavedState::capture(&engine)).unwrap();
+    // A leftover from "an earlier gated": removed at start.
+    ip("link add gate-0f00 type wireguard");
+
+    let gated = Command::new(env!("CARGO_BIN_EXE_gated"))
+        .args(["--enforce", "--app-cgroup", &format!("cli:curl={}", own_cgroup().expect("an app cgroup"))])
+        .arg("--state-dir")
+        .arg(dir.join("state"))
+        .arg("--socket")
+        .arg(&socket)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(dir.join("gated.log")).unwrap())
+        .spawn()
+        .unwrap();
+    // A failed check mustn't leave gated running (it would hold the sandbox open).
+    let mut gated = Server { child: gated };
+    let log = || std::fs::read_to_string(dir.join("gated.log")).unwrap_or_default();
+    wait_for("gated's socket", 5, || socket.exists());
+    assert_eq!(http(SITE), None, "unrouted under Block: blocked");
+
+    // As the app does it: import the config (over stdin, so the key isn't
+    // in the process list), put the app on the route, keep it always on.
+    let import = serde_json::json!({
+        "cmd": "addRoute", "kind": "wg", "name": "",
+        "config": { "fileName": "home.conf", "text": config(client_key, server_pub, "192.0.2.1:51820") },
+    });
+    let mut child = Command::new(env!("CARGO_BIN_EXE_gatectl"))
+        .args(["send", "-"])
+        .env("GATE_SOCKET", &socket)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(child.stdin.as_mut().unwrap(), import.to_string().as_bytes()).unwrap();
+    drop(child.stdin.take());
+    let reply = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
+    let reply: serde_json::Value = serde_json::from_str(reply.trim().strip_prefix("ok ").expect("ok")).unwrap();
+    let id = reply["value"].as_str().unwrap().to_string();
+    assert!(dir.join(format!("state/0/wg/{id}.conf")).exists(), "stored for gated");
+    ctl(&socket, &["send", &format!(r#"{{"cmd":"setConnectMode","id":"{id}","mode":"always"}}"#)]);
+    ctl(&socket, &["send", &format!(r#"{{"cmd":"moveApp","appId":"a1","routeId":"{id}"}}"#)]);
+    wait_for("the route up", 10, || route_status(&socket, &id) == "up");
+    assert!(nix::net::if_::if_nametoindex("gate-0f00").is_err(), "leftover removed:\n{}", log());
+    let slots: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("state/slots.json")).unwrap()).unwrap();
+    let iface = format!("gate-{:04x}", slots["slots"][format!("0/{id}")].as_u64().unwrap());
+    let show = sh(env!("CARGO_BIN_EXE_gated"), &format!("--wg-show {iface}"));
+    assert!(show.contains("latest handshake: ") && show.contains(" s ago") && show.contains("fwmark: 0x47620000"), "{show}");
+    assert!(show.contains(&b64::encode(&server_pub)) && !show.contains(&b64::encode(&client_key)), "public keys only:\n{show}");
+
+    // 1. Our traffic goes through the tunnel: the far side sees the tunnel address.
+    let mut last = None;
+    let end = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < end && last.as_deref() != Some("isp 10.9.0.2") {
+        last = http(SITE);
+    }
+    if last.as_deref() != Some("isp 10.9.0.2") {
+        let nft = Command::new("nft").args(["list", "table", "inet", "gate"]).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        panic!(
+            "not through the tunnel: {last:?}\nrules:\n{}\nroutes:\n{}\nlink:\n{}\nnft:\n{nft}\nlog:\n{}",
+            ip("rule"), ip("route show table all"), ip(&format!("-d link show dev {iface}")), log()
+        );
+    }
+    assert!(!ip("-4 route show table main").contains(&iface), "nothing in the main table");
+    let table = ip(&format!("-4 route show table all dev {iface}"));
+    assert!(table.contains("default"), "the route's table sends to the tunnel:\n{table}");
+
+    // 2. The tunnel vanishes: blocked at once (never direct), then reconnected
+    //    on its own with a new interface, and routing follows its new index.
+    let old = nix::net::if_::if_nametoindex(iface.as_str()).unwrap();
+    ip(&format!("link del {iface}"));
+    let mut seen_new = false;
+    wait_for("back through a new tunnel", 20, || {
+        let answer = http(SITE);
+        assert_ne!(answer.as_deref(), Some("isp 192.0.2.0"), "leaked direct while the tunnel was gone:\n{}", log());
+        seen_new = answer.as_deref() == Some("isp 10.9.0.2");
+        seen_new
+    });
+    let new = nix::net::if_::if_nametoindex(iface.as_str()).unwrap();
+    assert_ne!(old, new);
+    assert_eq!(route_status(&socket, &id), "up");
+
+    // 3. Disconnect: the interface goes and the app is blocked.
+    ctl(&socket, &["send", &format!(r#"{{"cmd":"disconnect","id":"{id}"}}"#)]);
+    wait_for("interface removed", 5, || nix::net::if_::if_nametoindex(iface.as_str()).is_err());
+    assert_eq!(http(SITE), None, "blocked, not direct");
+
+    // 4. Connect again; then --remove-rules takes the tunnel away too.
+    ctl(&socket, &["send", &format!(r#"{{"cmd":"connect","id":"{id}"}}"#)]);
+    wait_for("the route up again", 10, || route_status(&socket, &id) == "up");
+    let _ = gated.child.kill();
+    let _ = gated.child.wait();
+    let out = Command::new(env!("CARGO_BIN_EXE_gated")).arg("--remove-rules").output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(nix::net::if_::if_nametoindex(iface.as_str()).is_err(), "--remove-rules removes tunnels");
+    assert_eq!(http(SITE).as_deref(), Some("isp 192.0.2.0"), "after uninstall, traffic is direct again");
+
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&socket);
+    println!("gated with a real tunnel: all checks passed");
+}

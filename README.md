@@ -72,11 +72,18 @@ than skip where those aren't available).
 
 With `--enforce`, the app list is the machine's: apps appear as their cgroups do (inotify), named from their desktop files, with daemons and services under "Background apps" (decision 15). `sudo dev/app-watch-check.sh` and `sudo dev/app-list-check.sh` check this on your session. Icons come from your icon theme (KDE's or GTK's setting, then what it inherits, then hicolor); `cargo run -p gate-core --example icons` shows what it finds, and `sudo dev/icons-check.sh` checks them in the app.
 
-Until the real drivers exist, `--fake-tunnels` gives every tunnel route a
-fake far end: a network namespace behind a veth pair that answers HTTP and
-DNS with its own name, and dies with gated. `--app-cgroup APP_ID=PATH`
-stands in for app detection (phase 4). `sudo dev/fake-tunnel-check.sh` runs
-the whole thing on this machine for one test scope, and cleans up after.
+With `--enforce`, WireGuard and Proton routes are real tunnels: kernel
+WireGuard, configured over netlink from the imported `.conf` (no
+wireguard-tools needed). A route is Up once the server has answered the
+handshake. `gated --wg-show gate-0001` shows a tunnel like `wg show` does,
+without private keys. `sudo dev/wireguard-check.sh PATH/TO.conf` brings
+your own config up and down without routing any app through it.
+
+For tests, `--fake-tunnels` gives every tunnel route a fake far end
+instead: a network namespace behind a veth pair that answers HTTP and DNS
+with its own name, and dies with gated. `--app-cgroup APP_ID=PATH` maps an
+app to a cgroup by hand. `sudo dev/fake-tunnel-check.sh` runs the whole
+thing on this machine for one test scope, and cleans up after.
 
 ## Layout
 
@@ -102,6 +109,8 @@ the whole thing on this machine for one test scope, and cleans up after.
 | `crates/gated/src/stats.rs` | Throughput and data today from the per-route nft counters, kept across table replacements |
 | `crates/gated/src/apps.rs` | Finds a user's desktop files safely as root (validated ids, owner checks, no FIFOs, size cap) |
 | `crates/gated/src/watch.rs` | Which apps run, from the cgroup tree: listing, inotify, terminal scopes resolved through `/proc` |
+| `crates/gated/src/tunnel.rs` | Real tunnels (5.2): builds `gate-<slot>` from the imported config, waits for the handshake, tears it down; removes leftovers |
+| `crates/gated/src/genl.rs` | WireGuard's generic netlink interface (set/get device), hand-rolled; keys only go to the kernel |
 | `crates/gated/src/fake.rs` | Fake tunnels for tests (`--fake-tunnels`): far ends in their own network namespaces |
 | `src-tauri/src/lib.rs` | Tauri commands (each becomes a protocol command, sent off the UI thread), layout file |
 | `src-tauri/src/backend.rs` | Where commands go: gated over its socket (reconnects on its own), or the in-process mock (`GATE_MOCK=1`) |

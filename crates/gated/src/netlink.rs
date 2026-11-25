@@ -77,6 +77,30 @@ impl Netlink {
         })
     }
 
+    /// Calls `f` on a thread of its own whenever a network interface
+    /// appears, goes, or changes state (rtnetlink's link group), so routing
+    /// can follow at once: a re-created tunnel has a new index.
+    pub fn watch_links(f: impl Fn() + Send + 'static) -> io::Result<()> {
+        const RTMGRP_LINK: u32 = 1;
+        let mut sock = Socket::new(NETLINK_ROUTE)?;
+        sock.bind(&SocketAddr::new(0, RTMGRP_LINK))?;
+        std::thread::spawn(move || {
+            let mut buf = vec![0; 64 * 1024];
+            loop {
+                match sock.recv(&mut &mut buf[..], 0) {
+                    Ok(_) => f(),
+                    // ENOBUFS: events were lost; a sync catches up on all of them.
+                    Err(e) if e.raw_os_error() == Some(nix::libc::ENOBUFS) => f(),
+                    Err(e) => {
+                        eprintln!("gated: stopped watching network interfaces: {e}");
+                        return;
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+
     /// Everything the kernel returns for a dump request.
     pub fn dump(&mut self, msg: RouteNetlinkMessage) -> io::Result<Vec<RouteNetlinkMessage>> {
         let seq = self.send(msg, NLM_F_DUMP)?;

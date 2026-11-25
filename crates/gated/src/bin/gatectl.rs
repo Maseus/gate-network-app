@@ -4,6 +4,7 @@
 //!     gatectl watch               one line per snapshot until Ctrl-C
 //!     gatectl json                the full snapshot, as JSON
 //!     gatectl send '<json>'       send one command, e.g. '{"cmd":"disconnect","id":"r2"}'
+//!     gatectl send -              the same, reading the command from stdin
 //!
 //! Uses `$GATE_SOCKET` if set, else /run/gate/gated.sock.
 
@@ -53,8 +54,17 @@ fn main() {
             }
         }
         Some("send") => {
-            let json = args.get(1).unwrap_or_else(|| die("send needs a JSON command"));
-            let cmd: Command = serde_json::from_str(json).unwrap_or_else(|e| die(&format!("not a command: {e}")));
+            // `send -` reads the command from stdin: a config import carries a
+            // private key, which shouldn't sit in the process list.
+            let arg = args.get(1).unwrap_or_else(|| die("send needs a JSON command (or - for stdin)"));
+            let json = if arg == "-" {
+                let mut s = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut s).unwrap_or_else(|e| die(&e.to_string()));
+                s
+            } else {
+                arg.clone()
+            };
+            let cmd: Command = serde_json::from_str(&json).unwrap_or_else(|e| die(&format!("not a command: {e}")));
             let client = connect(|_| {});
             match client.request(cmd) {
                 Ok(ReplyData::Snapshot(_)) => println!("ok (snapshot; use `gatectl status`)"),

@@ -11,10 +11,12 @@
 pub mod apps;
 pub mod enforce;
 pub mod fake;
+pub mod genl;
 pub mod netlink;
 pub mod routing;
 pub mod ruleset;
 pub mod stats;
+pub mod tunnel;
 pub mod watch;
 
 use gate_core::driver::Driver;
