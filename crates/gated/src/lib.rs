@@ -9,6 +9,7 @@
 //!   keep one misbehaving local user from exhausting gated.
 
 pub mod apps;
+pub mod conntrack;
 pub mod attempts;
 pub mod enforce;
 pub mod fake;

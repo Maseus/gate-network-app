@@ -920,12 +920,71 @@ fn in_sandbox_gated() {
     assert_ne!(nix::net::if_::if_nametoindex(iface.as_str()).unwrap(), tunnel_before, "the leftover tunnel was replaced");
     assert_eq!(ip("rule"), rules_before, "the same rules: reconciled, nothing doubled");
     assert!(log().contains("removed leftover tunnels"), "{}", log());
+
     let _ = gated.child.kill();
     let _ = gated.child.wait();
     let out = Command::new(env!("CARGO_BIN_EXE_gated")).arg("--remove-rules").output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(nix::net::if_::if_nametoindex(iface.as_str()).is_err(), "--remove-rules removes tunnels");
     assert_eq!(http(SITE).as_deref(), Some("isp 192.0.2.0"), "after uninstall, traffic is direct again");
+
+    // 6. Connections pinned by an earlier life (6.4). A flow pinned to a
+    //    route without a tunnel (a Direct route: no masquerade, so the
+    //    kernel never drops its entry) keeps its mark as long as it flows,
+    //    like the game stream on the dev machine. --remove-rules forgets
+    //    such pins, and so does a gated whose slots start afresh; otherwise
+    //    a new route with the same slot would get the flow. Pins are set by
+    //    hand here (no Gate rules around), then watched.
+    let pinwatch = "table inet pinwatch {\n  counter pinned {}\n  chain o {\n    type filter hook output priority 0; policy accept;\n    ip daddr 203.0.113.5 udp dport 9 ct mark & 0xffff0000 == 0x47610000 counter name pinned\n  }\n}\n";
+    let path = dir.join("pinwatch.nft");
+    std::fs::write(&path, pinwatch).unwrap();
+    sh("nft", &format!("-f {}", path.display()));
+    let pinned = || -> u64 {
+        let out = sh("nft", "list counter inet pinwatch pinned");
+        out.split("packets ").nth(1).and_then(|r| r.split_whitespace().next()).and_then(|n| n.parse().ok()).unwrap()
+    };
+    let stream = UdpSocket::bind("0.0.0.0:0").unwrap();
+    let pin = || {
+        sh("nft", "add table inet pinset");
+        sh("nft", "add chain inet pinset o { type filter hook output priority 10 ; }");
+        sh("nft", "add rule inet pinset o ip daddr 203.0.113.5 udp dport 9 ct mark set 0x47610001");
+        stream.send_to(b"stream", "203.0.113.5:9").unwrap();
+        sh("nft", "delete table inet pinset");
+        let before = pinned();
+        stream.send_to(b"stream", "203.0.113.5:9").unwrap();
+        assert_eq!(pinned(), before + 1, "pinned (by hand)");
+    };
+    pin();
+    let out = Command::new(env!("CARGO_BIN_EXE_gated")).arg("--remove-rules").output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let before = pinned();
+    stream.send_to(b"stream", "203.0.113.5:9").unwrap();
+    assert_eq!(pinned(), before, "--remove-rules forgot the pinned flow");
+    // Again, then a gated with no slots.json.
+    pin();
+    let fresh_dir = dir.join("fresh");
+    let fresh_socket = std::path::PathBuf::from(format!("/tmp/gate-wg-fresh-{}.sock", std::process::id()));
+    let fresh = Command::new(env!("CARGO_BIN_EXE_gated"))
+        .args(["--enforce", "--state-dir"])
+        .arg(&fresh_dir)
+        .arg("--socket")
+        .arg(&fresh_socket)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(dir.join("fresh.log")).unwrap())
+        .spawn()
+        .unwrap();
+    let mut fresh = Server { child: fresh };
+    let fresh_log = || std::fs::read_to_string(dir.join("fresh.log")).unwrap_or_default();
+    wait_for("the fresh gated forgetting old pins", 5, || fresh_log().contains("forgot connections pinned by an earlier gated"));
+    let before = pinned();
+    stream.send_to(b"stream", "203.0.113.5:9").unwrap();
+    assert_eq!(pinned(), before, "a gated numbering routes afresh forgot the old pin");
+    let _ = fresh.child.kill();
+    let _ = fresh.child.wait();
+    let _ = std::fs::remove_file(&fresh_socket);
+    let _ = Command::new(env!("CARGO_BIN_EXE_gated")).arg("--remove-rules").output();
+    sh("nft", "delete table inet pinwatch");
 
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);

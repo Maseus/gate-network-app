@@ -104,17 +104,19 @@ impl Slots {
     }
 
     /// Loads `path`. If it's missing or unusable, starts after `above`.
-    pub fn load(path: &Path, above: u16) -> Slots {
+    /// The saved slots, or fresh ones (the `bool` says which: fresh means
+    /// any Gate mark still on a connection names a route of an earlier life).
+    pub fn load(path: &Path, above: u16) -> (Slots, bool) {
         match fs::read_to_string(path) {
             Ok(text) => match serde_json::from_str::<Slots>(&text) {
-                Ok(s) if s.version == SLOTS_VERSION => return s,
+                Ok(s) if s.version == SLOTS_VERSION => return (s, false),
                 Ok(s) => eprintln!("gated: {}: unknown format {}; numbering routes afresh", path.display(), s.version),
                 Err(e) => eprintln!("gated: {}: {e}; numbering routes afresh", path.display()),
             },
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => eprintln!("gated: can't read {}: {e}; numbering routes afresh", path.display()),
         }
-        Slots::fresh(above)
+        (Slots::fresh(above), true)
     }
 
     /// Writes atomically (temp file, fsync, rename).
@@ -136,6 +138,8 @@ impl Slots {
 pub struct SlotTable {
     slots: Mutex<Slots>,
     path: PathBuf,
+    /// Numbered afresh this start (no usable `slots.json`).
+    pub fresh: bool,
 }
 
 impl SlotTable {
@@ -146,7 +150,8 @@ impl SlotTable {
         let in_kernel = routing::read(nl)?;
         let above = in_kernel.routes.iter().map(|r| (r.table & 0xffff) as u16).max().unwrap_or(0);
         let path = state_dir.join("slots.json");
-        Ok(Arc::new(SlotTable { slots: Mutex::new(Slots::load(&path, above)), path }))
+        let (slots, fresh) = Slots::load(&path, above);
+        Ok(Arc::new(SlotTable { slots: Mutex::new(slots), path, fresh }))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Slots> {
@@ -484,6 +489,9 @@ pub fn remove_all() -> io::Result<()> {
     let mut nl = Netlink::open()?;
     routing::reconcile(&mut nl, &State::default())?;
     crate::tunnel::remove_stale(&mut nl)?;
+    // Connections pinned with Gate's marks: nothing will read those marks
+    // again, and a later install would reuse them for other routes (6.4).
+    crate::conntrack::forget_gate_marks()?;
     Ok(())
 }
 
@@ -651,10 +659,13 @@ mod tests {
         let mut s = Slots::fresh(0);
         s.update(&live(&[(1000, "r1"), (1000, "r2")]));
         s.save(&path).unwrap();
-        assert_eq!(Slots::load(&path, 0), s);
-        // Damaged: start above what the kernel still has.
+        assert_eq!(Slots::load(&path, 0), (s, false), "loaded: not fresh");
+        // Damaged: start above what the kernel still has, and say it's fresh.
         fs::write(&path, "{").unwrap();
-        assert_eq!(Slots::load(&path, 41).next, 42);
+        let (fresh, is_fresh) = Slots::load(&path, 41);
+        assert_eq!((fresh.next, is_fresh), (42, true));
+        fs::remove_file(&path).unwrap();
+        assert!(Slots::load(&path, 0).1, "missing: fresh");
         let _ = fs::remove_dir_all(dir);
     }
 }

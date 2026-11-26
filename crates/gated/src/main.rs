@@ -150,6 +150,14 @@ fn main() {
     let enforcer = enforcing.then(|| {
         let mut nl = Netlink::open().unwrap_or_else(|e| die(&format!("can't enforce: {e} (gated needs CAP_NET_ADMIN)")));
         let slots = SlotTable::open(&state, &mut nl).unwrap_or_else(|e| die(&format!("can't enforce: {e} (gated needs CAP_NET_ADMIN)")));
+        // Slots numbered afresh: a Gate mark still on a connection names a
+        // route of an earlier life, which a new route may now have (6.4).
+        if slots.fresh {
+            match gated::conntrack::forget_gate_marks() {
+                Ok(()) => eprintln!("gated: routes numbered afresh; forgot connections pinned by an earlier gated"),
+                Err(e) => eprintln!("gated: couldn't forget connections pinned by an earlier gated: {e}"),
+            }
+        }
         // Apps from the cgroup tree (4.4), plus any given with --app-cgroup.
         let cgroups = Arc::new(AppSources { config: cgroups, tree: Some(std::sync::Mutex::new(Tree::kernel())), session: session_cgroup.clone() });
         let stats = Arc::new(Stats::kernel());
