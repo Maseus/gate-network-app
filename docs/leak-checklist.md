@@ -65,3 +65,4 @@ at `nft list table inet gate`.
 
 | Date | Route / provider | Gate commit | 1 | 2 | 3 | 4 | 5 | 6 | 7 | Notes |
 |------|------------------|-------------|---|---|---|---|---|---|---|-------|
+| 2026-11-26 | WireGuard, Proton free (NL) | 6bd0643 | ✅ NL | ✅ NL only | ✅ NL | ✅ none | — | ✅ failed | ✅ 0 | Sites 1-4 from the run before (same build of the rules). 5 not recorded here; 5.3's check showed the rest of the machine unaffected. 6: the download failed when the tunnel was cut (Gate's drop is local, so Firefox's connection errors out at once), none of it went another way. 7: 62,812 packets through the tunnel, 0 leaked, 0 local DNS. Earlier runs' "leaks" were the watch's own bugs (pre-reroute oifname; WireGuard's encrypted packets carrying Firefox's socket). |
