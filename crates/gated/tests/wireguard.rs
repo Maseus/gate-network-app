@@ -230,7 +230,9 @@ fn in_sandbox() {
             preshared_key: None,
             endpoint: None,
             allowed_ips: vec![("10.9.0.2".parse().unwrap(), 32)],
-            keepalive: 0,
+            // Like Proton's servers: it sends keepalives of its own, so data
+            // keeps arriving even when our side can't send (5.3's check found that).
+            keepalive: 1,
         };
         wg.set_device(index, &DeviceConfig { private_key: server_key, listen_port: Some(51820), fwmark: 0, peers: vec![peer] }).unwrap();
         wg.get_device(index).unwrap().public_key.unwrap()
@@ -486,7 +488,7 @@ fn in_sandbox_gated() {
     let server_pub = server.run(move || {
         let index = nix::net::if_::if_nametoindex("wgsrv").unwrap();
         let mut wg = Wg::open().unwrap();
-        let peer = PeerConfig { public_key: client_pub, preshared_key: None, endpoint: None, allowed_ips: vec![("10.9.0.2".parse().unwrap(), 32)], keepalive: 0 };
+        let peer = PeerConfig { public_key: client_pub, preshared_key: None, endpoint: None, allowed_ips: vec![("10.9.0.2".parse().unwrap(), 32)], keepalive: 1 };
         wg.set_device(index, &DeviceConfig { private_key: server_key, listen_port: Some(51820), fwmark: 0, peers: vec![peer] }).unwrap();
         wg.get_device(index).unwrap().public_key.unwrap()
     });

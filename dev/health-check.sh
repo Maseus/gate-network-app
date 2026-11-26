@@ -71,8 +71,8 @@ print(int(float(m[1]) * {"B": 1, "KiB": 1024, "MiB": 1 << 20}[m[2]]) if m else 0
 say "Setting up"
 run runuser -u "$USER_NAME" -- env XDG_RUNTIME_DIR=/run/user/$USER_ID \
   DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$USER_ID/bus \
-  systemd-run --user --scope --quiet --unit=$SCOPE sleep infinity &
-disown
+  systemd-run --user --scope --quiet --unit=$SCOPE sleep infinity 2>/dev/null &
+disown  # and no "Terminated" from runuser when cleanup ends the scope
 wait_until 20 test -d "/sys/fs/cgroup/$CG" || { bad "the test scope didn't appear at $CG"; exit 1; }
 curl -s -m 5 -o /dev/null "$SITE" || { bad "this machine can't reach $SITE by itself; nothing to compare with"; exit 1; }
 # Your Gate: Allow direct, and the test app (cli:curl, mapped to the scope), unrouted.

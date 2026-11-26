@@ -8,16 +8,22 @@
 //!   server, from a socket bound to the tunnel interface. Any answer, even
 //!   an error, means the server end works; its round trip is the latency
 //!   the card shows.
-//! - **Traffic from the server:** received bytes growing also count as
-//!   alive, so a busy tunnel whose resolver drops a query isn't marked Down.
 //! - **Handshake age:** WireGuard renews keys every 2 minutes while there's
 //!   traffic (the keepalive makes sure there is) and rejects them after 3.
 //!   A handshake older than [`HealthConfig::handshake_stale`] means the
 //!   tunnel can't carry anything.
 //!
-//! With no sign of life for [`HealthConfig::down_after`], the route goes
-//! Down (a network error: it retries with backoff, decision 3). A config
-//! without a DNS server can't be probed; only the handshake age applies.
+//! Only round trips count: data merely arriving from the server doesn't.
+//! Servers send keepalives of their own (Proton's do), so when only our
+//! side is cut off (a firewall, a one-way outage) received bytes keep
+//! growing while nothing we send gets through. The manual check found that.
+//!
+//! With no probe answer for [`HealthConfig::down_after`], the route goes
+//! Down (a network error: it retries with backoff, decision 3). That rule
+//! starts once the server's resolver has answered once since the tunnel
+//! came up, so one that never answers probes doesn't make the route flap;
+//! until then, and for configs without a DNS server, only the handshake
+//! age applies.
 //!
 //! The decision ([`Health`]) is pure, so it's tested without a network.
 
@@ -54,8 +60,6 @@ impl HealthConfig {
 #[derive(Clone, Copy, Debug)]
 pub struct Sample {
     pub at: Instant,
-    /// Bytes received from all peers so far.
-    pub rx_bytes: u64,
     /// Since the newest handshake; `None` if there's never been one.
     pub handshake_age: Option<Duration>,
     /// The probe's round trip; `None` if it got no answer or there's nothing
@@ -69,27 +73,24 @@ pub struct Health {
     cfg: HealthConfig,
     /// The server, for messages (`185.177.124.84:51820`).
     server: String,
-    /// Whether there's a DNS server to probe.
-    probing: bool,
+    /// Whether the probe has been answered since the tunnel came up: only
+    /// then does silence count against it.
+    answered: bool,
     last_alive: Instant,
-    last_rx: u64,
     /// The latest probe's round trip, in ms.
     pub latency: Option<u32>,
 }
 
 impl Health {
     /// Starts counting when the tunnel came up (its first handshake).
-    pub fn new(cfg: HealthConfig, server: String, probing: bool, up_at: Instant, rx_bytes: u64) -> Health {
-        Health { cfg, server, probing, last_alive: up_at, last_rx: rx_bytes, latency: None }
+    pub fn new(cfg: HealthConfig, server: String, up_at: Instant) -> Health {
+        Health { cfg, server, answered: false, last_alive: up_at, latency: None }
     }
 
     /// Takes in a look; returns why the tunnel is down, if it is.
     pub fn observe(&mut self, s: Sample) -> Option<String> {
-        if s.rx_bytes > self.last_rx {
-            self.last_alive = s.at;
-        }
-        self.last_rx = s.rx_bytes;
         if let Some(rtt) = s.probe {
+            self.answered = true;
             self.last_alive = s.at;
             self.latency = Some(rtt.as_millis().clamp(1, u32::MAX as u128) as u32);
         }
@@ -104,7 +105,7 @@ impl Health {
             _ => {}
         }
         let quiet = s.at.duration_since(self.last_alive);
-        (self.probing && quiet > self.cfg.down_after).then(|| format!("No answer from {} for {} s", self.server, secs(quiet).max(secs(self.cfg.down_after))))
+        (self.answered && quiet > self.cfg.down_after).then(|| format!("No answer from {} for {} s", self.server, secs(quiet).max(secs(self.cfg.down_after))))
     }
 }
 
@@ -170,16 +171,16 @@ mod tests {
         t0 + Duration::from_secs(secs)
     }
 
-    fn look(t0: Instant, secs: u64, rx: u64, hs: u64, probe_ms: Option<u64>) -> Sample {
-        Sample { at: at(t0, secs), rx_bytes: rx, handshake_age: Some(Duration::from_secs(hs)), probe: probe_ms.map(Duration::from_millis) }
+    fn look(t0: Instant, secs: u64, hs: u64, probe_ms: Option<u64>) -> Sample {
+        Sample { at: at(t0, secs), handshake_age: Some(Duration::from_secs(hs)), probe: probe_ms.map(Duration::from_millis) }
     }
 
     #[test]
     fn answers_keep_it_up_and_give_the_latency() {
         let t0 = Instant::now();
-        let mut h = Health::new(cfg(), "192.0.2.1:51820".into(), true, t0, 0);
+        let mut h = Health::new(cfg(), "192.0.2.1:51820".into(), t0);
         for i in 1..20 {
-            assert_eq!(h.observe(look(t0, i * 5, 0, 10, Some(30 + i))), None);
+            assert_eq!(h.observe(look(t0, i * 5, 10, Some(30 + i))), None);
         }
         assert_eq!(h.latency, Some(49));
     }
@@ -187,50 +188,39 @@ mod tests {
     #[test]
     fn no_answers_for_15_s_is_down() {
         let t0 = Instant::now();
-        let mut h = Health::new(cfg(), "192.0.2.1:51820".into(), true, t0, 0);
-        assert_eq!(h.observe(look(t0, 5, 0, 5, Some(20))), None);
-        assert_eq!(h.observe(look(t0, 10, 0, 10, None)), None);
-        assert_eq!(h.observe(look(t0, 20, 0, 20, None)), None, "15 s since the last answer, not more");
-        assert_eq!(h.observe(look(t0, 21, 0, 21, None)).as_deref(), Some("No answer from 192.0.2.1:51820 for 16 s"));
+        let mut h = Health::new(cfg(), "192.0.2.1:51820".into(), t0);
+        assert_eq!(h.observe(look(t0, 5, 5, Some(20))), None);
+        assert_eq!(h.observe(look(t0, 10, 10, None)), None);
+        assert_eq!(h.observe(look(t0, 20, 20, None)), None, "15 s since the last answer, not more");
+        assert_eq!(h.observe(look(t0, 21, 21, None)).as_deref(), Some("No answer from 192.0.2.1:51820 for 16 s"));
         assert_eq!(h.latency, Some(20), "the last measured latency stays");
     }
 
     #[test]
-    fn traffic_from_the_server_counts_as_alive() {
+    fn a_resolver_that_never_answers_doesnt_make_it_flap() {
         let t0 = Instant::now();
-        let mut h = Health::new(cfg(), "s".into(), true, t0, 1000);
-        // The resolver stops answering, but data keeps arriving.
-        for i in 1..10 {
-            assert_eq!(h.observe(look(t0, i * 5, 1000 + i * 500, 30, None)), None);
+        let mut h = Health::new(cfg(), "s".into(), t0);
+        // Minutes without one answer: only the handshake age counts.
+        for i in 1..40 {
+            assert_eq!(h.observe(look(t0, i * 5, 60, None)), None);
         }
-        // Then nothing at all.
-        assert_eq!(h.observe(look(t0, 60, 5500, 30, None)), None);
-        assert!(h.observe(look(t0, 61, 5500, 30, None)).is_some());
+        assert_eq!(h.latency, None);
+        assert!(h.observe(look(t0, 205, 200, None)).is_some(), "a stale handshake still is Down");
     }
 
     #[test]
     fn a_stale_handshake_is_down_even_with_answers() {
         let t0 = Instant::now();
-        let mut h = Health::new(cfg(), "s".into(), true, t0, 0);
-        assert_eq!(h.observe(look(t0, 5, 0, 190, Some(10))), None);
-        assert_eq!(h.observe(look(t0, 10, 0, 191, Some(10))).as_deref(), Some("No handshake with s for 191 s"));
-    }
-
-    #[test]
-    fn without_a_dns_server_only_the_handshake_counts() {
-        let t0 = Instant::now();
-        let mut h = Health::new(cfg(), "s".into(), false, t0, 0);
-        // Idle for minutes: fine, as long as handshakes renew.
-        assert_eq!(h.observe(look(t0, 600, 0, 120, None)), None);
-        assert!(h.observe(look(t0, 605, 0, 200, None)).is_some());
-        assert_eq!(h.latency, None);
+        let mut h = Health::new(cfg(), "s".into(), t0);
+        assert_eq!(h.observe(look(t0, 5, 190, Some(10))), None);
+        assert_eq!(h.observe(look(t0, 10, 191, Some(10))).as_deref(), Some("No handshake with s for 191 s"));
     }
 
     #[test]
     fn never_a_handshake() {
         let t0 = Instant::now();
-        let mut h = Health::new(cfg(), "s".into(), false, t0, 0);
-        let none = |secs| Sample { at: at(t0, secs), rx_bytes: 0, handshake_age: None, probe: None };
+        let mut h = Health::new(cfg(), "s".into(), t0);
+        let none = |secs| Sample { at: at(t0, secs), handshake_age: None, probe: None };
         assert_eq!(h.observe(none(100)), None);
         assert_eq!(h.observe(none(191)).as_deref(), Some("No handshake with s"));
     }

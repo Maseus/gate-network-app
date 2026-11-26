@@ -258,7 +258,6 @@ fn watch(iface: String, index: u32, mut health: Health, cfg: HealthConfig, targe
             let probe = target.and_then(|t| health::probe(&iface, t, cfg.probe_every.min(Duration::from_secs(2))).ok().flatten());
             let sample = Sample {
                 at: Instant::now(),
-                rx_bytes: dev.peers.iter().map(|p| p.rx_bytes).sum(),
                 handshake_age: dev.peers.iter().filter_map(|p| p.last_handshake?.elapsed().ok()).min(),
                 probe,
             };
@@ -331,10 +330,9 @@ impl TunnelDriver {
         match await_handshake(&mut wg, index, since, self.handshake_timeout) {
             Ok(true) => {
                 let status = Arc::new(Mutex::new(Status::default()));
-                let rx = wg.get_device(index).map(|d| d.peers.iter().map(|p| p.rx_bytes).sum()).unwrap_or(0);
                 // Probe the tunnel's own DNS server, if the config names one.
                 let target = cfg.interface.dns.first().copied();
-                let health = Health::new(self.health, cfg.server().to_string(), target.is_some(), Instant::now(), rx);
+                let health = Health::new(self.health, cfg.server().to_string(), Instant::now());
                 watch(iface.clone(), index, health, self.health, target, Arc::clone(&status));
                 self.up().insert(route.id.clone(), Tunnel { iface, index, status });
                 Ok(Connected { latency: started.elapsed().as_millis().max(1) as u32, dns: None })
