@@ -84,7 +84,10 @@ curl -s -m 5 -o /dev/null https://example.com/ && ok "your session still works (
 say "1. The blocked test app tries"
 [[ -z $(tried) ]] && ok "no attempt yet: no \"tried\" time" || info "it already has a \"tried\" time: $(tried)"
 attempt
-if ! wait_until 10 test -n "$(tried)"; then
+# A function, so the check runs again on every try ("$(tried)" as an
+# argument would be worked out once, before the waiting).
+has_tried() { [[ -n $(tried) ]]; }
+if ! wait_until 10 has_tried; then
   bad "no \"tried\" time after an attempt"
   info "what gated has for the test app:"
   as_user "$GATECTL" json | python3 -I -c '
