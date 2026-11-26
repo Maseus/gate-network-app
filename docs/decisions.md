@@ -247,7 +247,7 @@ The panel says which rule applied, e.g. "via group Browsers". Moving a single ap
 - **Shown:** desktop apps and Flatpaks with a desktop entry that isn't `NoDisplay`, and `gate run` tools.
 - **Background:** desktop entries with `NoDisplay=true` (autostart daemons such as KDE Connect's), desktop ids without a desktop file, user services (Syncthing, dconf, portals), D-Bus services, and other scopes.
 - **Scopes nothing names** (`systemd-run --user --scope`, `run-r….scope`) get a new id every run, so they're listed only while running and not saved.
-- **Newly seen apps** start unrouted: their group's route if one matches (decision 6), else the unrouted policy. Under Block that means blocked, background apps included: that's what Block means, and the first-run experience (8.2) has to explain it.
+- **Newly seen apps** start unrouted: their group's route if one matches (decision 6), else the unrouted policy. Under Block that means blocked, background apps included: that's what Block means, and the first-run experience (8.3) has to explain it.
 - **Names and categories** come from the desktop file (4.3), in the user's language: the app tells gated its locale when it connects.
 - **With detection on, the first-run sample has no apps**, only its routes and groups: the app list is the machine's.
 
