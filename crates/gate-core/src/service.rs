@@ -7,7 +7,8 @@ use crate::engine::{Engine, SeenApp};
 use crate::model::*;
 use crate::now;
 use crate::protocol::{Command, ImportedConfig, ReplyData};
-use crate::state::{ConfigStore, SavedState, Store};
+use crate::ovpnconf;
+use crate::state::{ConfigStore, Credentials, SavedState, Store};
 use crate::wgconf::{self, WgConfig};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -206,6 +207,7 @@ impl Service {
             SetDns { id, mode, server } => none(self.mutate(|e| e.set_dns(&id, mode, server.as_deref()))),
             SetLan { id, lan } => none(self.mutate(|e| e.set_lan(&id, lan))),
             AddRoute { kind, name, config } => self.add_route(kind, &name, config),
+            SetCredentials { id, credentials } => self.set_credentials(&id, credentials),
             DeleteRoute { id } => {
                 let route = self.engine().route(&id).cloned();
                 if let Some(r) = &route {
@@ -247,6 +249,9 @@ impl Service {
         let Some(config) = config else {
             return self.mutate(|e| Ok(ReplyData::Id(e.add_route(kind, name))));
         };
+        if kind == RouteType::Ovpn {
+            return self.add_ovpn_route(name, config);
+        }
         if !matches!(kind, RouteType::Wg | RouteType::Proton) {
             return Err(format!("a {} route doesn't take a WireGuard config", kind.label()));
         }
@@ -270,6 +275,57 @@ impl Service {
         })
     }
 
+    /// Adds an OpenVPN route from its `.ovpn` (7.2). Stored as imported;
+    /// gated checks and rebuilds it again on every connect. Its DNS server
+    /// is learned when it connects (until then its lookups are dropped).
+    fn add_ovpn_route(&self, name: &str, config: ImportedConfig) -> Result<ReplyData, String> {
+        let parsed = ovpnconf::parse(&config.text).map_err(|e| format!("can't use this profile: {e}"))?;
+        let file = file_label(&config.file_name);
+        let name = match name.trim() {
+            "" => file.strip_suffix(".ovpn").unwrap_or(&file).to_string(),
+            n => n.to_string(),
+        };
+        self.mutate(|e| {
+            let id = e.add_route(RouteType::Ovpn, &name);
+            if let Err(err) = self.save_config(&id, &config.text) {
+                e.delete_route(&id, now());
+                return Err(format!("couldn't store the profile: {err}"));
+            }
+            e.route_mut(&id).expect("just added").server = if file.is_empty() { parsed.server() } else { file };
+            Ok(ReplyData::Id(id))
+        })
+    }
+
+    /// Stores an OpenVPN route's username and password. A route that
+    /// failed for want of them (or for wrong ones) connects again now.
+    fn set_credentials(self: &Arc<Self>, id: &str, c: Credentials) -> Result<ReplyData, String> {
+        let kind = self.engine().route(id).map(|r| r.kind).ok_or_else(|| format!("no route {id}"))?;
+        if kind != RouteType::Ovpn {
+            return Err(format!("a {} route doesn't take a username and password", kind.label()));
+        }
+        if c.username.trim().is_empty() {
+            return Err("enter a username".into());
+        }
+        if c.username.contains(['\n', '\r', '\0']) || c.password.contains(['\n', '\r', '\0']) {
+            return Err("a username or password can't hold a line break".into());
+        }
+        let saved = match &self.configs {
+            Configs::Disk(store) => store.save_credentials(id, &c),
+            Configs::Memory(m) => {
+                m.lock().unwrap_or_else(|e| e.into_inner()).insert(format!("{id}.auth"), c.username.clone());
+                Ok(())
+            }
+        };
+        saved.map_err(|e| format!("couldn't store them: {e}"))?;
+        let retry = self.engine().route(id).is_some_and(|r| r.status == RouteStatus::Failed && r.error_kind == Some(ErrorKind::Auth));
+        if retry {
+            if let Some(route) = self.mutate(|e| e.user_connect(id))? {
+                self.spawn_connect(route);
+            }
+        }
+        Ok(ReplyData::None)
+    }
+
     fn save_config(&self, id: &str, text: &str) -> std::io::Result<()> {
         match &self.configs {
             Configs::Disk(c) => c.save(id, text),
@@ -288,7 +344,9 @@ impl Service {
                 }
             }
             Configs::Memory(m) => {
-                m.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+                let mut m = m.lock().unwrap_or_else(|e| e.into_inner());
+                m.remove(id);
+                m.remove(&format!("{id}.auth"));
             }
         }
     }
@@ -598,6 +656,45 @@ mod tests {
         let r = added(&s, import(RouteType::Wg, "", "C:\\Users\\me\\bad\u{7}name.conf", CONF));
         assert_eq!(r.server, "badname.conf");
         assert!(s.route_config(&r.id).unwrap().is_some(), "the mock keeps configs in memory");
+    }
+
+    const OVPN: &str = "client\ndev tun\nremote vpn.example.com 1194\nauth-user-pass\nup /etc/openvpn/update-resolv-conf\n<ca>\nCERT\n</ca>\n";
+
+    #[test]
+    fn importing_an_openvpn_profile_and_its_credentials() {
+        let dir = std::env::temp_dir().join(format!("gate-service-ovpn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::for_user(&dir, 1);
+        let s = Service::with_store(crate::sample::sample_engine(), Arc::new(InstantDriver), Store::for_user(&dir, 1));
+        let r = added(&s, import(RouteType::Ovpn, "", "/home/u/Downloads/ch-12.protonvpn.udp.ovpn", OVPN));
+        assert_eq!((r.name.as_str(), r.server.as_str()), ("ch-12.protonvpn.udp", "ch-12.protonvpn.udp.ovpn"));
+        assert_eq!(r.tunnel_dns, None, "learned on connect; until then its lookups are dropped");
+        assert_eq!(store.configs().load(&r.id).unwrap().as_deref(), Some(OVPN), "stored as imported");
+        let e = s.handle(import(RouteType::Ovpn, "x", "a.ovpn", &OVPN.replace("client", "plugin /tmp/x.so\nclient"))).unwrap_err();
+        assert_eq!(e, "can't use this profile: line 1: \"plugin\" runs a program");
+
+        // Wrong credentials: the route stays Down (no auto-retry) until new ones come.
+        let creds = |u: &str, p: &str| Command::SetCredentials { id: r.id.clone(), credentials: Credentials { username: u.into(), password: p.into() } };
+        {
+            let mut e = s.engine();
+            e.begin_connect(&r.id, None).unwrap();
+            e.finish_connect(&r.id, Err((ErrorKind::Auth, "Wrong username or password".into())), 100);
+        }
+        assert_eq!(s.handle(creds(" ", "pw")).unwrap_err(), "enter a username");
+        assert!(s.handle(creds("me", "a\nb")).unwrap_err().contains("line break"));
+        assert_eq!(store.configs().load_credentials(&r.id).unwrap(), None, "refused ones aren't stored");
+        s.handle(creds("me+pmp", "pw \"1\"")).unwrap();
+        assert_eq!(store.configs().load_credentials(&r.id).unwrap().unwrap().password, "pw \"1\"");
+        wait_for(|| s.snapshot().routes.iter().any(|x| x.id == r.id && x.status == RouteStatus::Up));
+        let snap = serde_json::to_string(&s.snapshot()).unwrap();
+        assert!(!snap.contains("pw \\\"1"), "no password in snapshots");
+
+        // Only OpenVPN routes take them; deleting the route removes them.
+        let e = s.handle(Command::SetCredentials { id: "r1".into(), credentials: Credentials { username: "a".into(), password: "b".into() } }).unwrap_err();
+        assert!(e.contains("doesn't take a username"), "{e}");
+        s.handle(Command::DeleteRoute { id: r.id.clone() }).unwrap();
+        assert_eq!(store.configs().load_credentials(&r.id).unwrap(), None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

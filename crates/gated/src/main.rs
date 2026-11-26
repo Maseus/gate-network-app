@@ -194,13 +194,16 @@ fn main() {
         .unwrap_or_else(|e| die(&format!("can't watch the network: {e}")));
     }
     let state_for_users = state.clone();
+    // OpenVPN's rebuilt profiles and management sockets (7.2): next to the
+    // socket, so /run/gate/ovpn for the service.
+    let ovpn = gated::ovpn::OvpnSetup::new(path.parent().unwrap_or(Path::new("/run/gate")).join("ovpn"));
     let server = Server::new(move |uid| {
         let watch = |apps: &Arc<AppSources>| gated::attempts::Watch::new(uid, Arc::clone(&tried), Arc::clone(apps));
         let driver: Arc<dyn Driver> = match &kernel {
             Some((slots, stats, apps)) if fake_tunnels => Arc::new(FakeDriver::new(uid, Arc::clone(slots), Arc::clone(stats)).with_attempts(watch(apps))),
             Some((slots, stats, apps)) => {
                 let configs = gate_core::state::Store::for_user(&state_for_users, uid).configs();
-                Arc::new(TunnelDriver::new(uid, Arc::clone(slots), Arc::clone(stats), configs).with_health(health).with_attempts(watch(apps)))
+                Arc::new(TunnelDriver::new(uid, Arc::clone(slots), Arc::clone(stats), configs).with_health(health).with_attempts(watch(apps)).with_ovpn(ovpn.clone()))
             }
             None => Arc::new(MockDriver),
         };

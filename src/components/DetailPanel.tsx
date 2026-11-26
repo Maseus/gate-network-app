@@ -226,6 +226,8 @@ function RouteSection({ snap, routeId, call }: { snap: Snapshot; routeId: string
         {action}
       </button>
 
+      {r.type === 'ovpn' && <SignInField key={r.id} route={r} />}
+
       <div className="stats">
         {stats.map(([label, value]) => (
           <div key={label} className="stat">
@@ -268,6 +270,65 @@ function RouteSection({ snap, routeId, call }: { snap: Snapshot; routeId: string
         </>
       )}
     </div>
+  );
+}
+
+/**
+ * An OpenVPN route's username and password (7.2). Open when the server
+ * refused them or none are stored yet; otherwise behind "Change". gated
+ * never sends them back, so the fields always start empty.
+ */
+function SignInField({ route: r }: { route: Route }) {
+  const needed = r.status === 'failed' && r.errorKind === 'auth';
+  const [open, setOpen] = useState(needed);
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState(false);
+  useEffect(() => { if (needed) setOpen(true); }, [needed]);
+
+  const save = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    setError(null);
+    try {
+      await api.setCredentials(r.id, username, password);
+      setPassword('');
+      setSaved(true);
+      setOpen(false);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (!open) {
+    return (
+      <div className="field">
+        <span className="label">Sign-in</span>
+        <span className="hint">
+          {saved ? 'Username and password saved. ' : 'Gate keeps this profile\'s username and password and never shows them again. '}
+          <button type="button" className="link-btn" onClick={() => { setOpen(true); setSaved(false); }}>Change</button>
+        </span>
+      </div>
+    );
+  }
+  return (
+    <form className="field" onSubmit={save} aria-labelledby={`signin-${r.id}`}>
+      <span className="label" id={`signin-${r.id}`}>Sign-in</span>
+      <span className="hint" style={needed ? { color: 'var(--danger-text)' } : undefined}>
+        {needed ? `${r.error}. ` : ''}For Proton, use the OpenVPN username and password from your account page (not your Proton login).
+      </span>
+      <input className="text-input" aria-label="Username" placeholder="Username" autoComplete="off" spellCheck={false} value={username} onChange={e => setUsername(e.target.value)} />
+      <input className="text-input" aria-label="Password" placeholder="Password" type="password" autoComplete="off" value={password} onChange={e => setPassword(e.target.value)} />
+      {error && <div className="config-error" role="alert">{error}</div>}
+      <div style={{ display: 'flex', gap: 8 }}>
+        <button type="submit" className="btn primary" disabled={saving || !username.trim()}>{needed ? 'Save and connect' : 'Save'}</button>
+        {!needed && <button type="button" className="btn" onClick={() => { setOpen(false); setPassword(''); setError(null); }}>Cancel</button>}
+      </div>
+    </form>
   );
 }
 

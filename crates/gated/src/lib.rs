@@ -16,6 +16,7 @@ pub mod fake;
 pub mod genl;
 pub mod health;
 pub mod netlink;
+pub mod ovpn;
 pub mod routing;
 pub mod ruleset;
 pub mod stats;

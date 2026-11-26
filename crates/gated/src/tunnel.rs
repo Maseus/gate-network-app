@@ -1,5 +1,6 @@
 //! Real tunnels (roadmap 5.2): kernel WireGuard for WireGuard and Proton
-//! routes. `gated --enforce` without `--fake-tunnels`.
+//! routes, and openvpn for OpenVPN routes (7.2, [`crate::ovpn`]).
+//! `gated --enforce` without `--fake-tunnels`.
 //!
 //! Connecting a route builds `gate-<slot>` from its imported config (5.1):
 //! the interface, the key and peers over generic netlink ([`crate::genl`]),
@@ -57,7 +58,7 @@ fn link_msg(index: u32) -> LinkMessage {
     m
 }
 
-/// WireGuard links named `gate-…`, as (index, name).
+/// WireGuard and tun (OpenVPN, 7.2) links named `gate-…`, as (index, name).
 pub fn gate_links(nl: &mut Netlink) -> io::Result<Vec<(u32, String)>> {
     let mut out = vec![];
     for msg in nl.dump(RouteNetlinkMessage::GetLink(LinkMessage::default()))? {
@@ -67,7 +68,7 @@ pub fn gate_links(nl: &mut Netlink) -> io::Result<Vec<(u32, String)>> {
             _ => None,
         });
         let wireguard = l.attributes.iter().any(|a| match a {
-            LinkAttribute::LinkInfo(infos) => infos.iter().any(|i| matches!(i, LinkInfo::Kind(InfoKind::Wireguard))),
+            LinkAttribute::LinkInfo(infos) => infos.iter().any(|i| matches!(i, LinkInfo::Kind(InfoKind::Wireguard | InfoKind::Tun))),
             _ => false,
         });
         if let Some(name) = name.filter(|n| n.starts_with(PREFIX) && wireguard) {
@@ -90,9 +91,10 @@ pub fn delete_link(nl: &mut Netlink, name: &str) -> io::Result<()> {
     }
 }
 
-/// Removes Gate's WireGuard interfaces left by an earlier gated (a crash,
-/// `kill -9`): their routes reconnect from scratch. Fake tunnels (veth)
-/// are left alone. Returns the names removed.
+/// Removes Gate's WireGuard and tun interfaces left by an earlier gated (a
+/// crash, `kill -9`): their routes reconnect from scratch. (An openvpn dies
+/// with gated and its tun device with it; this catches the rest.) Fake
+/// tunnels (veth) are left alone. Returns the names removed.
 pub fn remove_stale(nl: &mut Netlink) -> io::Result<Vec<String>> {
     let mut gone = vec![];
     for (index, name) in gate_links(nl)? {
@@ -113,7 +115,7 @@ fn create_link(nl: &mut Netlink, name: &str) -> io::Result<u32> {
     index_of(name).ok_or_else(|| io::Error::other(format!("{name} vanished right after it was created")))
 }
 
-fn add_address(nl: &mut Netlink, index: u32, addr: IpAddr, prefix: u8) -> io::Result<()> {
+pub(crate) fn add_address(nl: &mut Netlink, index: u32, addr: IpAddr, prefix: u8) -> io::Result<()> {
     let mut m = AddressMessage::default();
     m.header.family = if addr.is_ipv4() { AddressFamily::Inet } else { AddressFamily::Inet6 };
     m.header.prefix_len = prefix;
@@ -127,7 +129,7 @@ fn add_address(nl: &mut Netlink, index: u32, addr: IpAddr, prefix: u8) -> io::Re
     nl.request(RouteNetlinkMessage::NewAddress(m), NLM_F_CREATE | NLM_F_REPLACE)
 }
 
-fn set_up(nl: &mut Netlink, index: u32, mtu: Option<u16>) -> io::Result<()> {
+pub(crate) fn set_up(nl: &mut Netlink, index: u32, mtu: Option<u16>) -> io::Result<()> {
     let mut m = link_msg(index);
     m.header.flags = LinkFlags::Up;
     m.header.change_mask = LinkFlags::Up;
@@ -137,7 +139,7 @@ fn set_up(nl: &mut Netlink, index: u32, mtu: Option<u16>) -> io::Result<()> {
     nl.request(RouteNetlinkMessage::SetLink(m), 0)
 }
 
-fn sysctl(iface: &str, key: &str, value: &str) -> io::Result<()> {
+pub(crate) fn sysctl(iface: &str, key: &str, value: &str) -> io::Result<()> {
     std::fs::write(format!("/proc/sys/net/ipv4/conf/{iface}/{key}"), value)
         .map_err(|e| io::Error::new(e.kind(), format!("can't set {key} on {iface}: {e}")))
 }
@@ -228,7 +230,7 @@ pub fn await_handshake(wg: &mut Wg, index: u32, since: std::time::SystemTime, ti
 // ---- The driver ------------------------------------------------------------------
 
 fn has_tunnel(kind: RouteType) -> bool {
-    matches!(kind, RouteType::Wg | RouteType::Proton)
+    matches!(kind, RouteType::Wg | RouteType::Proton | RouteType::Ovpn)
 }
 
 /// What the health thread found (5.3).
@@ -244,6 +246,25 @@ struct Tunnel {
     iface: String,
     index: u32,
     status: Arc<Mutex<Status>>,
+    /// The openvpn behind an OpenVPN route's tunnel (7.2); dropping it
+    /// stops openvpn, and the device goes with it.
+    ovpn: Option<crate::ovpn::Session>,
+}
+
+impl Tunnel {
+    fn failure(&self) -> Option<String> {
+        match &self.ovpn {
+            Some(s) => s.failure.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            None => self.status.lock().unwrap_or_else(|e| e.into_inner()).failure.clone(),
+        }
+    }
+
+    fn latency(&self) -> Option<u32> {
+        match &self.ovpn {
+            Some(s) => *s.latency.lock().unwrap_or_else(|e| e.into_inner()),
+            None => self.status.lock().unwrap_or_else(|e| e.into_inner()).latency,
+        }
+    }
 }
 
 /// Watches tunnel `index` until it fails or its interface is gone.
@@ -285,11 +306,29 @@ pub struct TunnelDriver {
     health: HealthConfig,
     /// Blocked apps' attempts (6.2); none without it.
     attempts: Option<crate::attempts::Watch>,
+    ovpn: crate::ovpn::OvpnSetup,
 }
 
 impl TunnelDriver {
     pub fn new(uid: u32, slots: Arc<SlotTable>, stats: Arc<Stats>, configs: ConfigStore) -> Self {
-        TunnelDriver { uid, slots, stats, configs, ticks: Mutex::default(), up: Mutex::default(), handshake_timeout: HANDSHAKE_TIMEOUT, health: HealthConfig::default(), attempts: None }
+        TunnelDriver {
+            uid,
+            slots,
+            stats,
+            configs,
+            ticks: Mutex::default(),
+            up: Mutex::default(),
+            handshake_timeout: HANDSHAKE_TIMEOUT,
+            health: HealthConfig::default(),
+            attempts: None,
+            ovpn: crate::ovpn::OvpnSetup::new("/run/gate/ovpn".into()),
+        }
+    }
+
+    /// Where openvpn is and where its files go (7.2).
+    pub fn with_ovpn(mut self, setup: crate::ovpn::OvpnSetup) -> Self {
+        self.ovpn = setup;
+        self
     }
 
     /// Reports blocked apps' attempts from the ruleset's counts (6.2).
@@ -343,7 +382,7 @@ impl TunnelDriver {
                 let target = cfg.interface.dns.first().copied();
                 let health = Health::new(self.health, cfg.server().to_string(), Instant::now());
                 watch(iface.clone(), index, health, self.health, target, Arc::clone(&status));
-                self.up().insert(route.id.clone(), Tunnel { iface, index, status });
+                self.up().insert(route.id.clone(), Tunnel { iface, index, status, ovpn: None });
                 Ok(Connected { latency: started.elapsed().as_millis().max(1) as u32, dns: None })
             }
             result => {
@@ -357,13 +396,42 @@ impl TunnelDriver {
     }
 }
 
+impl TunnelDriver {
+    /// An OpenVPN route (7.2): the stored profile, checked and rebuilt
+    /// again (gated never trusts what's on disk more than what came over
+    /// the socket), and its credentials.
+    fn connect_ovpn(&self, route: &Route) -> Result<Connected, (ErrorKind, String)> {
+        let text = self
+            .configs
+            .load(&route.id)
+            .map_err(|e| (ErrorKind::Config, format!("Can't read this route's profile: {e}")))?
+            .ok_or((ErrorKind::Config, "No profile imported: delete this route and add it again with an .ovpn file".to_string()))?;
+        let profile = gate_core::ovpnconf::parse(&text).map_err(|e| (ErrorKind::Config, format!("The stored profile can't be used: {e}")))?;
+        let creds = self.configs.load_credentials(&route.id).map_err(|e| (ErrorKind::Auth, format!("Can't read the stored username and password ({e}): enter them again")))?;
+        let slot = self.slots.slot(self.uid, &route.id).map_err(|e| (ErrorKind::Config, e.to_string()))?;
+        let iface = tunnel_iface(slot);
+        // A reconnect replaces the old one: stopping its openvpn removes its device.
+        self.up().remove(&route.id);
+        if let Ok(mut nl) = Netlink::open() {
+            let _ = delete_link(&mut nl, &iface);
+        }
+        let started = Instant::now();
+        let session = crate::ovpn::connect(&self.ovpn, &profile, creds.as_ref(), &iface)?;
+        crate::ovpn::watch_health(&session, self.health, profile.server());
+        let dns = session.dns.clone();
+        let tunnel = Tunnel { iface, index: session.index, status: Arc::default(), ovpn: Some(session) };
+        self.up().insert(route.id.clone(), tunnel);
+        Ok(Connected { latency: started.elapsed().as_millis().max(1) as u32, dns })
+    }
+}
+
 impl Driver for TunnelDriver {
     fn connect(&self, route: &Route) -> Result<Connected, (ErrorKind, String)> {
         match route.kind {
             // No tunnel: nothing to bring up or measure (the UI shows no latency for Direct).
             RouteType::Direct => Ok(Connected { latency: 1, dns: None }),
             RouteType::Wg | RouteType::Proton => self.connect_wg(route),
-            RouteType::Ovpn => Err((ErrorKind::Config, "OpenVPN routes aren't supported yet".into())),
+            RouteType::Ovpn => self.connect_ovpn(route),
             RouteType::Tor => Err((ErrorKind::Config, "Tor routes aren't supported yet".into())),
         }
     }
@@ -372,7 +440,9 @@ impl Driver for TunnelDriver {
         if !has_tunnel(route.kind) {
             return;
         }
-        self.up().remove(&route.id);
+        // Dropping an OpenVPN tunnel stops its openvpn first.
+        let gone = self.up().remove(&route.id);
+        drop(gone);
         // The interface is named after the slot, whether or not this driver made it.
         let Some(slot) = self.slots.get(self.uid, &route.id) else { return };
         match Netlink::open().and_then(|mut nl| delete_link(&mut nl, &tunnel_iface(slot))) {
@@ -406,11 +476,13 @@ impl Driver for TunnelDriver {
                 // Gone, or re-created by someone else (a new index).
                 None => Some("Connection lost".to_string()),
                 Some(t) if index_of(&t.iface) != Some(t.index) => Some("Connection lost".to_string()),
-                Some(t) => t.status.lock().unwrap_or_else(|e| e.into_inner()).failure.clone(),
+                Some(t) => t.failure(),
             };
             if let Some(msg) = why {
-                // The interface stays until the reconnect rebuilds it; the
-                // route's apps already use their fallback (or are blocked).
+                // A WireGuard interface stays until the reconnect rebuilds
+                // it; the route's apps already use their fallback (or are
+                // blocked). An openvpn is stopped now, so it can't come
+                // back on its own.
                 up.remove(&r.id);
                 lost.push((r.id.clone(), ErrorKind::Network, msg));
             }
@@ -423,7 +495,7 @@ impl Driver for TunnelDriver {
         let up = self.up();
         routes
             .iter()
-            .filter_map(|r| Some((r.id.clone(), up.get(&r.id)?.status.lock().unwrap_or_else(|e| e.into_inner()).latency?)))
+            .filter_map(|r| Some((r.id.clone(), up.get(&r.id)?.latency()?)))
             .collect()
     }
 }

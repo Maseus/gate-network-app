@@ -9,6 +9,7 @@ pub mod driver;
 pub mod engine;
 pub mod icons;
 pub mod model;
+pub mod ovpnconf;
 pub mod protocol;
 pub mod sample;
 pub mod service;

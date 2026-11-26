@@ -23,6 +23,10 @@ export const api = {
   addRoute: (kind: RouteType, name: string, config: ImportedConfig | null) => invoke<string>('add_route', { kind, name, config }),
   /** Checks a WireGuard config locally before import; rejects with the reason. */
   checkWgConfig: (text: string) => invoke<ConfigSummary>('check_wg_config', { text }),
+  /** Checks an OpenVPN profile locally before import (7.2); rejects with the reason. */
+  checkOvpnProfile: (text: string) => invoke<ConfigSummary>('check_ovpn_profile', { text }),
+  /** An OpenVPN route's username and password; gated keeps them and never sends them back. */
+  setCredentials: (id: string, username: string, password: string) => invoke<void>('set_credentials', { id, username, password }),
   /** Decision 16's fix, or its undo; asks for the password (pkexec). Resolves to gated's message. */
   fixSystemDns: (undo: boolean) => invoke<string>('fix_system_dns', { undo }),
   deleteRoute: (id: string) => invoke<void>('delete_route', { id }),

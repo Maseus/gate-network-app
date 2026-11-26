@@ -275,7 +275,20 @@ fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
-/// One user's imported WireGuard configs (roadmap 5.1):
+/// A username and password (OpenVPN, 7.2). `Debug` shows only the username.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Credentials {
+    pub username: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Credentials({:?}, password hidden)", self.username)
+    }
+}
+
+/// One user's imported tunnel configs (WireGuard 5.1, OpenVPN 7.2):
 /// `<dir>/<uid>/wg/<route id>.conf`, as imported, readable by root only
 /// (decision 11). They hold private keys, so nothing reads them back to
 /// the UI; gated parses them when it brings a tunnel up.
@@ -312,11 +325,41 @@ impl ConfigStore {
         }
     }
 
-    /// Removes a route's config; a missing one is fine.
+    /// Removes a route's config and credentials; missing ones are fine.
     pub fn delete(&self, route_id: &str) -> io::Result<()> {
-        match fs::remove_file(self.path(route_id)?) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
+        for path in [self.path(route_id)?, self.auth_path(route_id)?] {
+            match fs::remove_file(path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn auth_path(&self, route_id: &str) -> io::Result<PathBuf> {
+        Ok(self.path(route_id)?.with_extension("auth"))
+    }
+
+    /// An OpenVPN route's username and password (7.2): `<route id>.auth`,
+    /// two lines, root-only like the config. Neither may hold a line break.
+    pub fn save_credentials(&self, route_id: &str, c: &Credentials) -> io::Result<()> {
+        if c.username.contains(['\n', '\r']) || c.password.contains(['\n', '\r']) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "a username or password can't hold a line break"));
+        }
+        write_private(&self.auth_path(route_id)?, format!("{}\n{}\n", c.username, c.password).as_bytes())?;
+        fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700))
+    }
+
+    pub fn load_credentials(&self, route_id: &str) -> io::Result<Option<Credentials>> {
+        let text = match fs::read_to_string(self.auth_path(route_id)?) {
+            Ok(t) => t,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut lines = text.split('\n');
+        match (lines.next(), lines.next()) {
+            (Some(u), Some(p)) if !u.is_empty() => Ok(Some(Credentials { username: u.into(), password: p.into() })),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "the stored credentials are damaged")),
         }
     }
 
@@ -332,7 +375,8 @@ impl ConfigStore {
         for entry in entries {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            let keep = name.strip_suffix(".conf").is_some_and(|id| routes.contains(&id));
+            let id = name.strip_suffix(".conf").or_else(|| name.strip_suffix(".auth"));
+            let keep = id.is_some_and(|id| routes.contains(&id));
             if !keep && entry.file_type()?.is_file() {
                 fs::remove_file(entry.path())?;
                 removed.push(name);
@@ -415,6 +459,30 @@ mod tests {
         assert_eq!(mode(store.path().parent().unwrap()), 0o700);
         assert!(!store.path().with_extension("json.tmp").exists(), "temp file renamed away");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn credentials_are_private_and_go_with_their_route() {
+        let c = Store::for_user(&temp_dir("creds"), 1000).configs();
+        assert_eq!(c.load_credentials("r1").unwrap(), None);
+        let me = Credentials { username: "alice+pmp".into(), password: " p\"w\\ x ".into() };
+        c.save("r1", "client\n").unwrap();
+        c.save_credentials("r1", &me).unwrap();
+        assert_eq!(c.load_credentials("r1").unwrap().as_ref(), Some(&me), "spaces and quotes kept");
+        assert_eq!(fs::metadata(c.dir().join("r1.auth")).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(!format!("{me:?}").contains("p\"w"), "Debug hides the password");
+        let bad = Credentials { username: "a".into(), password: "x\nnew line".into() };
+        assert!(c.save_credentials("r1", &bad).is_err());
+        assert_eq!(c.load_credentials("r1").unwrap().as_ref(), Some(&me), "a refused save changes nothing");
+        // Kept while the route lives, gone with it.
+        assert!(c.prune(&["r1"]).unwrap().is_empty());
+        c.save_credentials("r9", &me).unwrap();
+        assert_eq!(c.prune(&["r1"]).unwrap(), ["r9.auth"]);
+        c.delete("r1").unwrap();
+        assert_eq!(c.load_credentials("r1").unwrap(), None);
+        assert_eq!(c.load("r1").unwrap(), None);
+        fs::write(c.dir().join("r2.auth"), "").unwrap();
+        assert!(c.load_credentials("r2").is_err(), "damaged");
     }
 
     #[test]

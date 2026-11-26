@@ -15,7 +15,7 @@ export const SETTLE_SECS = 10;
 export const TYPES: Record<RouteType, { tag: string; label: string; note: string; config: [string, string] | null }> = {
   direct: { tag: 'DIRECT', label: 'Direct', note: 'No tunnel. Traffic leaves through your normal connection — use it to explicitly allow an app.', config: null },
   wg: { tag: 'WG', label: 'WireGuard', note: 'Import a WireGuard .conf file. Keys stay on this machine.', config: ['Config file', 'wg0.conf'] },
-  ovpn: { tag: 'OVPN', label: 'OpenVPN', note: 'Import an .ovpn profile. Credentials are requested on first connect.', config: ['Profile', 'client.ovpn'] },
+  ovpn: { tag: 'OVPN', label: 'OpenVPN', note: 'Import an .ovpn profile. If it needs a username and password, enter them in the route panel after adding it. Gate keeps them and never runs the profile\'s scripts.', config: ['Profile', 'client.ovpn'] },
   proton: { tag: 'PROTON', label: 'Proton', note: 'Import a WireGuard config downloaded from your Proton account. Signing in comes later.', config: ['Config file', 'proton.conf'] },
   tor: { tag: 'TOR', label: 'Tor', note: 'Routes through the Tor network via a bundled client. Slow, but anonymous.', config: null },
 };

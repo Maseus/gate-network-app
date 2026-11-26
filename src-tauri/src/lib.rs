@@ -10,6 +10,8 @@ use gate_core::client::socket_path;
 use gate_core::driver::MockDriver;
 use gate_core::model::*;
 use gate_core::protocol::{Command, ImportedConfig, ReplyData};
+use gate_core::ovpnconf;
+use gate_core::state::Credentials;
 use gate_core::wgconf::{self, Summary};
 use gate_core::sample::sample_engine;
 use gate_core::service::Service;
@@ -89,6 +91,13 @@ async fn set_lan(id: String, lan: LanMode, gate: GateState<'_>) -> Result<(), St
 #[tauri::command]
 async fn add_route(kind: RouteType, name: String, config: Option<ImportedConfig>, gate: GateState<'_>) -> Result<String, String> {
     run_id(&gate, Command::AddRoute { kind, name, config }).await
+}
+
+/// An OpenVPN route's username and password (7.2): sent to gated, which
+/// keeps them root-only and never sends them back.
+#[tauri::command]
+async fn set_credentials(id: String, username: String, password: String, gate: GateState<'_>) -> Result<(), String> {
+    run(&gate, Command::SetCredentials { id, credentials: Credentials { username, password } }).await
 }
 
 #[tauri::command]
@@ -197,6 +206,12 @@ fn check_wg_config(text: String) -> Result<Summary, String> {
     wgconf::parse(&text).map(|c| c.summary()).map_err(|e| e.to_string())
 }
 
+/// Checks a picked `.ovpn` the same way (7.2).
+#[tauri::command]
+fn check_ovpn_profile(text: String) -> Result<Summary, String> {
+    ovpnconf::parse(&text).map(|p| p.summary()).map_err(|e| e.to_string())
+}
+
 /// An app's icon (`App::icon`) as a data URL, `None` for the initial (4.6).
 #[tauri::command]
 async fn app_icon(name: String, scale: u32) -> Option<String> {
@@ -262,6 +277,8 @@ pub fn run_app() {
             reset_layout,
             app_icon,
             check_wg_config,
+            check_ovpn_profile,
+            set_credentials,
             fix_system_dns,
         ])
         .run(tauri::generate_context!())

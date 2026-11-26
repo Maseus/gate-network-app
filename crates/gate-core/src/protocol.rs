@@ -89,14 +89,18 @@ pub enum Command {
     SetConnectMode { id: String, mode: ConnectMode },
     SetDns { id: String, mode: DnsMode, server: Option<String> },
     SetLan { id: String, lan: LanMode },
-    /// WireGuard and Proton routes carry the imported `.conf` (5.1): its
-    /// contents, never a path (decision 11).
+    /// WireGuard and Proton routes carry the imported `.conf` (5.1),
+    /// OpenVPN routes their `.ovpn` (7.2): its contents, never a path
+    /// (decision 11).
     AddRoute {
         kind: RouteType,
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         config: Option<ImportedConfig>,
     },
+    /// An OpenVPN route's username and password (7.2). Kept by gated,
+    /// never sent back; `Debug` hides the password.
+    SetCredentials { id: String, credentials: crate::state::Credentials },
     DeleteRoute { id: String },
     RenameRoute { id: String, name: String },
     SetFallback { id: String, fallback: String },
@@ -271,6 +275,13 @@ mod tests {
         let cmd = Command::AddRoute { kind: RouteType::Wg, name: "x".into(), config: Some(ImportedConfig { file_name: "a.conf".into(), text: "PrivateKey = SECRET".into() }) };
         let dbg = format!("{cmd:?}");
         assert!(!dbg.contains("SECRET") && dbg.contains("\"a.conf\", 19 bytes"), "{dbg}");
+        let cmd = Command::SetCredentials { id: "r1".into(), credentials: crate::state::Credentials { username: "me".into(), password: "HUNTER2".into() } };
+        let dbg = format!("{cmd:?}");
+        assert!(!dbg.contains("HUNTER2") && dbg.contains("\"me\""), "{dbg}");
+        assert_eq!(
+            serde_json::to_string(&cmd).unwrap(),
+            r#"{"cmd":"setCredentials","id":"r1","credentials":{"username":"me","password":"HUNTER2"}}"#
+        );
         // Older clients' AddRoute (no config) still parses.
         let old: Command = serde_json::from_str(r#"{"cmd":"addRoute","kind":"wg","name":"Home"}"#).unwrap();
         assert_eq!(old, Command::AddRoute { kind: RouteType::Wg, name: "Home".into(), config: None });

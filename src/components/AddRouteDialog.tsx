@@ -9,8 +9,9 @@ interface Props {
   onAdd: (kind: RouteType, name: string, config: ImportedConfig | null) => void;
 }
 
-/** Types whose config Gate can import so far (5.1). OpenVPN arrives in 7.2. */
+/** Types whose config Gate can import: WireGuard files (5.1), OpenVPN profiles (7.2). */
 const IMPORTS_WG: RouteType[] = ['wg', 'proton'];
+const IMPORTS: RouteType[] = [...IMPORTS_WG, 'ovpn'];
 /** Real configs are well under 1 KB; gated refuses anything over 64 KB. */
 const MAX_BYTES = 64 * 1024;
 
@@ -24,14 +25,15 @@ export function AddRouteDialog({ onCancel, onAdd }: Props) {
   const file = useRef<HTMLInputElement>(null);
   const t = TYPES[kind];
   const ref = useFocusTrap<HTMLFormElement>();
-  const imports = IMPORTS_WG.includes(kind);
+  const imports = IMPORTS.includes(kind);
+  const ovpn = kind === 'ovpn';
   const ready = !imports || (picked !== null && 'summary' in picked);
-  const stem = picked && 'config' in picked ? picked.config.fileName.replace(/\.conf$/i, '') : '';
+  const stem = picked && 'config' in picked ? picked.config.fileName.replace(/\.(conf|ovpn)$/i, '') : '';
 
   const choose = (k: RouteType) => {
     setKind(k);
     // A WireGuard file fits both WireGuard and Proton; anything else starts over.
-    if (!IMPORTS_WG.includes(k)) setPicked(null);
+    if (!(IMPORTS_WG.includes(k) && IMPORTS_WG.includes(kind))) setPicked(null);
   };
 
   const pick = async (e: ChangeEvent<HTMLInputElement>) => {
@@ -39,12 +41,12 @@ export function AddRouteDialog({ onCancel, onAdd }: Props) {
     e.target.value = '';
     if (!f) return;
     if (f.size > MAX_BYTES) {
-      setPicked({ fileName: f.name, error: 'This file is too big to be a WireGuard config.' });
+      setPicked({ fileName: f.name, error: ovpn ? 'This file is too big to be an OpenVPN profile.' : 'This file is too big to be a WireGuard config.' });
       return;
     }
     try {
       const text = await f.text();
-      const summary = await api.checkWgConfig(text);
+      const summary = ovpn ? await api.checkOvpnProfile(text) : await api.checkWgConfig(text);
       setPicked({ config: { fileName: f.name, text }, summary });
     } catch (err) {
       setPicked({ fileName: f.name, error: String(err) });
@@ -89,11 +91,10 @@ export function AddRouteDialog({ onCancel, onAdd }: Props) {
             <span className="label" id="add-route-config">{t.config[0]}</span>
             <div className="config-row">
               <span className={'mono ellipsis' + (picked ? ' picked' : '')}>{picked ? ('config' in picked ? picked.config.fileName : picked.fileName) : t.config[1]}</span>
-              {/* OpenVPN profiles arrive with 7.2. */}
               <button type="button" className="link-btn" disabled={!imports} aria-describedby="add-route-config" onClick={() => file.current?.click()}>
                 {picked ? 'Change' : 'Browse'}
               </button>
-              <input ref={file} type="file" accept=".conf,text/plain" hidden onChange={pick} />
+              <input ref={file} type="file" accept={ovpn ? '.ovpn,.conf,text/plain' : '.conf,text/plain'} hidden onChange={pick} />
             </div>
             {imports && picked && 'error' in picked && (
               <div className="config-error" role="alert">{picked.error}</div>
