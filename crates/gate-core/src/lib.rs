@@ -13,6 +13,7 @@ pub mod protocol;
 pub mod sample;
 pub mod service;
 pub mod state;
+pub mod sysdns;
 pub mod units;
 pub mod wgconf;
 

@@ -8,6 +8,7 @@
 //!           [--socket PATH] [--state-dir DIR]
 //!     gated --remove-rules        take Gate's rules out of the kernel (uninstall)
 //!     gated --wg-show IFACE       a tunnel's state, like `wg show` (no private keys)
+//!     gated --dns-fix apply|undo  decision 16's nsswitch.conf change (the app runs it via pkexec)
 //!
 //! Development and tests only: `--fake-tunnels` gives tunnel routes fake far
 //! ends instead of real tunnels (roadmap 3.4, `fake.rs`), `--app-cgroup`
@@ -84,6 +85,22 @@ fn main() {
                 wg_show(&iface).unwrap_or_else(|e| die(&format!("{iface}: {e}")));
                 return;
             }
+            "--dns-fix" => {
+                // Decision 16; the app runs this through pkexec when the user asks.
+                let p = gated::sysdns::Paths::system();
+                let result = match args.next().as_deref() {
+                    Some("apply") => gated::sysdns::apply(&p),
+                    Some("undo") => gated::sysdns::undo(&p),
+                    _ => die("--dns-fix needs apply or undo"),
+                };
+                match result {
+                    Ok(msg) => {
+                        println!("gated: {msg}");
+                        return;
+                    }
+                    Err(e) => die(&e.to_string()),
+                }
+            }
             "--remove-rules" => {
                 enforce::remove_all().unwrap_or_else(|e| die(&format!("can't remove Gate's rules: {e}")));
                 eprintln!("gated: removed Gate's nftables table, routing and tunnels");
@@ -95,6 +112,7 @@ fn main() {
                 println!("usage: gated [--enforce [--fake-tunnels] [--app-cgroup APP_ID=PATH]...] [--socket PATH] [--state-dir DIR]");
                 println!("       gated --remove-rules");
                 println!("       gated --wg-show IFACE      a tunnel's peers, handshakes and traffic (no private keys)");
+                println!("       gated --dns-fix apply|undo take resolve out of nsswitch.conf's hosts line, or put it back (decision 16)");
                 println!("  socket:    $GATE_SOCKET, else /run/gate/gated.sock");
                 println!("  state dir: $GATE_STATE_DIR, else /var/lib/gate");
                 return;
@@ -168,6 +186,7 @@ fn main() {
         let service = load_service(&state_for_users, uid, driver, enforcing, enforcing);
         let w = wake.clone();
         service.subscribe(Box::new(move |_| !matches!(w.try_send(()), Err(mpsc::TrySendError::Disconnected(_)))));
+        service.set_system_dns(gated::sysdns::current(&gated::sysdns::Paths::system()));
         service
     });
 
@@ -215,9 +234,22 @@ fn main() {
         process::exit(0);
     });
     let ticker = Arc::clone(&server);
-    thread::spawn(move || loop {
-        thread::sleep(Duration::from_secs(1));
-        ticker.tick_all();
+    thread::spawn(move || {
+        let paths = gated::sysdns::Paths::system();
+        let mut n = 0u64;
+        loop {
+            thread::sleep(Duration::from_secs(1));
+            // Decision 16: whether resolved bypasses Gate, every few seconds
+            // (resolved starting, the fix applied or undone).
+            if n.is_multiple_of(5) {
+                let d = gated::sysdns::current(&paths);
+                for (_, s) in ticker.users() {
+                    s.set_system_dns(d);
+                }
+            }
+            ticker.tick_all();
+            n += 1;
+        }
     });
     server.serve(listener);
 }

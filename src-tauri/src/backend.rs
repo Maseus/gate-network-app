@@ -34,6 +34,28 @@ pub trait Backend: Send + Sync {
     /// The latest snapshot, if there is one.
     fn snapshot(&self) -> Option<Snapshot>;
     fn status(&self) -> ServiceStatus;
+
+    /// Decision 16's fix (or its undo), which needs root: gated run through
+    /// pkexec, so the desktop asks for the password. Blocks; call it off the UI thread.
+    fn fix_system_dns(&self, undo: bool) -> Result<String, String> {
+        // The installed gated; GATE_GATED_BIN points a dev build elsewhere.
+        let gated = std::env::var("GATE_GATED_BIN").unwrap_or_else(|_| "/usr/local/bin/gated".into());
+        if !gated.starts_with('/') {
+            return Err(format!("GATE_GATED_BIN must be an absolute path, not {gated}"));
+        }
+        let out = std::process::Command::new("pkexec")
+            .arg(&gated)
+            .args(["--dns-fix", if undo { "undo" } else { "apply" }])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| format!("can't run pkexec: {e}"))?;
+        match out.status.code() {
+            Some(0) => Ok(String::from_utf8_lossy(&out.stdout).trim().to_string()),
+            // pkexec: 126 = not authorised or cancelled, 127 = couldn't authenticate.
+            Some(126) | Some(127) => Err("Not changed: the password prompt was cancelled or refused.".into()),
+            _ => Err(String::from_utf8_lossy(&out.stderr).trim().trim_start_matches("gated: ").to_string()),
+        }
+    }
 }
 
 // ---- In-process mock ------------------------------------------------------
@@ -49,6 +71,13 @@ impl Backend for Local {
     }
     fn status(&self) -> ServiceStatus {
         ServiceStatus { mode: "mock", connected: true, detail: Some("built-in mock".into()), socket: None }
+    }
+
+    /// The mock only pretends (GATE_MOCK_RESOLVED=1 shows the warning).
+    fn fix_system_dns(&self, undo: bool) -> Result<String, String> {
+        let d = gate_core::sysdns::SystemDns { resolved_bypass: undo, fix_applied: !undo, fix_available: undo };
+        self.0.set_system_dns(d);
+        Ok(if undo { "mock: put resolve back" } else { "mock: took resolve out" }.into())
     }
 }
 

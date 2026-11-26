@@ -108,6 +108,19 @@ impl Service {
         }
     }
 
+    /// The machine's DNS setup (decision 16), from gated; publishes when it changes.
+    pub fn set_system_dns(&self, d: crate::sysdns::SystemDns) {
+        let changed = {
+            let mut e = self.engine();
+            let changed = e.system_dns != d;
+            e.system_dns = d;
+            changed
+        };
+        if changed {
+            self.publish();
+        }
+    }
+
     /// The locale the user's app reported when it connected.
     pub fn set_locale(&self, locale: Option<String>) {
         if locale.is_some() {

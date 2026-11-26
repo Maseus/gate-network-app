@@ -182,6 +182,14 @@ fn reset_layout(app: AppHandle) -> Result<(), String> {
     }
 }
 
+/// Decision 16: takes `resolve` out of nsswitch.conf's hosts line (or puts
+/// it back), through pkexec.
+#[tauri::command]
+async fn fix_system_dns(undo: bool, gate: GateState<'_>) -> Result<String, String> {
+    let gate = Arc::clone(&gate);
+    tauri::async_runtime::spawn_blocking(move || gate.fix_system_dns(undo)).await.map_err(|e| e.to_string())?
+}
+
 /// Checks a picked `.conf` before it's sent (5.1): what the dialog shows,
 /// or why the file can't be used. gated checks it again on import.
 #[tauri::command]
@@ -207,6 +215,10 @@ pub fn run_app() {
             let handle = app.handle().clone();
             let backend: Arc<dyn Backend> = if mock_mode() {
                 let service = Service::new(sample_engine(), Arc::new(MockDriver));
+                // GATE_MOCK_RESOLVED=1: show decision 16's warning, as on a machine with systemd-resolved.
+                if std::env::var("GATE_MOCK_RESOLVED").is_ok_and(|v| v == "1") {
+                    service.set_system_dns(gate_core::sysdns::SystemDns { resolved_bypass: true, fix_applied: false, fix_available: true });
+                }
                 service.subscribe(Box::new(move |snap| {
                     let _ = handle.emit(SNAPSHOT_EVENT, snap);
                     true
@@ -250,6 +262,7 @@ pub fn run_app() {
             reset_layout,
             app_icon,
             check_wg_config,
+            fix_system_dns,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Gate");

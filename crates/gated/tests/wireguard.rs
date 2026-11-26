@@ -417,6 +417,35 @@ fn http(dst: &str) -> Option<String> {
     Some(body.split("\r\n\r\n").nth(1)?.trim().to_string())
 }
 
+/// The A record a lookup for example.com sent to `server` (UDP or TCP)
+/// gets. The fake internet answers with the address the query reached.
+fn lookup(server: &str, tcp: bool) -> Option<String> {
+    use std::io::Write;
+    let mut q = vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    q.extend_from_slice(b"\x07example\x03com\x00\x00\x01\x00\x01");
+    let reply = if tcp {
+        let addr: std::net::SocketAddr = format!("{server}:53").parse().ok()?;
+        let mut s = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1)).ok()?;
+        s.set_read_timeout(Some(Duration::from_secs(1))).ok()?;
+        s.write_all(&(q.len() as u16).to_be_bytes()).ok()?;
+        s.write_all(&q).ok()?;
+        let mut len = [0u8; 2];
+        s.read_exact(&mut len).ok()?;
+        let mut r = vec![0; u16::from_be_bytes(len) as usize];
+        s.read_exact(&mut r).ok()?;
+        r
+    } else {
+        let s = UdpSocket::bind("0.0.0.0:0").ok()?;
+        s.set_read_timeout(Some(Duration::from_secs(1))).ok()?;
+        s.send_to(&q, format!("{server}:53")).ok()?;
+        let mut buf = [0u8; 512];
+        let n = s.recv(&mut buf).ok()?;
+        buf[..n].to_vec()
+    };
+    let n = reply.len();
+    (n >= 16).then(|| format!("{}.{}.{}.{}", reply[n - 4], reply[n - 3], reply[n - 2], reply[n - 1]))
+}
+
 fn wait_for(what: &str, secs: u64, mut ok: impl FnMut() -> bool) {
     let end = Instant::now() + Duration::from_secs(secs);
     while Instant::now() < end {
@@ -573,6 +602,71 @@ fn in_sandbox_gated() {
     assert!(!ip("-4 route show table main").contains(&iface), "nothing in the main table");
     let table = ip(&format!("-4 route show table all dev {iface}"));
     assert!(table.contains("default"), "the route's table sends to the tunnel:\n{table}");
+
+    // 1b. DNS for the route (5.5, decision 9). Before Gate the app would ask
+    //     the ISP (192.0.2.1), a local stub (resolved's 127.0.0.53) or any
+    //     server; every lookup must go to the route's DNS server through the
+    //     tunnel, over UDP and TCP (the stub needs route_localnet and the
+    //     masquerade). The fake internet answers every lookup the same, so
+    //     the direct way for DNS is cut here: any answer came through the
+    //     tunnel, and counters on the tunnel say to which server.
+    let watch = format!(
+        "table inet dnswatch {{\n  counter to_tunnel_dns {{}}\n  counter to_custom {{}}\n  chain post {{\n    type filter hook postrouting priority 0; policy accept;\n    oifname \"up0\" th dport 53 drop\n    oifname \"{iface}\" ip daddr 10.9.0.1 th dport 53 counter name to_tunnel_dns\n    oifname \"{iface}\" ip daddr 198.51.100.53 th dport 53 counter name to_custom\n  }}\n}}\n"
+    );
+    let path = dir.join("dnswatch.nft");
+    std::fs::write(&path, watch).unwrap();
+    sh("nft", &format!("-f {}", path.display()));
+    let count = |name: &str| -> u64 {
+        let out = sh("nft", &format!("list counter inet dnswatch {name}"));
+        out.split("packets ").nth(1).and_then(|r| r.split_whitespace().next()).and_then(|n| n.parse().ok()).unwrap()
+    };
+    for server in ["192.0.2.1", "127.0.0.53", "9.9.9.9"] {
+        for tcp in [false, true] {
+            let before = count("to_tunnel_dns");
+            assert!(lookup(server, tcp).is_some(), "a lookup to {server} (tcp: {tcp}) got through the tunnel");
+            assert!(count("to_tunnel_dns") > before, "a lookup to {server} (tcp: {tcp}) went to the tunnel's DNS server");
+        }
+    }
+    // A custom server instead.
+    ctl(&socket, &["send", &format!(r#"{{"cmd":"setDns","id":"{id}","mode":"custom","server":"198.51.100.53"}}"#)]);
+    wait_for("lookups to the custom server", 5, || {
+        let before = count("to_custom");
+        lookup("127.0.0.53", false).is_some() && count("to_custom") > before
+    });
+    let (before, tunnel_dns) = (count("to_custom"), count("to_tunnel_dns"));
+    assert!(lookup("192.0.2.1", true).is_some());
+    assert!(count("to_custom") > before && count("to_tunnel_dns") == tunnel_dns, "TCP lookups go to the custom server too");
+    ctl(&socket, &["send", &format!(r#"{{"cmd":"setDns","id":"{id}","mode":"tunnel","server":null}}"#)]);
+    wait_for("back to the tunnel's DNS", 5, || {
+        let before = count("to_tunnel_dns");
+        lookup("192.0.2.1", false).is_some() && count("to_tunnel_dns") > before
+    });
+    // A route without a DNS server: no lookups at all (fail closed), traffic still flows.
+    let import = serde_json::json!({
+        "cmd": "addRoute", "kind": "wg", "name": "",
+        "config": { "fileName": "nodns.conf", "text": config(client_key, server_pub, "192.0.2.1:51820").replace("DNS = 10.9.0.1\n", "") },
+    });
+    let reply = ctl(&socket, &["send", &import.to_string()]);
+    let reply: serde_json::Value = serde_json::from_str(reply.trim().strip_prefix("ok ").expect("ok")).unwrap();
+    let nodns = reply["value"].as_str().unwrap().to_string();
+    // The same keys can't be up twice; take the first route down while this one runs.
+    ctl(&socket, &["send", &format!(r#"{{"cmd":"disconnect","id":"{id}"}}"#)]);
+    ctl(&socket, &["send", &format!(r#"{{"cmd":"setConnectMode","id":"{nodns}","mode":"always"}}"#)]);
+    ctl(&socket, &["send", &format!(r#"{{"cmd":"moveApp","appId":"a1","routeId":"{nodns}"}}"#)]);
+    wait_for("the no-DNS route up", 10, || route_status(&socket, &nodns) == "up");
+    wait_for("traffic through it", 5, || http(SITE).as_deref() == Some("isp 10.9.0.2"));
+    for server in ["192.0.2.1", "127.0.0.53"] {
+        for tcp in [false, true] {
+            assert_eq!(lookup(server, tcp), None, "no DNS server: lookups to {server} (tcp: {tcp}) are blocked, not sent elsewhere");
+        }
+    }
+    sh("nft", "delete table inet dnswatch");
+    // Back to the first route for the rest.
+    ctl(&socket, &["send", &format!(r#"{{"cmd":"deleteRoute","id":"{nodns}"}}"#)]);
+    ctl(&socket, &["send", &format!(r#"{{"cmd":"connect","id":"{id}"}}"#)]);
+    ctl(&socket, &["send", &format!(r#"{{"cmd":"moveApp","appId":"a1","routeId":"{id}"}}"#)]);
+    wait_for("the first route up again", 10, || route_status(&socket, &id) == "up");
+    wait_for("traffic through it again", 5, || http(SITE).as_deref() == Some("isp 10.9.0.2"));
 
     // 2. The tunnel vanishes: blocked at once (never direct), then reconnected
     //    on its own with a new interface, and routing follows its new index.

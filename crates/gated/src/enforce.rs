@@ -208,12 +208,35 @@ pub fn nft(script: &str) -> io::Result<()> {
 
 /// `new` plus whatever of `old` it doesn't replace: the routing to have while
 /// both the old and the new nft table may be marking traffic.
-fn overlap(old: &State, new: &State) -> State {
+///
+/// Except old routes out of an interface that no longer exists (`exists`
+/// says by index): the kernel removed them with the interface and can't
+/// take them back, so asking would fail the whole sync, and keep failing,
+/// since the remembered state only updates after a sync that worked. A
+/// disconnected route did exactly that (5.5's test). Its table's blackhole
+/// covers it.
+fn overlap(old: &State, new: &State, exists: impl Fn(u32) -> bool) -> State {
     let keys: BTreeSet<_> = new.routes.iter().map(|r| (r.table, r.dst, r.metric)).collect();
     let mut s = new.clone();
     s.rules.extend(old.rules.iter().copied());
-    s.routes.extend(old.routes.iter().filter(|r| !keys.contains(&(r.table, r.dst, r.metric))).copied());
+    s.routes.extend(
+        old.routes
+            .iter()
+            .filter(|r| !keys.contains(&(r.table, r.dst, r.metric)))
+            .filter(|r| !matches!(r.kind, crate::routing::Kind::Dev(i) if !exists(i)))
+            .copied(),
+    );
     s
+}
+
+/// Whether an interface with this index exists (in our network namespace).
+/// A name that maps back to the same index: for a deleted interface,
+/// `if_indextoname` can succeed with an empty name (seen in 5.5's test).
+fn index_exists(index: u32) -> bool {
+    nix::net::if_::if_indextoname(index)
+        .ok()
+        .and_then(|n| nix::net::if_::if_nametoindex(n.as_c_str()).ok())
+        == Some(index)
 }
 
 /// App id → cgroups, given on the command line (`--app-cgroup`, dev and
@@ -371,7 +394,7 @@ impl Enforcer {
             Some(s) => s.clone(),
             None => routing::read(&mut self.nl)?,
         };
-        changed |= !routing::reconcile(&mut self.nl, &overlap(&old, &want))?.is_empty();
+        changed |= !routing::reconcile(&mut self.nl, &overlap(&old, &want, index_exists))?.is_empty();
         // 2. The new nft table, or just its maps.
         if structure_changed {
             // Replacing the table restarts its counters; keep the totals.
@@ -454,7 +477,7 @@ mod tests {
         let up = |n: &str| (n == "gate-a").then_some(7);
         let old = desired(&[spec(1, None), spec(2, None)], &[], up);
         let new = desired(&[spec(2, Some("gate-a")), spec(3, None)], &[], up);
-        let both = overlap(&old, &new);
+        let both = overlap(&old, &new, |_| true);
         // Every old and new rule, so neither nft table's marks fall through to main.
         for r in old.rules.iter().chain(&new.rules) {
             assert!(both.rules.contains(r), "{r:?}");
@@ -465,6 +488,25 @@ mod tests {
         let keys: BTreeSet<_> = both.routes.iter().map(|r| (r.table, r.dst, r.metric)).collect();
         assert_eq!(keys.len(), both.routes.len());
         assert!(both.routes.iter().any(|r| r.kind == Kind::Dev(7)));
+    }
+
+    #[test]
+    fn overlap_drops_old_routes_out_of_vanished_interfaces() {
+        use crate::routing::{desired, Kind, TableSpec};
+        use gate_core::model::LanMode;
+        let spec = |slot, tunnel: Option<&str>| TableSpec { slot: Slot(slot), tunnel: tunnel.map(Into::into), lan: LanMode::Allow };
+        // Route 1's tunnel (index 5) was up; it was disconnected, its interface is gone.
+        let old = desired(&[spec(1, Some("gate-0001")), spec(2, None)], &[], |n| (n == "gate-0001").then_some(5));
+        let new = desired(&[spec(1, Some("gate-0001")), spec(2, Some("gate-0002"))], &[], |n| (n == "gate-0002").then_some(6));
+        let both = overlap(&old, &new, |i| i != 5);
+        assert!(!both.routes.iter().any(|r| r.kind == Kind::Dev(5)), "nothing out of the vanished interface");
+        assert!(both.routes.iter().any(|r| r.kind == Kind::Dev(6)), "the new tunnel's route");
+        assert!(both.routes.iter().any(|r| r.table == Slot(1).mark() && r.kind == Kind::Blackhole), "route 1's blackhole stays");
+        // The real check: lo exists, a made-up index doesn't.
+        assert!(index_exists(nix::net::if_::if_nametoindex("lo").unwrap()));
+        assert!(!index_exists(999_999));
+        // While it still exists, the old route stays for the old marks.
+        assert!(overlap(&old, &new, |_| true).routes.iter().any(|r| r.kind == Kind::Dev(5)));
     }
 
     #[test]

@@ -325,8 +325,60 @@ function DnsField({ snap, route: r, call }: { snap: Snapshot; route: Route; call
         />
       )}
       <span className="hint" style={warn ? { color: 'var(--danger-text)' } : undefined}>{hint}</span>
+      <ResolvedNotice snap={snap} />
     </div>
   );
+}
+
+/**
+ * Decision 16: systemd-resolved answers lookups over its own socket, so
+ * Gate can't send them through the tunnel. Offers the fix (pkexec) and,
+ * once it's in place, Undo.
+ */
+function ResolvedNotice({ snap }: { snap: Snapshot }) {
+  const d = snap.systemDns;
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<string | null>(null);
+  const run = (undo: boolean) => {
+    setBusy(true);
+    setMsg(null);
+    api.fixSystemDns(undo)
+      .then(() => setMsg(undo ? 'Put back. Updating…' : 'Fixed. Updating…'))
+      .catch(e => setMsg(String(e)))
+      .finally(() => setBusy(false));
+  };
+  if (d?.resolvedBypass) {
+    return (
+      <div className="dns-warning" role="alert">
+        <strong>DNS may leave outside this tunnel.</strong>{' '}
+        systemd-resolved answers lookups for apps directly, so Gate can't send them through the tunnel.
+        {d.fixAvailable ? (
+          <>
+            {' '}Gate can take <code>resolve</code> out of the <code>hosts:</code> line in /etc/nsswitch.conf; lookups then go
+            to resolved as DNS, which Gate redirects. resolved keeps working for everything else.
+            <div className="dns-warning-actions">
+              <button type="button" className="btn" disabled={busy} onClick={() => run(false)}>
+                {busy ? 'Waiting for the password…' : 'Fix it (asks for your password)'}
+              </button>
+            </div>
+          </>
+        ) : (
+          <> /etc/resolv.conf names no nameserver, so Gate can't fix it safely: take <code>resolve</code> out of the <code>hosts:</code> line in /etc/nsswitch.conf by hand.</>
+        )}
+        {msg && <div className="hint">{msg}</div>}
+      </div>
+    );
+  }
+  if (d?.fixApplied) {
+    return (
+      <span className="hint">
+        Gate took <code>resolve</code> out of /etc/nsswitch.conf so lookups go through it.{' '}
+        <button type="button" className="inline-link" disabled={busy} onClick={() => run(true)}>Undo</button>
+        {msg && <> {msg}</>}
+      </span>
+    );
+  }
+  return null;
 }
 
 /** Decision 10: local network outside the tunnel, or not at all. */

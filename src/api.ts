@@ -23,6 +23,8 @@ export const api = {
   addRoute: (kind: RouteType, name: string, config: ImportedConfig | null) => invoke<string>('add_route', { kind, name, config }),
   /** Checks a WireGuard config locally before import; rejects with the reason. */
   checkWgConfig: (text: string) => invoke<ConfigSummary>('check_wg_config', { text }),
+  /** Decision 16's fix, or its undo; asks for the password (pkexec). Resolves to gated's message. */
+  fixSystemDns: (undo: boolean) => invoke<string>('fix_system_dns', { undo }),
   deleteRoute: (id: string) => invoke<void>('delete_route', { id }),
   renameRoute: (id: string, name: string) => invoke<void>('rename_route', { id, name }),
   setFallback: (id: string, fallback: string) => invoke<void>('set_fallback', { id, fallback }),

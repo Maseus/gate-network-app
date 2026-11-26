@@ -119,7 +119,18 @@ export interface Snapshot {
   /** Route id → KB today. */
   today: Record<string, number>;
   flash: boolean;
+  /** Lookups bypassing Gate through systemd-resolved (decision 16). */
+  systemDns: SystemDns;
   now: number;
+}
+
+export interface SystemDns {
+  /** resolved runs and nsswitch.conf's hosts line uses `resolve`. */
+  resolvedBypass: boolean;
+  /** Gate's fix is in place (Undo possible). */
+  fixApplied: boolean;
+  /** The fix can be offered (resolv.conf names a nameserver). */
+  fixAvailable: boolean;
 }
 
 /** Whether the app is talking to Gate's service (src-tauri/src/backend.rs). */

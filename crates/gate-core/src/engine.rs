@@ -7,6 +7,7 @@
 //! Which route an app is on (decision 6), first match wins:
 //! 1. the app's own assignment, 2. its groups in order, 3. the unrouted policy.
 
+use crate::sysdns::SystemDns;
 use crate::driver::Connected;
 use crate::model::*;
 use std::collections::{HashMap, HashSet};
@@ -29,6 +30,9 @@ pub struct Engine {
     pub flash: bool,
     /// The day (Unix days, UTC) that `today` counts.
     pub today_day: u64,
+    /// Whether lookups can bypass Gate through systemd-resolved (decision
+    /// 16). The machine's, not the user's: gated sets it, it isn't saved.
+    pub system_dns: SystemDns,
     /// Routes that went Down since they were last Up: their next success settles first.
     recovering: HashSet<String>,
     next_id: u64,
@@ -113,6 +117,7 @@ impl Engine {
             today,
             flash: false,
             today_day: crate::now() / 86_400,
+            system_dns: SystemDns::default(),
             recovering: HashSet::new(),
             next_id: 1,
         }
@@ -653,6 +658,7 @@ impl Engine {
             rates: self.rates.clone(),
             today: self.today.clone(),
             flash: self.flash,
+            system_dns: self.system_dns,
             now,
         }
     }

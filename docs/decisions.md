@@ -255,6 +255,23 @@ The panel says which rule applied, e.g. "via group Browsers". Moving a single ap
 
 **Model impact:** `App` gains `background` (and `transient`, not saved, for unnamed scopes).
 
+## 16. Lookups that bypass Gate through systemd-resolved (2026-11-26)
+
+**Problem:** decision 9 redirects a routed app's DNS *packets* (port 53). Where systemd-resolved runs and `/etc/nsswitch.conf` lists glibc's `resolve` module (Ubuntu, Fedora and others; not the dev machine), programs hand lookups to resolved over its own socket instead, and resolved queries the normal way. Gate never sees them, so a routed app's lookups leave outside its tunnel. That holds wherever `resolve` sits in the `hosts:` line: even after `dns`, glibc asks resolved whenever a DNS lookup fails, and Gate makes them fail on purpose for routes without a server.
+
+**Decision: detect, warn, offer a reversible fix.**
+
+- **Detect:** gated sees resolved's socket (`/run/systemd/resolve/io.systemd.Resolve`) and `resolve` in the `hosts:` line. The snapshot says so.
+- **Warn:** tunnel routes show "DNS may leave outside this tunnel", with the reason.
+- **Fix, only when asked:** Fix it runs `gated --dns-fix apply` through pkexec (the desktop's password prompt). It removes `resolve` from the `hosts:` line and keeps the original line; lookups then go to resolved's stub as DNS packets, which Gate redirects. resolved keeps running and caching for everything else. **Undo** puts the original line back. It's only offered when `/etc/resolv.conf` names a nameserver, so lookups keep working.
+- Gate never changes the file on its own.
+
+**Consequences:** with the fix, lookups lose what only nss-resolve gives (resolved's extra answer details, LLMNR for single-label names); multicast `.local` via avahi is unaffected. Programs that talk to resolved's D-Bus API directly still bypass Gate (rare; noted, not handled).
+
+**Rejected:** blocking resolved's socket per app with a cgroup BPF program (no system change, but kernel 6.7+, the most complex code in Gate, and a spike first); warning only (lookups keep leaking until the user acts by hand).
+
+**Model impact:** `Snapshot` gains `systemDns` (`resolvedBypass`, `fixApplied`, `fixAvailable`).
+
 ---
 
 **Validated (2026-11-20):** `spikes/netroute/` exercised decisions 1–3 on the dev machine (15/15 passed): cgroup-based per-app routing, fail closed when a tunnel dies, and pinning of running connections on a route change. Implementation rules are in `spikes/netroute/FINDINGS.md`. The two issues it left open were decided as 9 (DNS) and 10 (LAN).

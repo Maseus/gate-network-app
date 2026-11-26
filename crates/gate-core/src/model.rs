@@ -273,6 +273,9 @@ pub struct Snapshot {
     pub today: HashMap<String, f64>,
     /// True for one tick after an unrouted app was blocked.
     pub flash: bool,
+    /// Lookups bypassing Gate through systemd-resolved (decision 16).
+    #[serde(default)]
+    pub system_dns: crate::sysdns::SystemDns,
     /// Server clock in Unix seconds, so countdowns are computed consistently.
     pub now: u64,
 }

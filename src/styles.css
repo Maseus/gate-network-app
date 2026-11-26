@@ -288,6 +288,10 @@ select option { background: var(--panel); color: var(--text); }
 .text-input:focus-visible { outline: 2px solid var(--accent); }
 .config-row { height: 36px; padding: 0 6px 0 12px; border-radius: 6px; border: 1px dashed oklch(0.38 0.008 150); display: flex; align-items: center; justify-content: space-between; font-size: 13px; color: var(--muted-2); }
 .config-row .picked { color: var(--text-soft); min-width: 0; }
+.dns-warning { font-size: 12px; line-height: 1.5; color: var(--text-soft); padding: 8px 10px; border-radius: 7px; border: 1px solid color-mix(in oklch, var(--warn) 55%, transparent); background: color-mix(in oklch, var(--warn) 8%, transparent); }
+.dns-warning strong { color: var(--warn); font-weight: 600; }
+.dns-warning code { font: 11px var(--mono); }
+.dns-warning-actions { margin-top: 6px; }
 .config-error { font-size: 12px; line-height: 1.45; color: var(--danger-text); }
 .config-summary { display: flex; flex-direction: column; gap: 4px; font-size: 12px; line-height: 1.45; color: var(--muted-2); }
 .config-note { color: var(--warn); }

@@ -17,6 +17,7 @@ pub mod netlink;
 pub mod routing;
 pub mod ruleset;
 pub mod stats;
+pub mod sysdns;
 pub mod tunnel;
 pub mod watch;
 
