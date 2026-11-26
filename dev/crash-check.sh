@@ -57,7 +57,7 @@ as_user() { runuser -u "$USER_NAME" -- env GATE_SOCKET="$GATE_SOCKET" "$@"; }
 user_env() { runuser -u "$USER_NAME" -- env XDG_RUNTIME_DIR=/run/user/$USER_ID DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$USER_ID/bus "$@"; }
 send() { as_user "$GATECTL" send "$1" >/dev/null; }
 answering() { as_user "$GATECTL" status >/dev/null 2>&1; }
-route() { as_user "$GATECTL" json | python3 -I -c 'import json,sys; r=next(r for r in json.load(sys.stdin)["routes"] if r["id"] == sys.argv[1]); v=r.get(sys.argv[2]); print("" if v is None else v)' "$ID" "$1"; }
+route() { answering || { echo ""; return; }; as_user "$GATECTL" json | python3 -I -c 'import json,sys; r=next(r for r in json.load(sys.stdin)["routes"] if r["id"] == sys.argv[1]); v=r.get(sys.argv[2]); print("" if v is None else v)' "$ID" "$1"; }
 wait_until() { local n=$1; shift; for _ in $(seq "$n"); do "$@" && return 0; sleep 0.5; done; return 1; }
 route_is() { [[ $(route status) == "$1" ]]; }
 in_app() { sh -c 'echo $$ > "/sys/fs/cgroup/$0/cgroup.procs" && exec "$@"' "$CG" "$@"; }
@@ -85,9 +85,33 @@ through_tunnel() {
   info "  curl from the test app: exit $code: $err"
   info "  a lookup from the test app: $(in_app getent ahostsv4 example.com 2>&1 | head -1 || true)"
   info "  a direct-to-IP request: $(in_app curl -s -m 5 -o /dev/null -w '%{http_code}' http://1.1.1.1/ 2>&1)"
-  info "  route: $(route status) $(route error) | $("$GATED" --wg-show "$IFACE" 2>/dev/null | grep -E 'handshake|transfer' | tr -s ' ' | tr '\n' ';')"
-  info "  where gated sends it: $(as_user "$GATECTL" json | python3 -I -c 'import json,sys; s=json.load(sys.stdin); print(s["effective"].get("a1"))')"
+  info "  tunnel: $("$GATED" --wg-show "$IFACE" 2>/dev/null | grep -E 'handshake|transfer' | tr -s ' ' | tr '\n' ';')"
+  if answering; then
+    info "  route: $(route status) $(route error) | gated sends the test app to: $(as_user "$GATECTL" json | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["effective"].get("a1"))')"
+  fi
+  where_traffic_goes
   return 1
+}
+
+# What the kernel actually does with the routes' marks (once per run).
+DUMPED=
+where_traffic_goes() {
+  [[ -n $DUMPED ]] && return; DUMPED=1
+  info "  -- where traffic goes (kernel) --"
+  info "  routes' slots: $(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["slots"])' "$TMP/state/slots.json")"
+  nft list counters table inet gate 2>/dev/null | awk '/counter (tx|rx)_/ { name=$2 } /packets/ && name { print "    " name ": " $0; name="" }' | tr -s ' \t' ' '
+  info "  app map, by mark:"
+  nft list map inet gate app_l5 2>/dev/null | grep -o ': 0x[0-9a-f]*' | sort | uniq -c | sed 's/^/    /'
+  info "  the test app's entry: $(nft list map inet gate app_l5 2>/dev/null | grep -o "\"[^\"]*$SCOPE[^\"]*\" : 0x[0-9a-f]*" || echo none)"
+  info "  catch-all: $(nft list map inet gate app_l2 2>/dev/null | grep -o '"user.slice/user-[0-9]*.slice" : 0x[0-9a-f]*' || echo none)"
+  info "  Gate's ip rules:"; ip rule | grep 'proto 71' | sed 's/^/    /'
+  local mark; mark=$(nft list map inet gate app_l5 2>/dev/null | grep -o "$SCOPE[^\"]*\" : 0x[0-9a-f]*" | grep -o '0x[0-9a-f]*$')
+  if [[ -n $mark ]]; then
+    info "  kernel's choice for the test app's mark $mark:"
+    info "    to 1.1.1.1:      $(ip route get 1.1.1.1 mark "$mark" 2>&1 | head -1)"
+    info "    to its DNS (udp 53 to $(awk '/^nameserver/ {print $2; exit}' /etc/resolv.conf)): $(ip route get "$(awk '/^nameserver/ {print $2; exit}' /etc/resolv.conf)" mark "$mark" ipproto udp dport 53 2>&1 | head -1)"
+  fi
+  info "  Gate's drops: $(nft list counter inet gate blocked 2>/dev/null | grep -o 'packets [0-9]*') blocked, $(nft list counter inet gate stale 2>/dev/null | grep -o 'packets [0-9]*') stale-mark"
 }
 leaked() { nft list counter inet gate_crashwatch leaked | sed -n 's/.*packets \([0-9]*\).*/\1/p'; }
 start_gated() {
