@@ -97,6 +97,37 @@ fn desktop(parts: &str) -> Option<Unit> {
     Some(Unit::App { app_id, kind })
 }
 
+/// The scope `gate run` starts `command` in (6.6, decision 1):
+/// `gate-<name>-<n>.scope`, `<name>` the command's file name escaped the
+/// way systemd escapes unit names (anything but letters, digits, `_`, `:`
+/// and a non-leading `.` becomes `\xNN`, so `yt-dlp` is `yt\x2ddlp`), at
+/// most 64 bytes of it. `n` makes each run's name unique; the app id
+/// (`cli:<name>`) is the same every run, so a route chosen once sticks.
+pub fn gate_run_unit(command: &str, n: u32) -> String {
+    let base = command.rsplit('/').next().unwrap_or(command);
+    let base: String = base.chars().take(64).collect();
+    let mut name = String::new();
+    for (i, b) in base.bytes().enumerate() {
+        match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b':' => name.push(b as char),
+            b'.' if i > 0 => name.push('.'),
+            _ => name.push_str(&format!("\\x{b:02x}")),
+        }
+    }
+    if name.is_empty() {
+        name.push_str("cmd");
+    }
+    format!("gate-{name}-{n}.scope")
+}
+
+/// The app id `gate run` gives `command` (`cli:<name>`): what the watcher
+/// reads back from [`gate_run_unit`]'s name.
+pub fn gate_run_app_id(command: &str) -> String {
+    let base = command.rsplit('/').next().unwrap_or(command);
+    let base: String = base.chars().take(64).collect();
+    format!("cli:{}", if base.is_empty() { "cmd" } else { &base })
+}
+
 /// `gate-<name>-<n>.scope` from `gate run` (decision 1).
 fn gate_run(base: &str) -> Option<Unit> {
     let rest = base.strip_prefix("gate-")?;
@@ -174,6 +205,32 @@ mod tests {
 
     /// Every unit in app.slice and system.slice on the dev machine
     /// (Arch, KDE Plasma 6, systemd 262), 2026-11-25.
+    #[test]
+    fn gate_run_names_round_trip() {
+        // What `gate run` names a scope is what the watcher reads back.
+        for (cmd, id) in [
+            ("curl", "cli:curl"),
+            ("/usr/bin/curl", "cli:curl"),
+            ("yt-dlp", "cli:yt-dlp"),
+            ("python3.12", "cli:python3.12"),
+            ("./script.sh", "cli:script.sh"),
+            (".hidden", "cli:.hidden"),
+            ("my tool", "cli:my tool"),
+            ("naïve", "cli:naïve"),
+            ("a\\b", "cli:a\\b"),
+        ] {
+            let unit = gate_run_unit(cmd, 4242);
+            assert!(unit.starts_with("gate-") && unit.ends_with("-4242.scope"), "{unit}");
+            assert!(unit.bytes().all(|b| b.is_ascii_alphanumeric() || b"_:.\\-".contains(&b)), "only unit-name characters: {unit}");
+            assert_eq!(classify(&unit, UserApps), app(id, Cli), "{cmd} → {unit}");
+            assert_eq!(gate_run_app_id(cmd), id, "gate run waits for the app id the watcher will see");
+        }
+        assert_eq!(gate_run_unit("yt-dlp", 12), r"gate-yt\x2ddlp-12.scope", "the form the dev machine's units use");
+        assert_eq!(gate_run_unit("", 1), "gate-cmd-1.scope");
+        assert_eq!(gate_run_unit("/usr/bin/", 1), "gate-cmd-1.scope");
+        assert!(gate_run_unit(&"x".repeat(500), 1).len() < 100, "long names are cut");
+    }
+
     #[test]
     fn units_from_the_dev_machine() {
         let user = [

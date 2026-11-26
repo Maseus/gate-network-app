@@ -78,7 +78,11 @@ wireguard-tools needed). A route is Up once the server has answered the
 handshake; after that a probe through the tunnel every 5 s gives the
 latency, and 15 s without a sign of life takes it Down (it retries).
 Each route's Local network setting (Allow/Block) follows the networks the
-machine is on as you change Wi-Fi. `gated --wg-show gate-0001` shows a tunnel like `wg show` does,
+machine is on as you change Wi-Fi.
+
+`gate run CMD…` runs a command as its own app (`cli:<name>`) instead of
+as part of the terminal, so it can have a route of its own; the choice
+sticks for every later run. `alias curl='gate run curl'` makes it automatic. `gated --wg-show gate-0001` shows a tunnel like `wg show` does,
 without private keys. `sudo dev/wireguard-check.sh PATH/TO.conf` brings
 your own config up and down without routing any app through it.
 
