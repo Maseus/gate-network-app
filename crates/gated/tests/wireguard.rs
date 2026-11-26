@@ -154,7 +154,7 @@ fn public_key(private: [u8; 32]) -> [u8; 32] {
 
 fn config(client: [u8; 32], server: [u8; 32], endpoint: &str) -> String {
     format!(
-        "[Interface]\nPrivateKey = {}\nAddress = 10.9.0.2/32\nDNS = 10.9.0.1\nMTU = 1380\n\n[Peer]\nPublicKey = {}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = {endpoint}\n",
+        "[Interface]\nPrivateKey = {}\nAddress = 10.9.0.2/24, fd00:9::2/128\nDNS = 10.9.0.1\nMTU = 1380\n\n[Peer]\nPublicKey = {}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = {endpoint}\n",
         b64::encode(&client),
         b64::encode(&server)
     )
@@ -243,7 +243,8 @@ fn in_sandbox() {
     assert!(server_view(&server).0, "the server saw the handshake");
     let link = ip(&format!("-d -o link show dev {iface}"));
     assert!(link.contains("wireguard") && link.contains("mtu 1380"), "{link}");
-    assert!(ip(&format!("-o addr show dev {iface}")).contains("10.9.0.2/32"));
+    let addrs = ip(&format!("-o addr show dev {iface}"));
+    assert!(addrs.contains("10.9.0.2/24") && addrs.contains("fd00:9::2/128"), "{addrs}");
     assert_eq!((sysctl(&iface, "rp_filter").as_str(), sysctl(&iface, "route_localnet").as_str()), ("2", "1"));
     // What the kernel holds matches the config: peer, endpoint, AllowedIPs, keepalive.
     let dev = Wg::open().unwrap().get_device(first_index).unwrap();
@@ -256,6 +257,7 @@ fn in_sandbox() {
     assert_eq!(dev.fwmark, gated::ruleset::TUNNEL_MARK, "the tunnel's own packets carry Gate's tunnel mark");
 
     // 2. No routes in the main table (IPv4 or IPv6): only the route's own table gets one (routing.rs).
+    //    Addresses add none either: not 10.9.0.0/24, not even IPv6's route for a /128 (the dev machine's Proton check found that one).
     for fam in ["-4", "-6"] {
         let main = ip(&format!("{fam} route show table main"));
         assert!(!main.contains(&iface), "main table ({fam}) uses the tunnel:\n{main}");

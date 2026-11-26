@@ -7,8 +7,8 @@
 //! rules), then brings it up and waits for the first handshake. The route
 //! counts as Up only after that.
 //!
-//! **No routes in the main table.** The interface gets addresses only (and
-//! IPv4 `/32`-style addresses add no subnet route); the route's own table
+//! **No routes in the main table.** The interface gets addresses only, with
+//! `IFA_F_NOPREFIXROUTE`, so not even their subnets get routes; the route's own table
 //! gets `default dev gate-<slot>` from [`crate::routing`] once the
 //! interface is up, and the blackhole covers every moment it isn't. The
 //! tunnel's own encrypted packets carry [`TUNNEL_MARK`] (the socket's
@@ -30,7 +30,7 @@ use gate_core::model::{App, ErrorKind, Route, RouteStatus, RouteType};
 use gate_core::state::ConfigStore;
 use gate_core::wgconf::{self, WgConfig};
 use netlink_packet_core::{NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE};
-use netlink_packet_route::address::{AddressAttribute, AddressMessage};
+use netlink_packet_route::address::{AddressAttribute, AddressFlags, AddressMessage};
 use netlink_packet_route::link::{InfoKind, LinkAttribute, LinkFlags, LinkInfo, LinkMessage};
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
 use std::collections::HashMap;
@@ -118,6 +118,10 @@ fn add_address(nl: &mut Netlink, index: u32, addr: IpAddr, prefix: u8) -> io::Re
     m.header.index = index;
     m.attributes.push(AddressAttribute::Local(addr));
     m.attributes.push(AddressAttribute::Address(addr));
+    // No route for the address's subnet: by default the kernel adds one to
+    // the main table (`10.8.0.0/24 dev gate-…`, and for IPv6 even a /128),
+    // which would send that traffic into the tunnel for every app.
+    m.attributes.push(AddressAttribute::Flags(AddressFlags::Noprefixroute));
     nl.request(RouteNetlinkMessage::NewAddress(m), NLM_F_CREATE | NLM_F_REPLACE)
 }
 
