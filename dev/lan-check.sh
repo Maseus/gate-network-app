@@ -62,6 +62,23 @@ router() { ip -4 route show default | awk '{ for (i=1;i<NF;i++) if ($i == "via")
 uplink() { ip -4 route show default | awk '{ for (i=1;i<NF;i++) if ($i == "dev") { print $(i+1); exit } }'; }
 app_pings() { in_app ping -c 2 -W 2 -q "$1" >/dev/null 2>&1; }
 app_reaches() { in_app curl -s -m 5 -o /dev/null "$SITE"; }
+# Whether the app reaches the internet through the tunnel (retrying like
+# health-check.sh); on failure, says what happened.
+through_tunnel() {
+  local before after err code
+  before=$(rx)
+  if wait_until 10 app_reaches; then
+    after=$(rx)
+    (( after > before + 1000 )) && return 0
+    info "  the app reached $SITE, but the tunnel only received $((after - before)) bytes meanwhile"
+  else
+    err=$(in_app curl -sS -m 5 -o /dev/null -w '%{http_code}' "$SITE" 2>&1); code=$?
+    info "  curl from the app: exit $code: $err"
+    info "  a lookup from the app: $(in_app getent ahostsv4 example.com 2>&1 | head -1 || echo failed)"
+  fi
+  info "  route: $(route status) $(route error) | tunnel: $("$GATED" --wg-show "$IFACE" 2>/dev/null | grep -E 'handshake|transfer' | tr -s ' ' | tr '\n' ';')"
+  return 1
+}
 rx() { "$GATED" --wg-show "$IFACE" 2>/dev/null | python3 -I -c '
 import re, sys
 m = re.search(r"transfer: ([\d.]+) (B|KiB|MiB) received", sys.stdin.read())
@@ -128,8 +145,7 @@ say "1. Local network: Allow (the default)"
 lan_entries | sed 's/^/    /'
 lan_entries | grep -q "dev $(uplink)" && ok "the route's table sends your local network to $(uplink)" || bad "no local network entries in the route's table"
 app_pings "$ROUTER" && ok "the app reaches your router ($ROUTER) directly" || bad "the app can't reach your router under Allow"
-before=$(rx)
-if app_reaches && (( $(rx) > before + 1000 )); then ok "the internet still goes through the tunnel"; else bad "the internet didn't go through the tunnel"; fi
+through_tunnel && ok "the internet still goes through the tunnel" || bad "the internet didn't go through the tunnel"
 n=$(mdns_out); (( n > 0 )) && ok "mDNS goes out on $(uplink) ($n packets): casting/discovery works" || bad "no mDNS out under Allow"
 
 say "2. Local network: Block"
@@ -137,8 +153,7 @@ as_user "$GATECTL" send "{\"cmd\":\"setLan\",\"id\":\"$ID\",\"lan\":\"block\"}" 
 wait_until 10 sh -c "ip -4 route show table $TABLE | grep -q '^blackhole [0-9]'" && ok "the route's table now drops your local network" || bad "no blackhole entries after Block"
 lan_entries | sed 's/^/    /'
 app_pings "$ROUTER" && bad "the app still reaches your router under Block" || ok "the app can't reach your router"
-before=$(rx)
-if app_reaches && (( $(rx) > before + 1000 )); then ok "the internet still goes through the tunnel"; else bad "the internet didn't go through the tunnel under Block"; fi
+through_tunnel && ok "the internet still goes through the tunnel" || bad "the internet didn't go through the tunnel under Block"
 n=$(mdns_out); (( n == 0 )) && ok "no mDNS out (multicast is dropped by nft, decision 10)" || bad "$n mDNS packets went out under Block"
 ping -c 1 -W 2 -q "$ROUTER" >/dev/null 2>&1 && ok "the rest of the machine still reaches the router" || bad "the rest of the machine lost the router"
 
