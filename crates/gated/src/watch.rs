@@ -2,6 +2,9 @@
 //!
 //! A unit's cgroup directory is named after the unit, so listing each user's
 //! `app.slice` says which apps run, and inotify on it says when that changes.
+//! The desktop's own services in `session.slice` and `background.slice`
+//! (plasmashell, kwin, pipewire, powerdevil, …) are listed too (6.1): under
+//! Block the rest of the session is blocked, so they have to be routable.
 //! [`Tree::scan`] lists; [`watch`] wakes gated on changes. gated also
 //! rescans every second, so a missed or overflowed event costs at most that.
 //!
@@ -33,6 +36,13 @@ pub struct Seen {
 /// The user's `app.slice`, relative to the cgroup root.
 pub fn app_slice(uid: u32) -> String {
     format!("user.slice/user-{uid}.slice/user@{uid}.service/app.slice")
+}
+
+/// The user's slices whose units are listed: apps, and the desktop's own
+/// services (6.1).
+pub fn listed_slices(uid: u32) -> [String; 3] {
+    let manager = format!("user.slice/user-{uid}.slice/user@{uid}.service");
+    [format!("{manager}/app.slice"), format!("{manager}/session.slice"), format!("{manager}/background.slice")]
 }
 
 /// Finds the cgroup (relative path) of a terminal's own unit, given its
@@ -112,8 +122,15 @@ impl Tree {
         uids
     }
 
-    /// What `unit` in `uid`'s app.slice is, resolving terminal scopes.
-    fn identify(&self, uid: u32, unit: &str) -> Option<(String, AppKind)> {
+    /// What `unit` in `uid`'s `slice` is, resolving terminal scopes (only
+    /// app.slice has those).
+    fn identify(&self, uid: u32, slice: &str, unit: &str) -> Option<(String, AppKind)> {
+        if slice != app_slice(uid) {
+            return match classify(unit, Place::UserApps) {
+                Unit::App { app_id, kind } => Some((app_id, kind)),
+                _ => None,
+            };
+        }
         match classify(unit, Place::UserApps) {
             Unit::App { app_id, kind } => Some((app_id, kind)),
             Unit::Terminal { pid, .. } => {
@@ -138,14 +155,15 @@ impl Tree {
     pub fn scan(&mut self) -> Changes {
         let mut now = BTreeMap::new();
         for uid in self.uids() {
-            let slice = app_slice(uid);
-            for unit in subdirs(&self.root.join(&slice)) {
-                let path = format!("{slice}/{unit}");
-                // A unit doesn't change what it is while it runs.
-                if let Some(seen) = self.units.get(&path) {
-                    now.insert(path, seen.clone());
-                } else if let Some((app_id, kind)) = self.identify(uid, &unit) {
-                    now.insert(path, Seen { uid, unit, app_id, kind });
+            for slice in listed_slices(uid) {
+                for unit in subdirs(&self.root.join(&slice)) {
+                    let path = format!("{slice}/{unit}");
+                    // A unit doesn't change what it is while it runs.
+                    if let Some(seen) = self.units.get(&path) {
+                        now.insert(path, seen.clone());
+                    } else if let Some((app_id, kind)) = self.identify(uid, &slice, &unit) {
+                        now.insert(path, Seen { uid, unit, app_id, kind });
+                    }
                 }
             }
         }
@@ -183,7 +201,7 @@ pub fn watch(root: PathBuf, changed: impl Fn() + Send + 'static) -> io::Result<(
     use nix::sys::inotify::{AddWatchFlags as F, InitFlags, Inotify};
     let ino = Inotify::init(InitFlags::IN_CLOEXEC).map_err(io::Error::from)?;
     let flags = F::IN_CREATE | F::IN_DELETE | F::IN_MOVED_FROM | F::IN_MOVED_TO | F::IN_ONLYDIR;
-    // The chain down to each app.slice: user.slice, user-N.slice, user@N.service, app.slice.
+    // The chain down to each listed slice: user.slice, user-N.slice, user@N.service, its slices.
     let dirs = move |root: &Path| -> Vec<PathBuf> {
         let users = root.join("user.slice");
         let mut v = vec![users.clone()];
@@ -191,7 +209,7 @@ pub fn watch(root: PathBuf, changed: impl Fn() + Send + 'static) -> io::Result<(
             let uid = &d["user-".len()..d.len() - ".slice".len()];
             let user = users.join(&d);
             let manager = user.join(format!("user@{uid}.service"));
-            v.extend([user, manager.clone(), manager.join("app.slice")]);
+            v.extend([user, manager.clone(), manager.join("app.slice"), manager.join("session.slice"), manager.join("background.slice")]);
         }
         v
     };
@@ -258,6 +276,34 @@ mod tests {
         let p = t.0.join(app_slice(uid)).join(unit);
         fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    /// The desktop's own services (6.1), from the dev machine's tree.
+    #[test]
+    fn lists_the_desktops_own_services() {
+        let t = tmp("session");
+        let mut tree = Tree::new(&t.0, fake_resolver());
+        let manager = "user.slice/user-1000.slice/user@1000.service";
+        for (slice, u) in [("session.slice", "plasma-plasmashell.service"), ("session.slice", "pipewire.service"), ("background.slice", "plasma-powerdevil.service"), ("session.slice", "kitty-7-0.scope")] {
+            fs::create_dir_all(t.0.join(manager).join(slice).join(u)).unwrap();
+        }
+        // Outside the listed slices: the login session and systemd --user.
+        fs::create_dir_all(t.0.join("user.slice/user-1000.slice/session-2.scope")).unwrap();
+        fs::create_dir_all(t.0.join(manager).join("init.scope")).unwrap();
+        let c = tree.scan();
+        let mut started: Vec<(&str, &str)> = c.started.iter().map(|(p, s)| (p.as_str(), s.app_id.as_str())).collect();
+        started.sort();
+        let at = |slice: &str, u: &str| format!("{manager}/{slice}/{u}");
+        assert_eq!(
+            started.iter().map(|(p, a)| (p.to_string(), a.to_string())).collect::<Vec<_>>(),
+            vec![
+                (at("background.slice", "plasma-powerdevil.service"), "plasma-powerdevil.service".to_string()),
+                (at("session.slice", "pipewire.service"), "pipewire.service".to_string()),
+                (at("session.slice", "plasma-plasmashell.service"), "plasma-plasmashell.service".to_string()),
+            ],
+            "services listed; a terminal scope only means something in app.slice"
+        );
+        assert!(c.started.iter().all(|(_, s)| s.kind == AppKind::Service));
     }
 
     #[test]

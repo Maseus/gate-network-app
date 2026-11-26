@@ -542,6 +542,8 @@ fn in_sandbox_gated() {
 
     let gated = Command::new(env!("CARGO_BIN_EXE_gated"))
         .args(["--enforce", "--down-after", "2", "--app-cgroup", &format!("cli:curl={}", own_cgroup().expect("an app cgroup"))])
+        // The session the unrouted policy blocks: ours (gated sees us as uid 0 here).
+        .args(["--session-cgroup", &own_cgroup().unwrap().splitn(3, '/').take(2).collect::<Vec<_>>().join("/")])
         .arg("--state-dir")
         .arg(dir.join("state"))
         .arg("--socket")
@@ -556,6 +558,70 @@ fn in_sandbox_gated() {
     let log = || std::fs::read_to_string(dir.join("gated.log")).unwrap_or_default();
     wait_for("gated's socket", 5, || socket.exists());
     assert_eq!(http(SITE), None, "unrouted under Block: blocked");
+
+    // 0. The unrouted policy (6.1), and the start-up race (4.5). A brand-new
+    //    scope in the session sends to the internet from its first moment,
+    //    before gated has seen it (~25 ms) and after. Under Block nothing may
+    //    leave, while it still reaches a local service and gets no DNS; under
+    //    Allow direct it goes out directly.
+    let new_scope = |policy: &str| -> (u64, bool, String) {
+        let own = own_cgroup().unwrap();
+        let cg = format!("{}/gate-race-{}-{policy}.scope", own.rsplit_once('/').unwrap().0, std::process::id());
+        let dir = std::path::Path::new("/sys/fs/cgroup").join(&cg);
+        std::fs::create_dir(&dir).unwrap();
+        let watch = "table inet racewatch {\n  counter out {}\n  chain post {\n    type filter hook postrouting priority 0; policy accept;\n    oifname \"up0\" ip daddr 203.0.113.9 counter name out\n  }\n}\n";
+        let _ = Command::new("nft").args(["delete", "table", "inet", "racewatch"]).output();
+        let path = std::env::temp_dir().join(format!("racewatch-{}.nft", std::process::id()));
+        std::fs::write(&path, watch).unwrap();
+        sh("nft", &format!("-f {}", path.display()));
+        let _ = std::fs::remove_file(&path);
+        let local = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = local.local_addr().unwrap().port();
+        local.set_nonblocking(true).unwrap();
+        // Joins the new scope first thing, then floods at once.
+        let child = format!(
+            "import socket, time\n\
+             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n\
+             end = time.time() + 0.4\n\
+             while time.time() < end:\n    try: s.sendto(b'x', ('203.0.113.9', 9))\n    except OSError: pass\n\
+             t = socket.create_connection(('127.0.0.1', {port}), timeout=2); t.sendall(b'local ok'); t.close()\n\
+             q = bytes([0x12,0x34,1,0,0,1,0,0,0,0,0,0]) + b'\\x07example\\x03com\\x00\\x00\\x01\\x00\\x01'\n\
+             d = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); d.settimeout(0.7)\n\
+             try:\n    d.sendto(q, ('192.0.2.1', 53)); d.recv(512); print('dns:answered')\n\
+             except OSError: print('dns:none')\n"
+        );
+        let out = Command::new("sh")
+            .args(["-c", &format!("echo $$ > {}/cgroup.procs && exec python3 -I -c \"$0\"", dir.display()), &child])
+            .output()
+            .unwrap();
+        let mut got = String::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && got.is_empty() {
+            if let Ok((mut c, _)) = local.accept() {
+                c.set_nonblocking(false).unwrap();
+                c.read_to_string(&mut got).unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let text = sh("nft", "list counter inet racewatch out");
+        let leaked: u64 = text.split("packets ").nth(1).and_then(|r| r.split_whitespace().next()).and_then(|n| n.parse().ok()).unwrap();
+        let _ = Command::new("nft").args(["delete", "table", "inet", "racewatch"]).output();
+        // The scope is empty once the child is gone.
+        let _ = std::fs::remove_dir(&dir);
+        (leaked, got == "local ok", String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let (leaked, local_ok, dns) = new_scope("block");
+    assert_eq!(leaked, 0, "Block: nothing from a new scope left, not even in its first moments ({})", log());
+    assert!(local_ok, "Block: a local service is still reachable");
+    assert_eq!(dns, "dns:none", "Block: no DNS for unrouted apps (decision 9)");
+    ctl(&socket, &["send", r#"{"cmd":"setPolicy","policy":"direct"}"#]);
+    std::thread::sleep(Duration::from_millis(500));
+    let (leaked, local_ok, dns) = new_scope("direct");
+    assert!(leaked > 0, "Allow direct: an unrouted app goes out directly");
+    assert!(local_ok);
+    assert_eq!(dns, "dns:answered", "Allow direct: system DNS");
+    ctl(&socket, &["send", r#"{"cmd":"setPolicy","policy":"block"}"#]);
+    wait_for("Block again", 5, || http(SITE).is_none());
 
     // As the app does it: import the config (over stdin, so the key isn't
     // in the process list), put the app on the route, keep it always on.

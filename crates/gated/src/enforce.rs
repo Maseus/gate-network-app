@@ -229,6 +229,12 @@ fn overlap(old: &State, new: &State, exists: impl Fn(u32) -> bool) -> State {
     s
 }
 
+/// The user's whole session slice, to block under the Block policy while
+/// Gate is on (6.1); `None` otherwise.
+pub fn session_catch_all(e: &gate_core::engine::Engine, uid: u32) -> Option<String> {
+    (e.on && e.policy == gate_core::model::Policy::Block).then(|| format!("user.slice/user-{uid}.slice"))
+}
+
 /// Whether an interface with this index exists (in our network namespace).
 /// A name that maps back to the same index: for a deleted interface,
 /// `if_indextoname` can succeed with an empty name (seen in 5.5's test).
@@ -248,6 +254,10 @@ fn exists(cgroup: &str) -> bool {
 pub struct AppSources {
     pub config: AppCgroups,
     pub tree: Option<Mutex<Tree>>,
+    /// The session slice to block under Block, for every user, instead of
+    /// their own (`--session-cgroup`, tests: in a sandbox the caller's uid
+    /// isn't the one that owns the session tree).
+    pub session: Option<String>,
 }
 
 impl AppSources {
@@ -345,6 +355,19 @@ impl Enforcer {
                 let cgroups: HashMap<String, Vec<String>> =
                     e.apps.iter().map(|a| (a.id.clone(), self.apps.paths(*uid, &a.app_id))).collect();
                 rules.extend(ruleset::user_rules(e, &slots, &cgroups));
+                // The unrouted policy (6.1): under Block, everything else in
+                // the user's session is blocked too, through the level-2 map,
+                // which only sees what no app's level-5 entry matched: units
+                // gated doesn't list (the login scope, systemd --user), and an
+                // app's first moments before its own entry exists (~25 ms,
+                // 4.5). Local traffic still returns before marking; DNS, even
+                // to the local stub, is marked first, so it's blocked too
+                // (decision 9). Never system services: they're another slice.
+                // Paused or Allow direct: no catch-all.
+                let catch_all = session_catch_all(e, *uid).map(|own| self.apps.session.clone().unwrap_or(own));
+                if let Some(cg) = catch_all.filter(|cg| exists(cg)) {
+                    rules.apps.push(ruleset::AppRules { cgroup: cg, target: ruleset::Target::Block });
+                }
                 // A tunnel's interface is named after its slot; routing
                 // only uses it while it exists and is up.
                 tables.extend(routing::user_tables(e, &slots, |r| slots.get(&r.id).map(|s| routing::tunnel_iface(*s))));
@@ -487,6 +510,20 @@ mod tests {
         let keys: BTreeSet<_> = both.routes.iter().map(|r| (r.table, r.dst, r.metric)).collect();
         assert_eq!(keys.len(), both.routes.len());
         assert!(both.routes.iter().any(|r| r.kind == Kind::Dev(7)));
+    }
+
+    #[test]
+    fn the_session_is_blocked_only_under_block_while_on() {
+        use gate_core::model::Policy;
+        let mut e = gate_core::engine::Engine::new(vec![], vec![], vec![], Default::default());
+        e.policy = Policy::Block;
+        assert_eq!(session_catch_all(&e, 1000).as_deref(), Some("user.slice/user-1000.slice"));
+        assert_eq!(crate::ruleset::cgroup_level("user.slice/user-1000.slice"), Some(2), "it goes in the level-2 map");
+        e.policy = Policy::Direct;
+        assert_eq!(session_catch_all(&e, 1000), None, "Allow direct: unrouted traffic goes out");
+        e.policy = Policy::Block;
+        e.on = false;
+        assert_eq!(session_catch_all(&e, 1000), None, "paused: unmanaged (decision 2)");
     }
 
     #[test]

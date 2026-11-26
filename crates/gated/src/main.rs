@@ -12,7 +12,8 @@
 //!
 //! Development and tests only: `--fake-tunnels` gives tunnel routes fake far
 //! ends instead of real tunnels (roadmap 3.4, `fake.rs`), `--app-cgroup`
-//! says which cgroup an app runs in (repeatable), and `--down-after SECS`
+//! says which cgroup an app runs in (repeatable), `--session-cgroup PATH`
+//! which user slice the unrouted policy blocks (6.1), and `--down-after SECS`
 //! declares a silent tunnel Down sooner than the usual 15 s (5.3).
 //!
 //! Enforcing needs CAP_NET_ADMIN. The rules stay in place when gated exits,
@@ -63,6 +64,7 @@ fn main() {
     let mut fake_tunnels = false;
     let mut health = gated::health::HealthConfig::default();
     let mut cgroups = AppCgroups::new();
+    let mut session_cgroup: Option<String> = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--enforce" => enforcing = true,
@@ -101,6 +103,14 @@ fn main() {
                     Err(e) => die(&e.to_string()),
                 }
             }
+            "--session-cgroup" => {
+                let path = args.next().unwrap_or_else(|| die("--session-cgroup needs a path"));
+                let path = path.trim_start_matches('/').to_string();
+                if gated::ruleset::cgroup_level(&path) != Some(2) {
+                    die(&format!("--session-cgroup: not a user slice (user.slice/user-N.slice): {path}"));
+                }
+                session_cgroup = Some(path);
+            }
             "--remove-rules" => {
                 enforce::remove_all().unwrap_or_else(|e| die(&format!("can't remove Gate's rules: {e}")));
                 eprintln!("gated: removed Gate's nftables table, routing and tunnels");
@@ -121,8 +131,8 @@ fn main() {
         }
     }
 
-    if (fake_tunnels || !cgroups.is_empty()) && !enforcing {
-        die("--fake-tunnels and --app-cgroup need --enforce");
+    if (fake_tunnels || !cgroups.is_empty() || session_cgroup.is_some()) && !enforcing {
+        die("--fake-tunnels, --app-cgroup and --session-cgroup need --enforce");
     }
     let listener = bind(&path).unwrap_or_else(|e| die(&e));
     eprintln!(
@@ -141,7 +151,7 @@ fn main() {
         let mut nl = Netlink::open().unwrap_or_else(|e| die(&format!("can't enforce: {e} (gated needs CAP_NET_ADMIN)")));
         let slots = SlotTable::open(&state, &mut nl).unwrap_or_else(|e| die(&format!("can't enforce: {e} (gated needs CAP_NET_ADMIN)")));
         // Apps from the cgroup tree (4.4), plus any given with --app-cgroup.
-        let cgroups = Arc::new(AppSources { config: cgroups, tree: Some(std::sync::Mutex::new(Tree::kernel())) });
+        let cgroups = Arc::new(AppSources { config: cgroups, tree: Some(std::sync::Mutex::new(Tree::kernel())), session: session_cgroup.clone() });
         let stats = Arc::new(Stats::kernel());
         if !fake_tunnels {
             // Tunnels an earlier gated left (a crash): their routes start

@@ -272,6 +272,8 @@ The panel says which rule applied, e.g. "via group Browsers". Moving a single ap
 
 **Model impact:** `Snapshot` gains `systemDns` (`resolvedBypass`, `fixApplied`, `fixAvailable`).
 
+**Addendum to decisions 12 and 15 (6.1, 2026-11-26):** under Block the whole session is blocked except what's routed, so the desktop's own services in `session.slice` and `background.slice` (plasmashell, kwin, pipewire, portals, powerdevil, …) are watched and listed too, as background apps, and stay routable. The login session's scope (`session-N.scope`) and `systemd --user` itself aren't apps and can't be routed: under Block they're blocked.
+
 ---
 
 **Validated (2026-11-20):** `spikes/netroute/` exercised decisions 1–3 on the dev machine (15/15 passed): cgroup-based per-app routing, fail closed when a tunnel dies, and pinning of running connections on a route change. Implementation rules are in `spikes/netroute/FINDINGS.md`. The two issues it left open were decided as 9 (DNS) and 10 (LAN).
