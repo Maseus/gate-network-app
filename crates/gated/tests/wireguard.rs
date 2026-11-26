@@ -668,6 +668,48 @@ fn in_sandbox_gated() {
     wait_for("the first route up again", 10, || route_status(&socket, &id) == "up");
     wait_for("traffic through it again", 5, || http(SITE).as_deref() == Some("isp 10.9.0.2"));
 
+    // 1c. The local network (5.6, decision 10). The fake internet is also
+    //     the "router" here (192.0.2.1, on up0's network). Allow (the
+    //     default): the app reaches it directly, outside the tunnel, while
+    //     the internet still goes through the tunnel. Block: nothing, and no
+    //     multicast either.
+    let table = 0x4761_0000u32 | slots["slots"][format!("0/{id}")].as_u64().unwrap() as u32;
+    let entries = || ip(&format!("-4 route show table {table}"));
+    wait_for("the local network in the route's table", 5, || entries().contains("192.0.2.0/31 dev up0"));
+    assert!(entries().contains("169.254.0.0/16 dev up0"), "{}", entries());
+    assert!(!ip("-4 route show table main").contains("gate-"), "nothing of Gate's in the main table");
+    assert_eq!(http("192.0.2.1").as_deref(), Some("isp 192.0.2.0"), "Allow: the router, directly");
+    assert_eq!(http(SITE).as_deref(), Some("isp 10.9.0.2"), "the internet still through the tunnel");
+    let mdns = || -> u64 {
+        let watch = "table inet lanwatch {\n  counter mdns {}\n  chain post {\n    type filter hook postrouting priority 0; policy accept;\n    oifname \"up0\" ip daddr 224.0.0.251 udp dport 5353 counter name mdns\n  }\n}\n";
+        let path = dir.join("lanwatch.nft");
+        std::fs::write(&path, watch).unwrap();
+        let _ = Command::new("nft").args(["delete", "table", "inet", "lanwatch"]).output();
+        sh("nft", &format!("-f {}", path.display()));
+        let s = UdpSocket::bind("0.0.0.0:0").unwrap();
+        for _ in 0..3 {
+            let _ = s.send_to(b"mdns", "224.0.0.251:5353");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        let out = sh("nft", "list counter inet lanwatch mdns");
+        out.split("packets ").nth(1).and_then(|r| r.split_whitespace().next()).and_then(|n| n.parse().ok()).unwrap()
+    };
+    assert!(mdns() > 0, "Allow: multicast goes out the uplink");
+    ctl(&socket, &["send", &format!(r#"{{"cmd":"setLan","id":"{id}","lan":"block"}}"#)]);
+    wait_for("Block in the route's table", 5, || entries().contains("blackhole 192.0.2.0/31"));
+    assert_eq!(http("192.0.2.1"), None, "Block: the router is unreachable");
+    assert_eq!(http(SITE).as_deref(), Some("isp 10.9.0.2"), "the internet still through the tunnel");
+    assert_eq!(mdns(), 0, "Block: multicast is dropped too (routes can't stop it; nft does)");
+    // A new network (another Wi-Fi): its subnet shows up at once, and goes with it.
+    ip("addr add 198.18.50.1/24 dev up0");
+    wait_for("the new network blocked", 5, || entries().contains("blackhole 198.18.50.0/24"));
+    ctl(&socket, &["send", &format!(r#"{{"cmd":"setLan","id":"{id}","lan":"allow"}}"#)]);
+    wait_for("the new network allowed", 5, || entries().contains("198.18.50.0/24 dev up0"));
+    ip("addr del 198.18.50.1/24 dev up0");
+    wait_for("the old network gone", 5, || !entries().contains("198.18.50.0/24"));
+    assert_eq!(http("192.0.2.1").as_deref(), Some("isp 192.0.2.0"), "back to Allow");
+    let _ = Command::new("nft").args(["delete", "table", "inet", "lanwatch"]).output();
+
     // 2. The tunnel vanishes: blocked at once (never direct), then reconnected
     //    on its own with a new interface, and routing follows its new index.
     let old = nix::net::if_::if_nametoindex(iface.as_str()).unwrap();

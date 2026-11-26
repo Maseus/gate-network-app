@@ -361,6 +361,100 @@ fn parse_rule(m: &RuleMessage) -> Option<RuleEntry> {
     })
 }
 
+// ---- Local networks (5.6, decision 10) ---------------------------------------
+
+/// The narrowest a "local network" may be: an on-link route wider than
+/// this (a hotspot handing out `0.0.0.0/1`, say) would take a big part of
+/// the internet around the tunnel under Allow, so it's ignored.
+pub const LAN_MIN_V4: u8 = 8;
+pub const LAN_MIN_V6: u8 = 32;
+
+/// What finding local networks needs from one main-table route.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct MainRoute {
+    pub dst: Net,
+    pub oif: Option<u32>,
+    /// Through a router (`via`), not on-link.
+    pub gateway: bool,
+    pub unicast: bool,
+}
+
+/// The networks the machine is directly on (decision 10): main-table
+/// routes without a gateway, out of anything but loopback and Gate's own
+/// tunnels, no wider than the caps, not multicast or loopback ranges; plus
+/// IPv4 link-local on the uplink of the default route. One entry per
+/// network: if two interfaces claim it, the default route's uplink wins,
+/// then the lower index. `name` gives an interface's name by index.
+pub fn lan_nets(main: &[MainRoute], name: impl Fn(u32) -> Option<String>) -> Vec<LanNet> {
+    let uplink = main.iter().find(|r| r.dst.len == 0 && r.gateway && !r.dst.is_v6()).and_then(|r| r.oif);
+    let usable = |dev: &str| dev != "lo" && !dev.starts_with(crate::ruleset::IFACE_PREFIX);
+    let mut candidates: Vec<(bool, u32, Net, String)> = main
+        .iter()
+        .filter(|r| r.unicast && !r.gateway && r.dst.len > 0)
+        .filter(|r| match r.dst.addr {
+            IpAddr::V4(a) => r.dst.len >= LAN_MIN_V4 && !a.is_loopback() && !a.is_multicast(),
+            IpAddr::V6(a) => r.dst.len >= LAN_MIN_V6 && !a.is_loopback() && !a.is_multicast(),
+        })
+        .filter_map(|r| {
+            let oif = r.oif?;
+            let dev = name(oif).filter(|n| usable(n))?;
+            Some((Some(oif) != uplink, oif, r.dst, dev))
+        })
+        .collect();
+    candidates.sort();
+    let mut out: Vec<LanNet> = vec![];
+    for (_, _, net, dev) in candidates {
+        if !out.iter().any(|l| l.net == net) {
+            out.push(LanNet { net, dev });
+        }
+    }
+    let link_local = Net::new(IpAddr::V4(Ipv4Addr::new(169, 254, 0, 0)), 16).expect("valid");
+    let ll_dev = uplink.and_then(&name).filter(|n| usable(n)).or_else(|| out.iter().find(|l| !l.net.is_v6()).map(|l| l.dev.clone()));
+    if let Some(dev) = ll_dev.filter(|_| !out.iter().any(|l| l.net == link_local)) {
+        out.push(LanNet { net: link_local, dev });
+    }
+    out
+}
+
+/// The main table's routes, for [`lan_nets`].
+pub fn read_main(nl: &mut Netlink) -> io::Result<Vec<MainRoute>> {
+    const RT_TABLE_MAIN: u32 = 254;
+    let mut out = vec![];
+    for v6 in [false, true] {
+        let mut q = RouteMessage::default();
+        q.header.address_family = family(v6);
+        for m in nl.dump(RouteNetlinkMessage::GetRoute(q))? {
+            let RouteNetlinkMessage::NewRoute(m) = m else { continue };
+            let mut table = m.header.table as u32;
+            let (mut dst, mut oif, mut gateway) = (None, None, false);
+            for a in &m.attributes {
+                match a {
+                    RouteAttribute::Table(t) => table = *t,
+                    RouteAttribute::Destination(RouteAddress::Inet(a)) => dst = Some(IpAddr::V4(*a)),
+                    RouteAttribute::Destination(RouteAddress::Inet6(a)) => dst = Some(IpAddr::V6(*a)),
+                    RouteAttribute::Oif(i) => oif = Some(*i),
+                    RouteAttribute::Gateway(_) | RouteAttribute::Via(_) | RouteAttribute::MultiPath(_) => gateway = true,
+                    _ => {}
+                }
+            }
+            if table != RT_TABLE_MAIN || m.header.flags.contains(netlink_packet_route::route::RouteFlags::Cloned) {
+                continue;
+            }
+            let unspec = if v6 { IpAddr::V6(Ipv6Addr::UNSPECIFIED) } else { IpAddr::V4(Ipv4Addr::UNSPECIFIED) };
+            let Some(dst) = Net::new(dst.unwrap_or(unspec), m.header.destination_prefix_length) else { continue };
+            out.push(MainRoute { dst, oif, gateway, unicast: m.header.kind == RtType::Unicast });
+        }
+    }
+    Ok(out)
+}
+
+/// An interface's name by index, if it exists. (`if_indextoname` can
+/// report a deleted interface as an empty name, so the name must map back.)
+pub fn name_of(index: u32) -> Option<String> {
+    let n = nix::net::if_::if_indextoname(index).ok()?;
+    (nix::net::if_::if_nametoindex(n.as_c_str()).ok()? == index).then(|| n.to_string_lossy().into_owned())
+}
+
 /// Gate's current rules and routes, as the kernel has them.
 pub fn read(nl: &mut Netlink) -> io::Result<State> {
     let mut s = State::default();
@@ -419,6 +513,97 @@ mod tests {
 
     fn n(s: &str) -> Net {
         s.parse().unwrap()
+    }
+
+    fn main_route(dst: &str, oif: u32, gateway: bool) -> MainRoute {
+        MainRoute { dst: n(dst), oif: Some(oif), gateway, unicast: true }
+    }
+
+    fn names(i: u32) -> Option<String> {
+        Some(match i {
+            1 => "lo",
+            2 => "wlp1s0",
+            3 => "docker0",
+            4 => "gate-0001",
+            5 => "enp0s31f6",
+            _ => return None,
+        }.into())
+    }
+
+    fn locals(main: &[MainRoute]) -> Vec<(String, String)> {
+        lan_nets(main, names).into_iter().map(|l| (format!("{}/{}", l.net.addr, l.net.len), l.dev)).collect()
+    }
+
+    fn pairs(v: &[(&str, &str)]) -> Vec<(String, String)> {
+        v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+    }
+
+    #[test]
+    fn local_networks_on_the_dev_machine() {
+        // `ip route` / `ip -6 route` on the dev machine, plus a tunnel.
+        let main = [
+            main_route("0.0.0.0/0", 2, true),
+            main_route("192.168.32.0/24", 2, false),
+            main_route("fe80::/64", 2, false),
+            main_route("10.2.0.2/32", 4, false),
+        ];
+        assert_eq!(locals(&main), pairs(&[("192.168.32.0/24", "wlp1s0"), ("fe80::/64", "wlp1s0"), ("169.254.0.0/16", "wlp1s0")]));
+    }
+
+    #[test]
+    fn what_isnt_local() {
+        let main = [
+            main_route("0.0.0.0/0", 2, true),
+            main_route("192.168.32.0/24", 2, false),
+            main_route("10.8.0.0/16", 2, true),       // through a router
+            main_route("0.0.0.0/1", 2, false),        // too wide: would carry half the internet
+            main_route("2000::/3", 2, false),         // too wide
+            main_route("127.0.0.0/8", 1, false),      // loopback
+            main_route("224.0.0.0/4", 2, false),      // multicast (handled by nft, decision 10)
+            main_route("224.0.0.0/24", 2, false),     // multicast, narrow enough to pass the cap
+            main_route("127.0.0.0/8", 2, false),      // loopback range on a real interface
+            main_route("ff00::/8", 2, false),
+            main_route("10.9.0.0/24", 4, false),      // Gate's own tunnel
+            MainRoute { dst: n("192.0.2.0/24"), oif: Some(9), gateway: false, unicast: true }, // gone interface
+            MainRoute { dst: n("198.51.100.0/24"), oif: Some(2), gateway: false, unicast: false }, // not unicast
+            MainRoute { dst: n("203.0.113.0/24"), oif: None, gateway: false, unicast: true },
+        ];
+        assert_eq!(locals(&main), pairs(&[("192.168.32.0/24", "wlp1s0"), ("169.254.0.0/16", "wlp1s0")]));
+        let caps = [main_route("10.0.0.0/8", 2, false), main_route("2001:db8::/32", 2, false)];
+        assert_eq!(locals(&caps).len(), 3, "the caps themselves are allowed (plus link-local)");
+    }
+
+    #[test]
+    fn one_entry_per_network_the_uplink_first() {
+        let main = [
+            main_route("0.0.0.0/0", 5, true),
+            main_route("172.17.0.0/16", 3, false),
+            main_route("fe80::/64", 3, false),
+            main_route("fe80::/64", 5, false),
+            main_route("192.168.1.0/24", 5, false),
+        ];
+        assert_eq!(
+            locals(&main),
+            pairs(&[("192.168.1.0/24", "enp0s31f6"), ("fe80::/64", "enp0s31f6"), ("172.17.0.0/16", "docker0"), ("169.254.0.0/16", "enp0s31f6")])
+        );
+        // No default route: link-local on the first LAN's interface; none at all without one.
+        assert_eq!(locals(&[main_route("192.168.1.0/24", 5, false)]), pairs(&[("192.168.1.0/24", "enp0s31f6"), ("169.254.0.0/16", "enp0s31f6")]));
+        assert!(locals(&[]).is_empty());
+        // Link-local already on-link: once.
+        let ll = [main_route("169.254.0.0/16", 2, false)];
+        assert_eq!(locals(&ll), pairs(&[("169.254.0.0/16", "wlp1s0")]));
+    }
+
+    #[test]
+    fn local_networks_in_every_table() {
+        let tables = [TableSpec { slot: Slot(1), tunnel: None, lan: LanMode::Allow }, TableSpec { slot: Slot(2), tunnel: None, lan: LanMode::Block }];
+        let l = lan_nets(&[main_route("0.0.0.0/0", 2, true), main_route("192.168.32.0/24", 2, false)], names);
+        let s = desired(&tables, &l, |n| (n == "wlp1s0").then_some(2));
+        let entry = |slot: u16, dst: &str| s.routes.iter().find(|r| r.table == Slot(slot).mark() && r.dst == n(dst)).map(|r| r.kind);
+        assert_eq!(entry(1, "192.168.32.0/24"), Some(Kind::Dev(2)), "Allow: straight to the LAN");
+        assert_eq!(entry(2, "192.168.32.0/24"), Some(Kind::Blackhole), "Block: dropped");
+        assert_eq!(entry(1, "169.254.0.0/16"), Some(Kind::Dev(2)));
+        assert_eq!(entry(2, "169.254.0.0/16"), Some(Kind::Blackhole));
     }
 
     #[test]

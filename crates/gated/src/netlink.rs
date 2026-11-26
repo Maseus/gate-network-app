@@ -78,12 +78,19 @@ impl Netlink {
     }
 
     /// Calls `f` on a thread of its own whenever a network interface
-    /// appears, goes, or changes state (rtnetlink's link group), so routing
-    /// can follow at once: a re-created tunnel has a new index.
-    pub fn watch_links(f: impl Fn() + Send + 'static) -> io::Result<()> {
-        const RTMGRP_LINK: u32 = 1;
+    /// appears, goes or changes state, an address comes or goes, or a route
+    /// changes (rtnetlink's link, address and route groups), so routing can
+    /// follow at once: a re-created tunnel has a new index (5.2), and a new
+    /// Wi-Fi network brings new local networks (5.6).
+    pub fn watch_network(f: impl Fn() + Send + 'static) -> io::Result<()> {
+        const RTMGRP_LINK: u32 = 0x1;
+        const RTMGRP_IPV4_IFADDR: u32 = 0x10;
+        const RTMGRP_IPV4_ROUTE: u32 = 0x40;
+        const RTMGRP_IPV6_IFADDR: u32 = 0x100;
+        const RTMGRP_IPV6_ROUTE: u32 = 0x400;
+        let groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_IFADDR | RTMGRP_IPV6_ROUTE;
         let mut sock = Socket::new(NETLINK_ROUTE)?;
-        sock.bind(&SocketAddr::new(0, RTMGRP_LINK))?;
+        sock.bind(&SocketAddr::new(0, groups))?;
         std::thread::spawn(move || {
             let mut buf = vec![0; 64 * 1024];
             loop {

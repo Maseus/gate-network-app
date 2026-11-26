@@ -233,10 +233,7 @@ fn overlap(old: &State, new: &State, exists: impl Fn(u32) -> bool) -> State {
 /// A name that maps back to the same index: for a deleted interface,
 /// `if_indextoname` can succeed with an empty name (seen in 5.5's test).
 fn index_exists(index: u32) -> bool {
-    nix::net::if_::if_indextoname(index)
-        .ok()
-        .and_then(|n| nix::net::if_::if_nametoindex(n.as_c_str()).ok())
-        == Some(index)
+    routing::name_of(index).is_some()
 }
 
 /// App id → cgroups, given on the command line (`--app-cgroup`, dev and
@@ -375,8 +372,10 @@ impl Enforcer {
         let routes_only = Rules { routes: rules.routes.clone(), apps: vec![] };
         let structure = ruleset::ruleset(&routes_only).map_err(io::Error::other)?;
         let elements = ruleset::elements(&rules).map_err(io::Error::other)?;
-        // Local networks arrive with 5.6.
-        let want = routing::desired(&tables, &[], routing::iface_up);
+        // The networks the machine is on now (5.6, decision 10); the
+        // watcher wakes this on every address and route change.
+        let lan = routing::lan_nets(&routing::read_main(&mut self.nl)?, routing::name_of);
+        let want = routing::desired(&tables, &lan, routing::iface_up);
         let structure_changed = self.structure.as_deref() != Some(structure.as_str());
         let elements_changed = self.elements.as_deref() != Some(elements.as_str());
         let routing_changed = self.routing.as_ref() != Some(&want);

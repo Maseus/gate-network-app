@@ -166,12 +166,13 @@ fn main() {
         })
         .unwrap_or_else(|e| die(&format!("can't watch the cgroup tree: {e}")));
         // A tunnel coming, going or being re-created (new index) needs its
-        // routes at once; the blackhole covers the moment in between.
+        // routes at once, and so does a new network (local networks, 5.6);
+        // the blackhole covers the moment in between.
         let w = wake.clone();
-        gated::netlink::Netlink::watch_links(move || {
+        gated::netlink::Netlink::watch_network(move || {
             let _ = w.try_send(());
         })
-        .unwrap_or_else(|e| die(&format!("can't watch network interfaces: {e}")));
+        .unwrap_or_else(|e| die(&format!("can't watch the network: {e}")));
     }
     let state_for_users = state.clone();
     let server = Server::new(move |uid| {
