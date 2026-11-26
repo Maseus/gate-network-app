@@ -210,7 +210,7 @@ function RouteSection({ snap, routeId, call }: { snap: Snapshot; routeId: string
       : `${fbTarget.name} is down too, so apps would be blocked right now.`;
   const stats = [
     ['Server', r.server],
-    ['Latency', isUp ? `${r.latency} ms` : '—'],
+    ['Latency', isUp && r.type !== 'direct' ? `${r.latency} ms` : '—'],
     ['Throughput', isUp && snap.on ? fmtRate(rate) : '—'],
     ['Data today', fmtBytes(snap.today[r.id] || 0)],
   ];

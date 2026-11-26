@@ -72,7 +72,7 @@ Goal: decision 2 completely: crash, boot, pause.
 
 ## Phase 7 — more route types
 
-- [ ] **7.1 Direct route,** real (marks to the main table, still counted). *Verify:* integration test.
+- [x] **7.1 Direct route,** real (marks to the main table, still counted). *Verify:* integration test. Already so since phase 3 (every route gets its tx/rx counters; Direct has no table or rule, so its mark falls through to the main table); now checked end to end through real gated (`tests/wireguard.rs`, 2026-11-26): the app on a Direct route goes out the uplink, no ip rule for its mark, its traffic counted in "data today", system DNS (nothing rewritten), the local network reachable, and back through the tunnel when moved. Both guards broken on purpose (Direct given a table; Direct not counted) were caught. The card and panel no longer show a latency for Direct (there's no tunnel to measure; it was a placeholder 1 ms).
 - [ ] **7.2 OpenVPN.** Run `openvpn` with `route-nopull`, read pushed DNS and state from its management interface, auth errors vs network errors (decision 3). *Verify:* manual with a real profile.
 - [x] ◆ **7.3 Decide: Tor mechanism.** Decided (#13): transparent proxy to gated's own instance of system tor.
 - [ ] **7.4 Tor.** Per 7.3. *Verify:* check.torproject.org from a routed app; nothing else affected.

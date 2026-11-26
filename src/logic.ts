@@ -112,7 +112,8 @@ export function statusOf(r: Route, on: boolean): { label: string; tone: Tone; pu
 export function metaOf(r: Route, now: number): string {
   switch (r.status) {
     case 'up':
-      return r.settling ? `switching back in ${fmtIn(settleLeft(r, now))}` : `${r.server} · ${r.latency} ms`;
+      // A Direct route has no tunnel, so no latency of its own to show (7.1).
+      return r.settling ? `switching back in ${fmtIn(settleLeft(r, now))}` : r.type === 'direct' ? r.server : `${r.server} · ${r.latency} ms`;
     case 'connecting':
       return r.connectingFor ? `Connecting for ${r.connectingFor}…` : `Connecting to ${r.server}…`;
     case 'failed': {

@@ -360,6 +360,7 @@ impl TunnelDriver {
 impl Driver for TunnelDriver {
     fn connect(&self, route: &Route) -> Result<Connected, (ErrorKind, String)> {
         match route.kind {
+            // No tunnel: nothing to bring up or measure (the UI shows no latency for Direct).
             RouteType::Direct => Ok(Connected { latency: 1, dns: None }),
             RouteType::Wg | RouteType::Proton => self.connect_wg(route),
             RouteType::Ovpn => Err((ErrorKind::Config, "OpenVPN routes aren't supported yet".into())),

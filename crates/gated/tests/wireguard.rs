@@ -830,6 +830,36 @@ fn in_sandbox_gated() {
     assert_eq!(http(SITE).as_deref(), Some("isp 10.9.0.2"), "locked and on: on its route (the lock only matters while paused)");
     ctl(&socket, &["send", r#"{"cmd":"setLocked","appId":"a1","locked":false}"#]);
 
+    // 1e. A Direct route (7.1): the app's traffic goes out the normal way
+    //     (main table: no table or rule of its own), counted like any route's,
+    //     with system DNS (nothing rewritten) and the local network always
+    //     reachable (decision 10).
+    let reply = ctl(&socket, &["send", r#"{"cmd":"addRoute","kind":"direct","name":"Direct"}"#]);
+    let reply: serde_json::Value = serde_json::from_str(reply.trim().strip_prefix("ok ").expect("ok")).unwrap();
+    let direct = reply["value"].as_str().unwrap().to_string();
+    ctl(&socket, &["send", &format!(r#"{{"cmd":"setConnectMode","id":"{direct}","mode":"always"}}"#)]);
+    ctl(&socket, &["send", &format!(r#"{{"cmd":"moveApp","appId":"a1","routeId":"{direct}"}}"#)]);
+    wait_for("the Direct route up", 10, || route_status(&socket, &direct) == "up");
+    wait_for("the app out directly", 5, || http(SITE).as_deref() == Some("isp 192.0.2.0"));
+    let slots: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("state/slots.json")).unwrap()).unwrap();
+    let direct_mark = 0x4761_0000u32 | slots["slots"][format!("0/{direct}")].as_u64().unwrap() as u32;
+    assert!(!ip("rule").contains(&format!("{direct_mark:#x}")), "no ip rule for the Direct route: its traffic takes the main table");
+    let today = |rid: &str| -> f64 {
+        let v: serde_json::Value = serde_json::from_str(&ctl(&socket, &["json"])).unwrap();
+        v["today"][rid].as_f64().unwrap_or(0.0)
+    };
+    let before = today(&direct);
+    for _ in 0..20 {
+        let _ = http(SITE);
+    }
+    wait_for("the Direct route's traffic counted", 5, || today(&direct) > before);
+    assert!(lookup("192.0.2.1", false).is_some(), "system DNS: answered by the server asked");
+    assert_eq!(http("192.0.2.1").as_deref(), Some("isp 192.0.2.0"), "the local network is always reachable on Direct");
+    // Back to the tunnel.
+    ctl(&socket, &["send", &format!(r#"{{"cmd":"moveApp","appId":"a1","routeId":"{id}"}}"#)]);
+    wait_for("back through the tunnel", 5, || http(SITE).as_deref() == Some("isp 10.9.0.2"));
+    ctl(&socket, &["send", &format!(r#"{{"cmd":"deleteRoute","id":"{direct}"}}"#)]);
+
     // 2. The tunnel vanishes: blocked at once (never direct), then reconnected
     //    on its own with a new interface, and routing follows its new index.
     let old = nix::net::if_::if_nametoindex(iface.as_str()).unwrap();
