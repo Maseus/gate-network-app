@@ -57,6 +57,22 @@ route() { snap | python3 -I -c 'import json,sys; r=next(r for r in json.load(sys
 wait_until() { local n=$1; shift; for _ in $(seq "$n"); do "$@" && return 0; sleep 0.5; done; return 1; }
 route_is() { [[ $(route status) == "$1" ]]; }
 firefox_cgroups() { find "$APPS" -maxdepth 1 -type d \( -name 'app-firefox*' -o -name 'app-flatpak-org.mozilla.firefox*' \) -printf '%P\n' 2>/dev/null | sort; }
+# What leaked, grouped: interface, packet mark, connection mark, protocol, port.
+leaks() { nft -j list set inet gate_leakwatch leaks 2>/dev/null | python3 -I -c '
+import json, sys
+def mark(m):
+    if m == 0: return "unmarked"
+    if m == 0x4761ffff: return "blocked"
+    if m == 0x47620000: return "tunnel-own"
+    if m >> 16 == 0x4761: return "route-%04x" % (m & 0xffff)
+    return hex(m)
+rows = []
+for o in json.load(sys.stdin)["nftables"]:
+    for e in o.get("set", {}).get("elem", []):
+        iface, m, ct, proto, port = e["elem"]["val"]["concat"]
+        rows.append((e["elem"]["counter"]["packets"], iface, mark(m), mark(ct), proto, port))
+for n, iface, m, ct, proto, port in sorted(rows, reverse=True)[:15]:
+    print("    %6d packets  out %-8s  mark %-11s  connection %-11s  %s %s" % (n, iface, m, ct, proto, port))'; }
 counter() { nft -j list counter inet gate_leakwatch "$1" 2>/dev/null | python3 -I -c 'import json,sys; c=[o["counter"] for o in json.load(sys.stdin)["nftables"] if "counter" in o][0]; print(c["packets"], c["bytes"])'; }
 
 say "Setting up"
@@ -107,6 +123,14 @@ LABEL=101
   echo "  counter via_tunnel {}"
   echo "  counter leaked {}"
   echo "  counter dns_local {}"
+  # Each leaked packet by (interface, its mark, its connection's mark,
+  # protocol, port), to tell what it was.
+  echo "  set leaks {"
+  echo "    type iface_index . mark . mark . inet_proto . inet_service"
+  echo "    size 65535"
+  echo "    flags dynamic"
+  echo "    counter"
+  echo "  }"
   echo "  chain tag {"
   echo "    type filter hook output priority 300; policy accept;"
   for cg in $CGS; do
@@ -117,7 +141,7 @@ LABEL=101
   echo "    type filter hook postrouting priority 300; policy accept;"
   echo "    ct label $LABEL oifname \"$IFACE\" counter name via_tunnel"
   echo "    ct label $LABEL oifname \"lo\" th dport 53 counter name dns_local"
-  echo "    ct label $LABEL oifname != { \"lo\", \"$IFACE\" } counter name leaked"
+  echo "    ct label $LABEL oifname != { \"lo\", \"$IFACE\" } add @leaks { meta oif . meta mark . ct mark . meta l4proto . th dport } counter name leaked"
   echo "  }"
   echo "}"
 } > "$TMP/leakwatch.nft"
@@ -155,7 +179,7 @@ if wait_until 30 route_is failed; then info "route: down ($(route error))"; fi
 if wait_until 60 route_is up; then info "route: back up on a new $IFACE"; else info "route: still $(route status)"; fi
 pause "Press Enter when you've watched the download (stalled, then maybe resumed)."
 after_l=$(counter leaked | cut -d' ' -f1)
-(( after_l == before_l )) && ok "nothing leaked while the tunnel was cut" || bad "$((after_l - before_l)) packets leaked while the tunnel was cut"
+(( after_l == before_l )) && ok "nothing leaked while the tunnel was cut" || { bad "$((after_l - before_l)) packets leaked while the tunnel was cut:"; leaks; }
 
 say "Check 7: the report"
 [[ $(firefox_cgroups) == "$CGS" ]] || info "NOTE: Firefox's cgroups changed while this ran (restarted?); packets from the new one weren't counted"
@@ -163,7 +187,7 @@ read -r tp tb < <(counter via_tunnel)
 read -r lp lb < <(counter leaked)
 read -r dp db < <(counter dns_local)
 (( tp > 0 )) && ok "through the tunnel: $tp packets ($tb bytes)" || bad "nothing went through the tunnel: was Firefox used?"
-(( lp == 0 )) && ok "leaked: 0 packets" || bad "leaked: $lp packets ($lb bytes) left Firefox other than through the tunnel"
+(( lp == 0 )) && ok "leaked: 0 packets" || { bad "leaked: $lp packets ($lb bytes) left Firefox other than through the tunnel:"; leaks; }
 (( dp == 0 )) && ok "DNS to the local resolver: 0" || bad "DNS to the local resolver: $dp packets (lookups went around the tunnel)"
 info "Now fill in the Results table in docs/leak-checklist.md with what the sites showed."
 [[ $fail -eq 0 ]]
