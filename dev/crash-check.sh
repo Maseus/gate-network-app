@@ -66,7 +66,29 @@ rx() { "$GATED" --wg-show "$IFACE" 2>/dev/null | python3 -I -c '
 import re, sys
 m = re.search(r"transfer: ([\d.]+) (B|KiB|MiB) received", sys.stdin.read())
 print(int(float(m[1]) * {"B": 1, "KiB": 1024, "MiB": 1 << 20}[m[2]]) if m else 0)'; }
-through_tunnel() { local b; b=$(rx); wait_until 10 app_reaches && (( $(rx) > b + 1000 )); }
+# Whether the test app gets through the tunnel; up to three tries (5 s
+# each), with a dot per try, and why not if it doesn't.
+through_tunnel() {
+  local b i err code
+  b=$(rx)
+  for i in 1 2 3; do
+    printf '  .'
+    if app_reaches; then
+      printf '\n'
+      (( $(rx) > b + 1000 )) && return 0
+      info "  it got out, but the tunnel received only $(( $(rx) - b )) bytes meanwhile"
+      return 1
+    fi
+  done
+  printf '\n'
+  err=$(in_app curl -sS -m 5 -o /dev/null "$SITE" 2>&1); code=$?
+  info "  curl from the test app: exit $code: $err"
+  info "  a lookup from the test app: $(in_app getent ahostsv4 example.com 2>&1 | head -1 || true)"
+  info "  a direct-to-IP request: $(in_app curl -s -m 5 -o /dev/null -w '%{http_code}' http://93.184.215.14/ 2>&1)"
+  info "  route: $(route status) $(route error) | $("$GATED" --wg-show "$IFACE" 2>/dev/null | grep -E 'handshake|transfer' | tr -s ' ' | tr '\n' ';')"
+  info "  where gated sends it: $(as_user "$GATECTL" json | python3 -I -c 'import json,sys; s=json.load(sys.stdin); print(s["effective"].get("a1"))')"
+  return 1
+}
 leaked() { nft list counter inet gate_crashwatch leaked | sed -n 's/.*packets \([0-9]*\).*/\1/p'; }
 start_gated() {
   printf '  \033[2m$ %s\033[0m\n' "$GATED --enforce --app-cgroup cli:curl=$CG --state-dir $TMP/state &"
