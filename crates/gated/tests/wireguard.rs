@@ -540,21 +540,25 @@ fn in_sandbox_gated() {
     // A leftover from "an earlier gated": removed at start.
     ip("link add gate-0f00 type wireguard");
 
-    let gated = Command::new(env!("CARGO_BIN_EXE_gated"))
-        .args(["--enforce", "--down-after", "2", "--app-cgroup", &format!("cli:curl={}", own_cgroup().expect("an app cgroup"))])
-        // The session the unrouted policy blocks: ours (gated sees us as uid 0 here).
-        .args(["--session-cgroup", &own_cgroup().unwrap().splitn(3, '/').take(2).collect::<Vec<_>>().join("/")])
-        .arg("--state-dir")
-        .arg(dir.join("state"))
-        .arg("--socket")
-        .arg(&socket)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(std::fs::File::create(dir.join("gated.log")).unwrap())
-        .spawn()
-        .unwrap();
-    // A failed check mustn't leave gated running (it would hold the sandbox open).
-    let mut gated = Server { child: gated };
+    let start_gated = || {
+        let log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("gated.log")).unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_gated"))
+            .args(["--enforce", "--down-after", "2", "--app-cgroup", &format!("cli:curl={}", own_cgroup().expect("an app cgroup"))])
+            // The session the unrouted policy blocks: ours (gated sees us as uid 0 here).
+            .args(["--session-cgroup", &own_cgroup().unwrap().splitn(3, '/').take(2).collect::<Vec<_>>().join("/")])
+            .arg("--state-dir")
+            .arg(dir.join("state"))
+            .arg("--socket")
+            .arg(&socket)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        // A failed check mustn't leave gated running (it would hold the sandbox open).
+        Server { child }
+    };
+    let mut gated = start_gated();
     let log = || std::fs::read_to_string(dir.join("gated.log")).unwrap_or_default();
     wait_for("gated's socket", 5, || socket.exists());
     assert_eq!(http(SITE), None, "unrouted under Block: blocked");
@@ -879,6 +883,43 @@ fn in_sandbox_gated() {
     // 4. Connect again; then --remove-rules takes the tunnel away too.
     ctl(&socket, &["send", &format!(r#"{{"cmd":"connect","id":"{id}"}}"#)]);
     wait_for("the route up again", 10, || route_status(&socket, &id) == "up");
+
+    // 5. Crash safety (6.4, decision 2): gated is killed outright. What it
+    //    put in the kernel stays: the routed app keeps its tunnel (a kernel
+    //    object) and never goes direct; the unrouted session stays blocked;
+    //    nothing is removed. A restart reconciles: the same rules (no
+    //    duplicates), a fresh tunnel, the app through it again.
+    wait_for("traffic through the tunnel", 10, || http(SITE).as_deref() == Some("isp 10.9.0.2"));
+    let rules_before = ip("rule");
+    let table_before = sh("nft", "list table inet gate");
+    let tunnel_before = nix::net::if_::if_nametoindex(iface.as_str()).unwrap();
+    let _ = gated.child.kill(); // SIGKILL: no cleanup of any kind
+    let _ = gated.child.wait();
+    assert!(socket.exists(), "a killed gated leaves its socket file behind");
+    assert_eq!(ip("rule"), rules_before, "the rules stay");
+    assert_eq!(sh("nft", "list table inet gate").lines().count(), table_before.lines().count(), "the nft table stays");
+    for _ in 0..3 {
+        let a = http(SITE);
+        assert_ne!(a.as_deref(), Some("isp 192.0.2.0"), "gated dead: never direct");
+        assert_eq!(a.as_deref(), Some("isp 10.9.0.2"), "the tunnel is the kernel's: it still carries the app");
+    }
+    let (leaked, _, dns) = new_scope("dead");
+    assert_eq!((leaked, dns.as_str()), (0, "dns:none"), "gated dead: a new scope is still blocked (the catch-all is in the kernel)");
+    // Restart, same state.
+    // The new gated replaces the stale socket file itself.
+    gated = start_gated();
+    wait_for("gated answering again", 5, || {
+        Command::new(env!("CARGO_BIN_EXE_gatectl")).arg("status").env("GATE_SOCKET", &socket).output().is_ok_and(|o| o.status.success())
+    });
+    wait_for("the route up after the restart", 15, || {
+        let a = http(SITE);
+        assert_ne!(a.as_deref(), Some("isp 192.0.2.0"), "restarting: never direct");
+        route_status(&socket, &id) == "up"
+    });
+    wait_for("through a fresh tunnel", 10, || http(SITE).as_deref() == Some("isp 10.9.0.2"));
+    assert_ne!(nix::net::if_::if_nametoindex(iface.as_str()).unwrap(), tunnel_before, "the leftover tunnel was replaced");
+    assert_eq!(ip("rule"), rules_before, "the same rules: reconciled, nothing doubled");
+    assert!(log().contains("removed leftover tunnels"), "{}", log());
     let _ = gated.child.kill();
     let _ = gated.child.wait();
     let out = Command::new(env!("CARGO_BIN_EXE_gated")).arg("--remove-rules").output().unwrap();
