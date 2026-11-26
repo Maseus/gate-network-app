@@ -47,9 +47,12 @@ pub const MARK_MASK: u32 = 0xffff_0000;
 pub const BLOCK_SLOT: u16 = 0xffff;
 /// The mark on Gate's tunnels' own encrypted packets (WireGuard's socket
 /// `fwmark`, 5.2). `mark_out` leaves it alone and no `ip rule` matches it,
-/// so they always leave through the main table, whichever cgroup the
-/// tunnel's kernel socket was created from. Outside `MARK_BASE`'s range,
-/// so the stale-mark drop ignores it.
+/// so they always leave through the main table. Without it they'd be
+/// re-marked into the tunnel they came out of: WireGuard encrypts each
+/// packet in place, so the encrypted packet still points at the *app's*
+/// socket, and `socket cgroupv2` finds the app's cgroup (seen on the dev
+/// machine with Firefox, 5.4). Outside `MARK_BASE`'s range, so the
+/// stale-mark drop ignores it.
 pub const TUNNEL_MARK: u32 = 0x4762_0000;
 
 /// Every tunnel interface gated creates is named `gate-…` (roadmap 5.2).

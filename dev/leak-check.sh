@@ -117,12 +117,18 @@ FF=$(ffid)
 # packets by where they really leave: through the tunnel, out any other
 # interface (leaked), or DNS to the local resolver (a lookup that went
 # around the tunnel; resolved would forward it the normal way).
+# WireGuard encrypts a packet in place, so the encrypted packet still points
+# at Firefox's socket: it gets the label too. Those carry the tunnel's own
+# mark and go to the server's UDP port, the way they should, so they're
+# counted apart, as "encrypted" (the third run found that).
 LABEL=101
+TUNNEL_MARK=0x47620000  # ruleset::TUNNEL_MARK
 {
   echo "table inet gate_leakwatch {"
   echo "  counter via_tunnel {}"
   echo "  counter leaked {}"
   echo "  counter dns_local {}"
+  echo "  counter encrypted {}"
   # Each leaked packet by (interface, its mark, its connection's mark,
   # protocol, port), to tell what it was.
   echo "  set leaks {"
@@ -139,6 +145,7 @@ LABEL=101
   echo "  }"
   echo "  chain count {"
   echo "    type filter hook postrouting priority 300; policy accept;"
+  echo "    ct label $LABEL meta mark $TUNNEL_MARK counter name encrypted return"
   echo "    ct label $LABEL oifname \"$IFACE\" counter name via_tunnel"
   echo "    ct label $LABEL oifname \"lo\" th dport 53 counter name dns_local"
   echo "    ct label $LABEL oifname != { \"lo\", \"$IFACE\" } add @leaks { meta oif . meta mark . ct mark . meta l4proto . th dport } counter name leaked"
@@ -186,6 +193,8 @@ say "Check 7: the report"
 read -r tp tb < <(counter via_tunnel)
 read -r lp lb < <(counter leaked)
 read -r dp db < <(counter dns_local)
+read -r ep eb < <(counter encrypted)
+info "encrypted tunnel packets to the server: $ep ($eb bytes); fine, that's the tunnel itself"
 (( tp > 0 )) && ok "through the tunnel: $tp packets ($tb bytes)" || bad "nothing went through the tunnel: was Firefox used?"
 (( lp == 0 )) && ok "leaked: 0 packets" || { bad "leaked: $lp packets ($lb bytes) left Firefox other than through the tunnel:"; leaks; }
 (( dp == 0 )) && ok "DNS to the local resolver: 0" || bad "DNS to the local resolver: $dp packets (lookups went around the tunnel)"

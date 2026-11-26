@@ -12,8 +12,9 @@
 //! gets `default dev gate-<slot>` from [`crate::routing`] once the
 //! interface is up, and the blackhole covers every moment it isn't. The
 //! tunnel's own encrypted packets carry [`TUNNEL_MARK`] (the socket's
-//! `fwmark`), so they leave through the main table even though their
-//! kernel socket belongs to whatever cgroup gated runs in.
+//! `fwmark`), so they leave through the main table even though they still
+//! point at the app's socket, and so look like the app's traffic, to the
+//! cgroup match.
 //!
 //! Disconnecting deletes the interface; the kernel drops its routes and the
 //! table's blackhole is what's left. An interface that vanishes (deleted
