@@ -86,6 +86,22 @@ say "1. The blocked test app tries"
 attempt
 if ! wait_until 10 test -n "$(tried)"; then
   bad "no \"tried\" time after an attempt"
+  info "what gated has for the test app:"
+  as_user "$GATECTL" json | python3 -I -c '
+import json, sys
+s = json.load(sys.stdin)
+a = next((a for a in s["apps"] if a["appId"] == "cli:curl"), None)
+print("    app:", None if a is None else {k: a[k] for k in ("id", "running", "routeId", "triedAt")})
+print("    policy:", s["policy"], "| on:", s["on"])
+if a: print("    where it goes:", s["effective"].get(a["id"]))'
+  info "its cgroup in the kernel's app map (0x4761ffff = blocked):"
+  nft list map inet gate app_l5 2>&1 | grep -o "\"[^\"]*$SCOPE[^\"]*\" : 0x[0-9a-f]*" | sed 's/^/    /' || info "    (not in the map)"
+  info "the attempts set:"
+  nft list set inet gate tried_l5 2>&1 | grep -E "elements|counter packets|typeof" | sed 's/^/    /'
+  info "the kernel's blocked counter: $(nft list counter inet gate blocked 2>&1 | grep -o 'packets [0-9]*')"
+  attempt
+  info "after one more attempt: $(nft list counter inet gate blocked 2>&1 | grep -o 'packets [0-9]*')"
+  info "gated's log:"
   grep -v 'connected (gatectl)\|disconnected$\| started (\| stopped (' "$TMP/gated.log" | tail -5 | sed 's/^/    /'
   exit 1
 fi
