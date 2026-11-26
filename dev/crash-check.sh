@@ -84,7 +84,7 @@ through_tunnel() {
   err=$(in_app curl -sS -m 5 -o /dev/null "$SITE" 2>&1); code=$?
   info "  curl from the test app: exit $code: $err"
   info "  a lookup from the test app: $(in_app getent ahostsv4 example.com 2>&1 | head -1 || true)"
-  info "  a direct-to-IP request: $(in_app curl -s -m 5 -o /dev/null -w '%{http_code}' http://93.184.215.14/ 2>&1)"
+  info "  a direct-to-IP request: $(in_app curl -s -m 5 -o /dev/null -w '%{http_code}' http://1.1.1.1/ 2>&1)"
   info "  route: $(route status) $(route error) | $("$GATED" --wg-show "$IFACE" 2>/dev/null | grep -E 'handshake|transfer' | tr -s ' ' | tr '\n' ';')"
   info "  where gated sends it: $(as_user "$GATECTL" json | python3 -I -c 'import json,sys; s=json.load(sys.stdin); print(s["effective"].get("a1"))')"
   return 1
