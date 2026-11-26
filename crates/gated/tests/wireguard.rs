@@ -700,6 +700,14 @@ fn in_sandbox_gated() {
     assert_eq!(http("192.0.2.1"), None, "Block: the router is unreachable");
     assert_eq!(http(SITE).as_deref(), Some("isp 10.9.0.2"), "the internet still through the tunnel");
     assert_eq!(mdns(), 0, "Block: multicast is dropped too (routes can't stop it; nft does)");
+    // Lookups still work under Block, also to a DNS server on the local
+    // network (most routers are): they go to the route's DNS server
+    // through the tunnel, whatever the Local network setting (decision 9).
+    // (The dev machine's check found these dropped: the mark re-routes them
+    // into the LAN blackhole before the DNS redirect can rewrite them.)
+    for tcp in [false, true] {
+        assert!(lookup("192.0.2.1", tcp).is_some(), "Block: a lookup to the router (tcp: {tcp}) still works, through the tunnel");
+    }
     // A new network (another Wi-Fi): its subnet shows up at once, and goes with it.
     ip("addr add 198.18.50.1/24 dev up0");
     wait_for("the new network blocked", 5, || entries().contains("blackhole 198.18.50.0/24"));

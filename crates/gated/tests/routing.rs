@@ -144,7 +144,7 @@ fn in_sandbox() {
     must("link set gate-t1 up");
     let want = desired(&specs(LanMode::Allow), &lan, iface_up);
     let ops = reconcile(&mut nl, &want).unwrap();
-    assert_eq!(ops.len(), 1, "{ops:?}");
+    assert_eq!(ops.len(), 2, "its default route, in the route's table and its DNS table: {ops:?}");
     assert_eq!(route_get("1.1.1.1", Some(m1)).as_deref(), Some("gate-t1"));
 
     // ---- Local network: Allow → Block, in place -----------------------------
@@ -153,6 +153,14 @@ fn in_sandbox() {
     assert_eq!(ops.len(), 3, "one replacement per LAN entry: {ops:?}");
     assert_eq!(route_get("192.168.50.7", Some(m1)), None, "LAN Block: blackholed");
     assert_eq!(route_get("1.1.1.1", Some(m1)).as_deref(), Some("gate-t1"), "the tunnel is unaffected");
+    // DNS to a server on the LAN (the router) still routes into the tunnel
+    // under Block, so the DNS redirect gets to rewrite it (5.6).
+    for proto in ["udp", "tcp"] {
+        let got = must(&format!("route get 192.168.50.1 mark {m1:#x} ipproto {proto} dport 53"));
+        assert!(got.contains("dev gate-t1"), "a {proto} lookup to the router under Block: {got}");
+        let other = Command::new("ip").args(["route", "get", "192.168.50.1", "mark", &format!("{m1:#x}"), "ipproto", proto, "dport", "80"]).output().unwrap();
+        assert!(!other.status.success() || !String::from_utf8_lossy(&other.stdout).contains("dev"), "other ports stay blackholed");
+    }
 
     // ---- Teardown leaves other software's routing as it was -----------------
     reconcile(&mut nl, &State::default()).unwrap();

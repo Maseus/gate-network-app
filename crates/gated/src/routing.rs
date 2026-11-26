@@ -11,6 +11,12 @@
 //!   Allow, `blackhole <subnet>` for Block. Being more specific than
 //!   `default`, they win.
 //!
+//! Each route also has a DNS table ([`dns_table_of`]): just its blackholes
+//! and `default dev <tunnel>`, reached by rules for UDP and TCP to port 53
+//! at [`DNS_RULE_PRIORITY`], so a lookup is routed into the tunnel even
+//! when it's addressed to a blackholed local network, until the DNS
+//! redirect rewrites it (5.6).
+//!
 //! The Direct route has no table: its marked traffic falls through to the
 //! main table (7.1). Tor has no tunnel interface, so its table only blackholes
 //! (its traffic is redirected to tor in nftables, decision 13).
@@ -58,8 +64,26 @@ pub fn table_of(slot: Slot) -> u32 {
     slot.mark()
 }
 
+/// The high half of a route's DNS table number (see [`dns_table_of`]).
+pub const DNS_TABLE_BASE: u32 = 0x4763_0000;
+/// Ahead of the route's own rule.
+pub const DNS_RULE_PRIORITY: u32 = RULE_PRIORITY - 1;
+
+/// A route's DNS table: where its port-53 packets are routed (5.6). Only
+/// the tunnel and the blackhole, no local-network entries: the mark
+/// re-routes a lookup *before* the DNS redirect rewrites its address
+/// (mangle runs before nat), so under Local network Block a lookup to a
+/// DNS server on the LAN (most routers) hit the LAN blackhole and died
+/// (found on the dev machine). Here it routes into the tunnel, and so does
+/// the rewritten lookup. A port-53 packet that isn't rewritten (no server,
+/// the other IP family) is dropped by the ruleset's filter before it can
+/// leave.
+pub fn dns_table_of(slot: Slot) -> u32 {
+    DNS_TABLE_BASE | slot.0 as u32
+}
+
 fn is_gate_table(t: u32) -> bool {
-    t & 0xffff_0000 == MARK_BASE && !matches!((t & 0xffff) as u16, 0 | BLOCK_SLOT)
+    matches!(t & 0xffff_0000, MARK_BASE | DNS_TABLE_BASE) && !matches!((t & 0xffff) as u16, 0 | BLOCK_SLOT)
 }
 
 /// An IP prefix, normalised (host bits cleared).
@@ -168,6 +192,15 @@ pub struct RuleEntry {
     pub priority: u32,
     pub fwmark: Option<u32>,
     pub table: u32,
+    /// Only this protocol to port 53 (the DNS rules); `None` for all traffic.
+    pub dns: Option<DnsProto>,
+}
+
+/// The protocols DNS uses, for a rule's `ipproto … dport 53`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum DnsProto {
+    Udp,
+    Tcp,
 }
 
 /// Kernel routing state, limited to what's Gate's.
@@ -184,14 +217,21 @@ pub fn desired(tables: &[TableSpec], lan: &[LanNet], ifindex: impl Fn(&str) -> O
     let mut s = State::default();
     for t in tables {
         let table = table_of(t.slot);
+        let dns_table = dns_table_of(t.slot);
         for v6 in [false, true] {
-            s.rules.insert(RuleEntry { v6, priority: RULE_PRIORITY, fwmark: Some(table), table });
+            s.rules.insert(RuleEntry { v6, priority: RULE_PRIORITY, fwmark: Some(table), table, dns: None });
+            for p in [DnsProto::Udp, DnsProto::Tcp] {
+                s.rules.insert(RuleEntry { v6, priority: DNS_RULE_PRIORITY, fwmark: Some(table), table: dns_table, dns: Some(p) });
+            }
         }
-        for dst in [Net::default_v4(), Net::default_v6()] {
-            s.routes.insert(RouteEntry { table, dst, metric: BLACKHOLE_METRIC, kind: Kind::Blackhole });
-        }
-        if let Some(i) = t.tunnel.as_deref().and_then(&ifindex) {
-            s.routes.insert(RouteEntry { table, dst: Net::default_v4(), metric: TUNNEL_METRIC, kind: Kind::Dev(i) });
+        let tunnel = t.tunnel.as_deref().and_then(&ifindex);
+        for table in [table, dns_table] {
+            for dst in [Net::default_v4(), Net::default_v6()] {
+                s.routes.insert(RouteEntry { table, dst, metric: BLACKHOLE_METRIC, kind: Kind::Blackhole });
+            }
+            if let Some(i) = tunnel {
+                s.routes.insert(RouteEntry { table, dst: Net::default_v4(), metric: TUNNEL_METRIC, kind: Kind::Dev(i) });
+            }
         }
         for l in lan {
             let kind = match t.lan {
@@ -303,6 +343,13 @@ fn rule_msg(r: &RuleEntry, add: bool) -> RuleMessage {
         m.attributes.push(RuleAttribute::FwMask(u32::MAX));
     }
     m.attributes.push(RuleAttribute::Table(r.table));
+    if let Some(p) = r.dns {
+        m.attributes.push(RuleAttribute::IpProtocol(match p {
+            DnsProto::Udp => netlink_packet_route::IpProtocol::Udp,
+            DnsProto::Tcp => netlink_packet_route::IpProtocol::Tcp,
+        }));
+        m.attributes.push(RuleAttribute::DestinationPortRange(netlink_packet_route::rule::RulePortRange { start: 53, end: 53 }));
+    }
     if add {
         m.attributes.push(RuleAttribute::Protocol(RouteProtocol::Other(PROTO)));
     }
@@ -343,12 +390,16 @@ fn parse_route(m: &RouteMessage) -> Option<RouteEntry> {
 /// at a Gate table or Gate mark.
 fn parse_rule(m: &RuleMessage) -> Option<RuleEntry> {
     let (mut priority, mut fwmark, mut table, mut ours) = (0, None, m.header.table as u32, false);
+    // Gate only ever makes protocol rules for UDP or TCP to port 53.
+    let mut dns = None;
     for a in &m.attributes {
         match a {
             RuleAttribute::Priority(p) => priority = *p,
             RuleAttribute::FwMark(f) => fwmark = Some(*f),
             RuleAttribute::Table(t) => table = *t,
             RuleAttribute::Protocol(RouteProtocol::Other(PROTO)) => ours = true,
+            RuleAttribute::IpProtocol(netlink_packet_route::IpProtocol::Udp) => dns = Some(DnsProto::Udp),
+            RuleAttribute::IpProtocol(netlink_packet_route::IpProtocol::Tcp) => dns = Some(DnsProto::Tcp),
             _ => {}
         }
     }
@@ -358,6 +409,7 @@ fn parse_rule(m: &RuleMessage) -> Option<RuleEntry> {
         priority,
         fwmark,
         table,
+        dns,
     })
 }
 
@@ -653,15 +705,35 @@ mod tests {
         assert!(!s.routes.iter().any(|r| r.table == t2 && matches!(r.kind, Kind::Dev(_))));
         assert!(has(t2, "192.168.50.0/24", LAN_METRIC, Kind::Blackhole));
         assert!(has(t2, "169.254.0.0/16", LAN_METRIC, Kind::Blackhole));
-        assert_eq!(s.routes.len(), 3 + 3 + 2 + 3);
-        assert_eq!(s.rules.len(), 4);
-        assert!(s.rules.iter().all(|r| r.fwmark == Some(r.table) && r.priority == RULE_PRIORITY));
+        // Each route's DNS table: the tunnel and the blackholes, never the LAN.
+        let (d1, d2) = (dns_table_of(Slot(1)), dns_table_of(Slot(2)));
+        for d in [d1, d2] {
+            assert!(has(d, "0.0.0.0/0", BLACKHOLE_METRIC, Kind::Blackhole));
+            assert!(has(d, "::/0", BLACKHOLE_METRIC, Kind::Blackhole));
+            assert!(s.routes.iter().filter(|r| r.table == d).all(|r| r.dst.len == 0), "only defaults in a DNS table: no local networks");
+        }
+        assert!(has(d1, "0.0.0.0/0", TUNNEL_METRIC, Kind::Dev(7)));
+        assert!(!s.routes.iter().any(|r| r.table == d2 && matches!(r.kind, Kind::Dev(_))));
+        assert_eq!(s.routes.len(), (3 + 3) + (2 + 3) + 3 + 2);
+        // Per route and family: all traffic to its table, and UDP/TCP to port 53, ahead of it, to its DNS table.
+        assert_eq!(s.rules.len(), 2 * 2 * 3);
+        for slot in [1, 2] {
+            let (t, d) = (table_of(Slot(slot)), dns_table_of(Slot(slot)));
+            for v6 in [false, true] {
+                assert!(s.rules.contains(&RuleEntry { v6, priority: RULE_PRIORITY, fwmark: Some(t), table: t, dns: None }));
+                for p in [DnsProto::Udp, DnsProto::Tcp] {
+                    assert!(s.rules.contains(&RuleEntry { v6, priority: DNS_RULE_PRIORITY, fwmark: Some(t), table: d, dns: Some(p) }));
+                }
+            }
+        }
+        const { assert!(DNS_RULE_PRIORITY < RULE_PRIORITY, "the DNS rule comes first") };
+        assert!(is_gate_table(d1) && is_gate_table(t1) && !is_gate_table(DNS_TABLE_BASE) && !is_gate_table(254));
     }
 
     #[test]
     fn allow_with_the_uplink_down_adds_no_lan_entry() {
         let s = desired(&[spec(1, Some("gate-a"), LanMode::Allow)], &lan(), |n| (n == "gate-a").then_some(7));
-        assert_eq!(s.routes.len(), 3);
+        assert_eq!(s.routes.len(), 3 + 3, "the route's table and its DNS table: blackholes and the tunnel");
     }
 
     #[test]

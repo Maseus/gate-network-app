@@ -36,16 +36,17 @@ start
 [ -z "$(marks)" ] || fail "rules before any user exists"
 "$GATECTL" status >/dev/null      # uid 0 connects: the sample (5 routes) is created and saved
 wait_marks "0x47610001,0x47610002,0x47610003,0x47610004,0x47610005"
-[ "$(rules)" = 8 ] || fail "expected 8 rules (4 routes with tables x 2 families), got $(rules)"
+# Per route with a table and family: one rule for its traffic, two (UDP, TCP to port 53) for its DNS table.
+[ "$(rules)" = 24 ] || fail "expected 24 rules (4 routes with tables x 2 families x 3), got $(rules)"
 echo "apply: ok"
 
 # ---- Changes ----
 "$GATECTL" send '{"cmd":"addRoute","kind":"wg","name":"New"}' >/dev/null
 wait_marks "0x47610001,0x47610002,0x47610003,0x47610004,0x47610005,0x47610006"
-[ "$(rules)" = 10 ] || fail "expected 10 rules after adding a route, got $(rules)"
+[ "$(rules)" = 30 ] || fail "expected 30 rules after adding a route, got $(rules)"
 "$GATECTL" send '{"cmd":"deleteRoute","id":"r4"}' >/dev/null
 wait_marks "0x47610001,0x47610002,0x47610003,0x47610005,0x47610006"
-[ "$(rules)" = 8 ] || fail "expected 8 rules after deleting r4, got $(rules)"
+[ "$(rules)" = 24 ] || fail "expected 24 rules after deleting r4, got $(rules)"
 ip route show table 0x47610004 | grep -q . && fail "r4's table is still there"
 # A new route doesn't get r4's freed slot.
 "$GATECTL" send '{"cmd":"addRoute","kind":"wg","name":"Newer"}' >/dev/null
