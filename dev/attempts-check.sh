@@ -84,12 +84,18 @@ curl -s -m 5 -o /dev/null https://example.com/ && ok "your session still works (
 say "1. The blocked test app tries"
 [[ -z $(tried) ]] && ok "no attempt yet: no \"tried\" time" || info "it already has a \"tried\" time: $(tried)"
 attempt
-wait_until 10 test -n "$(tried)" && ok "its attempt shows up (triedAt $(tried))" || bad "no \"tried\" time after an attempt"
+if ! wait_until 10 test -n "$(tried)"; then
+  bad "no \"tried\" time after an attempt"
+  grep -v 'connected (gatectl)\|disconnected$\| started (\| stopped (' "$TMP/gated.log" | tail -5 | sed 's/^/    /'
+  exit 1
+fi
+ok "its attempt shows up (triedAt $(tried))"
 first=$(tried); sleep 3
 [[ $(tried) == "$first" ]] && ok "no new attempt, no new time" || bad "the time moved without an attempt"
+sleep 1  # triedAt has 1 s resolution
 attempt
-wait_until 10 sh -c "[ \"\$(runuser -u $USER_NAME -- env GATE_SOCKET=$GATE_SOCKET $GATECTL json | python3 -I -c 'import json,sys; print(next(a for a in json.load(sys.stdin)[\"apps\"] if a[\"appId\"] == \"cli:curl\").get(\"triedAt\") or 0)')\" -gt $first ]" \
-  && ok "a new attempt moves it forward" || bad "the time didn't move after a new attempt"
+later() { local t; t=$(tried); [[ -n $t ]] && (( t > first )); }
+wait_until 10 later && ok "a new attempt moves it forward" || bad "the time didn't move after a new attempt"
 
 say "2. Look at it in the app"
 ( while sleep 4; do attempt; done ) &

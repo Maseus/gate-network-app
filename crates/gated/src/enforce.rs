@@ -229,6 +229,28 @@ fn overlap(old: &State, new: &State, exists: impl Fn(u32) -> bool) -> State {
     s
 }
 
+/// Keeps one rule per cgroup, so one double claim can't make the ruleset
+/// refuse every sync from then on (it rejects a cgroup listed twice).
+/// Block wins (fail closed); the conflict is logged.
+fn one_rule_per_cgroup(apps: &mut Vec<ruleset::AppRules>) {
+    let mut keep: BTreeMap<String, ruleset::AppRules> = BTreeMap::new();
+    for a in apps.drain(..) {
+        match keep.get(&a.cgroup) {
+            None => {
+                keep.insert(a.cgroup.clone(), a);
+            }
+            Some(have) if have.target != a.target => {
+                eprintln!("gated: two apps claim {}; keeping one rule ({})", a.cgroup, if matches!(a.target, ruleset::Target::Block) || matches!(have.target, ruleset::Target::Block) { "blocked" } else { "the first" });
+                if matches!(a.target, ruleset::Target::Block) {
+                    keep.insert(a.cgroup.clone(), a);
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    apps.extend(keep.into_values());
+}
+
 /// The user's whole session slice, to block under the Block policy while
 /// Gate is on (6.1); `None` otherwise.
 pub fn session_catch_all(e: &gate_core::engine::Engine, uid: u32) -> Option<String> {
@@ -263,10 +285,14 @@ pub struct AppSources {
 impl AppSources {
     /// The cgroups `uid`'s app `app_id` runs in now. Only existing ones: a
     /// cgroup that's gone would make nft refuse the whole transaction.
+    /// A cgroup given with `--app-cgroup` belongs to that app only: the
+    /// tree's own name for it (an unnamed scope, say) doesn't claim it too.
+    /// Two apps on one cgroup made the ruleset refuse every sync (6.2's check).
     pub fn paths(&self, uid: u32, app_id: &str) -> Vec<String> {
         let mut paths: Vec<String> = self.config.get(app_id).into_iter().flatten().filter(|p| exists(p)).cloned().collect();
         if let Some(tree) = &self.tree {
-            paths.extend(tree.lock().unwrap_or_else(|e| e.into_inner()).paths(uid, app_id));
+            let claimed = |p: &String| self.config.iter().any(|(other, ps)| other != app_id && ps.contains(p));
+            paths.extend(tree.lock().unwrap_or_else(|e| e.into_inner()).paths(uid, app_id).into_iter().filter(|p| !claimed(p)));
         }
         paths.sort();
         paths.dedup();
@@ -283,7 +309,11 @@ impl AppSources {
             }
         }
         if let Some(tree) = &self.tree {
-            for s in tree.lock().unwrap_or_else(|e| e.into_inner()).units().values().filter(|s| s.uid == uid) {
+            for (path, s) in tree.lock().unwrap_or_else(|e| e.into_inner()).units().iter().filter(|(_, s)| s.uid == uid) {
+                // A cgroup another app was given with --app-cgroup isn't this one's.
+                if self.config.iter().any(|(other, ps)| other != &s.app_id && ps.contains(path)) {
+                    continue;
+                }
                 out.entry(s.app_id.clone()).or_insert(s.kind);
             }
         }
@@ -373,6 +403,7 @@ impl Enforcer {
                 tables.extend(routing::user_tables(e, &slots, |r| slots.get(&r.id).map(|s| routing::tunnel_iface(*s))));
             });
         }
+        one_rule_per_cgroup(&mut rules.apps);
         Ok((rules, tables))
     }
 
@@ -510,6 +541,60 @@ mod tests {
         let keys: BTreeSet<_> = both.routes.iter().map(|r| (r.table, r.dst, r.metric)).collect();
         assert_eq!(keys.len(), both.routes.len());
         assert!(both.routes.iter().any(|r| r.kind == Kind::Dev(7)));
+    }
+
+    #[test]
+    fn one_rule_per_cgroup_block_wins() {
+        use crate::ruleset::{AppRules, Slot, Target};
+        let cg = |s: &str| format!("user.slice/user-1000.slice/user@1000.service/app.slice/{s}");
+        let mut apps = vec![
+            AppRules { cgroup: cg("x.scope"), target: Target::Route(Slot(3)) },
+            AppRules { cgroup: cg("x.scope"), target: Target::Block },
+            AppRules { cgroup: cg("y.scope"), target: Target::Route(Slot(2)) },
+            AppRules { cgroup: cg("y.scope"), target: Target::Route(Slot(2)) },
+            AppRules { cgroup: cg("z.scope"), target: Target::Block },
+            AppRules { cgroup: cg("z.scope"), target: Target::Route(Slot(4)) },
+        ];
+        one_rule_per_cgroup(&mut apps);
+        assert_eq!(apps.len(), 3, "one per cgroup");
+        let t = |c: &str| apps.iter().find(|a| a.cgroup == cg(c)).unwrap().target;
+        assert!(matches!(t("x.scope"), Target::Block), "Block wins, either way round");
+        assert!(matches!(t("z.scope"), Target::Block));
+        assert!(matches!(t("y.scope"), Target::Route(Slot(2))));
+        assert!(crate::ruleset::ruleset(&crate::ruleset::Rules { routes: vec![crate::ruleset::RouteRules { slot: Slot(2), dns: crate::ruleset::Dns::System, lan: gate_core::model::LanMode::Allow }, crate::ruleset::RouteRules { slot: Slot(3), dns: crate::ruleset::Dns::System, lan: gate_core::model::LanMode::Allow }, crate::ruleset::RouteRules { slot: Slot(4), dns: crate::ruleset::Dns::System, lan: gate_core::model::LanMode::Allow }], apps }).is_ok(), "the ruleset accepts it");
+    }
+
+    #[test]
+    fn a_given_cgroup_belongs_to_its_app_only() {
+        // A real unnamed scope next to the test's own cgroup (the user owns
+        // that subtree), so --app-cgroup's existence check passes, and the
+        // same path in a temp tree, where the watcher lists it as its own app.
+        let own = std::fs::read_to_string("/proc/self/cgroup").unwrap().trim().strip_prefix("0::/").unwrap().to_string();
+        if crate::ruleset::cgroup_level(&own) != Some(5) {
+            return eprintln!("SKIPPED: not running in an app cgroup");
+        }
+        let scope = format!("{}/gate-claims-{}.scope", own.rsplit_once('/').unwrap().0, std::process::id());
+        let real = std::path::Path::new(crate::watch::CGROUP_ROOT).join(&scope);
+        if std::fs::create_dir(&real).is_err() {
+            return eprintln!("SKIPPED: can't create a cgroup here");
+        }
+        let root = std::env::temp_dir().join(format!("gate-claims-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(&scope)).unwrap();
+        let uid: u32 = own.split('/').nth(1).unwrap().trim_start_matches("user-").trim_end_matches(".slice").parse().unwrap();
+        let mut tree = Tree::new(&root, Box::new(|_, _| None));
+        tree.scan();
+        let twin = tree.units().get(&scope).map(|s| s.app_id.clone()).expect("the watcher lists the scope as an app");
+        let sources = AppSources { config: [("cli:curl".to_string(), vec![scope.clone()])].into(), tree: Some(Mutex::new(tree)), session: None };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert_eq!(sources.paths(uid, "cli:curl"), std::slice::from_ref(&scope));
+            assert!(sources.paths(uid, &twin).is_empty(), "the tree's name for it ({twin}) doesn't claim it too");
+            assert!(!sources.running(uid).contains_key(&twin), "nor does it count as running");
+            assert!(sources.running(uid).contains_key("cli:curl"));
+        }));
+        let _ = std::fs::remove_dir(&real);
+        let _ = std::fs::remove_dir_all(&root);
+        result.unwrap();
     }
 
     #[test]
