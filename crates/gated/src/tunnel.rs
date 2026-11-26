@@ -21,6 +21,7 @@
 
 use crate::enforce::SlotTable;
 use crate::genl::{DeviceConfig, PeerConfig, Wg};
+use crate::health::{self, Health, HealthConfig, Sample};
 use crate::netlink::Netlink;
 use crate::routing::tunnel_iface;
 use crate::ruleset::TUNNEL_MARK;
@@ -229,20 +230,70 @@ fn has_tunnel(kind: RouteType) -> bool {
     matches!(kind, RouteType::Wg | RouteType::Proton)
 }
 
+/// What the health thread found (5.3).
+#[derive(Default)]
+struct Status {
+    latency: Option<u32>,
+    /// Why the tunnel is down, once it is.
+    failure: Option<String>,
+}
+
+/// A tunnel this driver brought up, and what its health thread found.
+struct Tunnel {
+    iface: String,
+    index: u32,
+    status: Arc<Mutex<Status>>,
+}
+
+/// Watches tunnel `index` until it fails or its interface is gone.
+/// Disconnecting and reconnecting both delete the interface (a rebuilt one
+/// has a new index), so that's also how the thread ends.
+fn watch(iface: String, index: u32, mut health: Health, cfg: HealthConfig, target: Option<IpAddr>, status: Arc<Mutex<Status>>) {
+    std::thread::spawn(move || {
+        let Ok(mut wg) = Wg::open() else { return };
+        loop {
+            std::thread::sleep(cfg.probe_every);
+            // Gone (deleted, re-created): `dropped` notices by its index.
+            let Ok(dev) = wg.get_device(index) else { return };
+            let probe = target.and_then(|t| health::probe(&iface, t, cfg.probe_every.min(Duration::from_secs(2))).ok().flatten());
+            let sample = Sample {
+                at: Instant::now(),
+                rx_bytes: dev.peers.iter().map(|p| p.rx_bytes).sum(),
+                handshake_age: dev.peers.iter().filter_map(|p| p.last_handshake?.elapsed().ok()).min(),
+                probe,
+            };
+            let failure = health.observe(sample);
+            let mut s = status.lock().unwrap_or_else(|e| e.into_inner());
+            s.latency = health.latency;
+            if failure.is_some() {
+                s.failure = failure;
+                return;
+            }
+        }
+    });
+}
+
 pub struct TunnelDriver {
     uid: u32,
     slots: Arc<SlotTable>,
     stats: Arc<Stats>,
     configs: ConfigStore,
     ticks: Mutex<Ticks>,
-    /// Route id → interface, for the routes this driver brought up.
-    up: Mutex<HashMap<String, String>>,
+    /// Route id → the tunnel this driver brought up for it.
+    up: Mutex<HashMap<String, Tunnel>>,
     handshake_timeout: Duration,
+    health: HealthConfig,
 }
 
 impl TunnelDriver {
     pub fn new(uid: u32, slots: Arc<SlotTable>, stats: Arc<Stats>, configs: ConfigStore) -> Self {
-        TunnelDriver { uid, slots, stats, configs, ticks: Mutex::default(), up: Mutex::default(), handshake_timeout: HANDSHAKE_TIMEOUT }
+        TunnelDriver { uid, slots, stats, configs, ticks: Mutex::default(), up: Mutex::default(), handshake_timeout: HANDSHAKE_TIMEOUT, health: HealthConfig::default() }
+    }
+
+    /// How quickly a dead tunnel counts as Down (tests make it quick).
+    pub fn with_health(mut self, h: HealthConfig) -> Self {
+        self.health = h;
+        self
     }
 
     /// For tests: give up on a handshake sooner.
@@ -251,7 +302,7 @@ impl TunnelDriver {
         self
     }
 
-    fn up(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
+    fn up(&self) -> std::sync::MutexGuard<'_, HashMap<String, Tunnel>> {
         self.up.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -274,12 +325,21 @@ impl TunnelDriver {
         let mut wg = Wg::open().map_err(|e| (ErrorKind::Config, e.to_string()))?;
         let started = Instant::now();
         let since = std::time::SystemTime::now() - Duration::from_secs(1);
+        // A reconnect replaces the old tunnel (bring_up deletes its interface).
+        self.up().remove(&route.id);
         let index = bring_up(&mut nl, &mut wg, &iface, &cfg, &dev).map_err(net)?;
-        self.up().insert(route.id.clone(), iface.clone());
         match await_handshake(&mut wg, index, since, self.handshake_timeout) {
-            Ok(true) => Ok(Connected { latency: started.elapsed().as_millis().max(1) as u32, dns: None }),
+            Ok(true) => {
+                let status = Arc::new(Mutex::new(Status::default()));
+                let rx = wg.get_device(index).map(|d| d.peers.iter().map(|p| p.rx_bytes).sum()).unwrap_or(0);
+                // Probe the tunnel's own DNS server, if the config names one.
+                let target = cfg.interface.dns.first().copied();
+                let health = Health::new(self.health, cfg.server().to_string(), target.is_some(), Instant::now(), rx);
+                watch(iface.clone(), index, health, self.health, target, Arc::clone(&status));
+                self.up().insert(route.id.clone(), Tunnel { iface, index, status });
+                Ok(Connected { latency: started.elapsed().as_millis().max(1) as u32, dns: None })
+            }
             result => {
-                self.up().remove(&route.id);
                 let _ = delete_link(&mut nl, &iface);
                 Err(match result {
                     Err(e) => net(e),
@@ -332,16 +392,31 @@ impl Driver for TunnelDriver {
 
     fn dropped(&self, routes: &[Route]) -> Vec<(String, ErrorKind, String)> {
         let mut up = self.up();
-        let lost: Vec<String> = routes
-            .iter()
-            .filter(|r| r.status == RouteStatus::Up && has_tunnel(r.kind))
-            .filter(|r| up.get(&r.id).is_none_or(|iface| index_of(iface).is_none()))
-            .map(|r| r.id.clone())
-            .collect();
-        for id in &lost {
-            up.remove(id);
+        let mut lost = vec![];
+        for r in routes.iter().filter(|r| r.status == RouteStatus::Up && has_tunnel(r.kind)) {
+            let why = match up.get(&r.id) {
+                // Gone, or re-created by someone else (a new index).
+                None => Some("Connection lost".to_string()),
+                Some(t) if index_of(&t.iface) != Some(t.index) => Some("Connection lost".to_string()),
+                Some(t) => t.status.lock().unwrap_or_else(|e| e.into_inner()).failure.clone(),
+            };
+            if let Some(msg) = why {
+                // The interface stays until the reconnect rebuilds it; the
+                // route's apps already use their fallback (or are blocked).
+                up.remove(&r.id);
+                lost.push((r.id.clone(), ErrorKind::Network, msg));
+            }
         }
-        lost.into_iter().map(|id| (id, ErrorKind::Network, "Connection lost".to_string())).collect()
+        lost
+    }
+
+    fn latencies(&self, routes: &[Route]) -> HashMap<String, u32> {
+        // Only Up routes take a latency (Engine::set_latency).
+        let up = self.up();
+        routes
+            .iter()
+            .filter_map(|r| Some((r.id.clone(), up.get(&r.id)?.status.lock().unwrap_or_else(|e| e.into_inner()).latency?)))
+            .collect()
     }
 }
 

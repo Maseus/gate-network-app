@@ -571,6 +571,13 @@ impl Engine {
     }
 
     /// The route dropped on its own (as opposed to a failed connect).
+    /// A newer latency for an Up route (the tunnel's health probe, 5.3).
+    pub fn set_latency(&mut self, id: &str, ms: u32) {
+        if let Some(r) = self.route_mut(id).filter(|r| r.status == RouteStatus::Up) {
+            r.latency = Some(ms);
+        }
+    }
+
     pub fn route_lost(&mut self, id: &str, kind: ErrorKind, msg: &str, now: u64) {
         if let Some(r) = self.route_mut(id).filter(|r| r.status == RouteStatus::Up) {
             r.status = RouteStatus::Connecting;
@@ -710,6 +717,16 @@ mod tests {
 
     fn engine(routes: Vec<Route>, apps: Vec<App>, groups: Vec<Group>) -> Engine {
         Engine::new(routes, apps, groups, HashMap::new())
+    }
+
+    #[test]
+    fn latency_updates_only_for_up_routes() {
+        let mut e = engine(vec![route("a", RouteStatus::Up, ""), route("b", RouteStatus::Failed, "")], vec![], vec![]);
+        e.set_latency("a", 42);
+        e.set_latency("b", 42);
+        e.set_latency("nope", 42);
+        assert_eq!(e.route("a").unwrap().latency, Some(42));
+        assert_eq!(e.route("b").unwrap().latency, None, "a Down route has no latency");
     }
 
     fn dest(e: &Engine, i: usize) -> Dest {

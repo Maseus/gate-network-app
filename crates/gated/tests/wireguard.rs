@@ -14,6 +14,7 @@ use gate_core::model::{ErrorKind, Route, RouteStatus, RouteType};
 use gate_core::state::Store;
 use gated::enforce::SlotTable;
 use gated::genl::{DeviceConfig, PeerConfig, Wg};
+use gated::health::HealthConfig;
 use gated::netlink::Netlink;
 use gated::routing::{iface_up, tunnel_iface};
 use gated::stats::{Reading, Stats};
@@ -121,6 +122,16 @@ impl Server {
         sh("nsenter", &format!("-t {} -n ip {args}", self.pid()))
     }
 
+    /// Runs `f` on a thread of its own inside the server's namespace, in
+    /// the background.
+    fn spawn(&self, f: impl FnOnce() + Send + 'static) {
+        let ns = std::fs::File::open(format!("/proc/{}/ns/net", self.pid())).unwrap();
+        std::thread::spawn(move || {
+            nix::sched::setns(ns, nix::sched::CloneFlags::CLONE_NEWNET).unwrap();
+            f()
+        });
+    }
+
     /// Runs `f` on a thread inside the server's namespace (sockets opened
     /// there stay there).
     fn run<T: Send + 'static>(&self, f: impl FnOnce() -> T + Send + 'static) -> T {
@@ -200,6 +211,9 @@ fn in_sandbox() {
     ip(&format!("link add isp0 type veth peer name eth0 netns {}", server.pid()));
     ip("addr add 192.0.2.2/24 dev isp0");
     ip("link set isp0 up");
+    // Like any real uplink. (Loose rp_filter on the tunnel wants some route
+    // back to a reply's sender, or it drops the reply.)
+    ip("route add default via 192.0.2.1 dev isp0");
     server.ip("link set lo up");
     server.ip("addr add 192.0.2.1/24 dev eth0");
     server.ip("link set eth0 up");
@@ -223,6 +237,19 @@ fn in_sandbox() {
     });
     server.ip("addr add 10.9.0.1/24 dev wgsrv");
     server.ip("link set wgsrv up");
+    // The tunnel's DNS server, which the health check probes (5.3).
+    let (tx, rx) = std::sync::mpsc::channel();
+    server.spawn(move || {
+        let sock = UdpSocket::bind("10.9.0.1:53").unwrap();
+        tx.send(()).unwrap();
+        let mut buf = [0u8; 512];
+        while let Ok((n, from)) = sock.recv_from(&mut buf) {
+            if let Some(answer) = gated::fake::dns_answer(&buf[..n], "10.9.0.1".parse().unwrap()) {
+                let _ = sock.send_to(&answer, from);
+            }
+        }
+    });
+    rx.recv().unwrap();
 
     // Gate's side: a state dir with the imported config, slots, the driver.
     let dir = std::env::temp_dir().join(format!("gate-wg-test-{}", std::process::id()));
@@ -232,8 +259,10 @@ fn in_sandbox() {
     let mut nl = Netlink::open().unwrap();
     let slots = SlotTable::open(&dir, &mut nl).unwrap();
     let stats = Arc::new(Stats::new(|| Ok(Reading::new())));
+    let down_after = Duration::from_millis(1500);
     let driver = TunnelDriver::new(UID, Arc::clone(&slots), stats, Store::for_user(&dir, UID).configs())
-        .with_handshake_timeout(Duration::from_secs(2));
+        .with_handshake_timeout(Duration::from_secs(2))
+        .with_health(HealthConfig::quick(down_after));
 
     // 1. Connect: up only after a real handshake.
     let up = driver.connect(&route("r1", RouteStatus::Connecting)).expect("connects");
@@ -277,6 +306,44 @@ fn in_sandbox() {
         std::thread::sleep(Duration::from_millis(20));
     }
     ip("rule del to 10.9.0.1/32 table 99 priority 100");
+
+    // 3b. Health (5.3): the probe through the tunnel gives a latency, and a
+    //     healthy tunnel isn't reported lost.
+    let up_routes = [route("r1", RouteStatus::Up)];
+    wait_for("a probed latency", 5, || driver.latencies(&up_routes).contains_key("r1"));
+    std::thread::sleep(down_after * 2);
+    assert!(driver.dropped(&up_routes).is_empty(), "a working tunnel stays up");
+    // The endpoint gets blocked (a firewall, a dead server): Down, and why.
+    sh("nft", "add table inet blockep");
+    sh("nft", "add chain inet blockep out { type filter hook output priority 0 ; }");
+    sh("nft", "add rule inet blockep out ip daddr 192.0.2.1 udp dport 51820 drop");
+    let blocked = Instant::now();
+    let mut lost = vec![];
+    wait_for("the blocked tunnel reported lost", 6, || {
+        lost = driver.dropped(&up_routes);
+        !lost.is_empty()
+    });
+    assert!(blocked.elapsed() >= down_after, "not before the grace period");
+    assert_eq!(lost.len(), 1);
+    assert_eq!(lost[0].1, ErrorKind::Network, "network errors retry");
+    assert!(lost[0].2.starts_with("No answer from 192.0.2.1:51820 for "), "{}", lost[0].2);
+    assert!(driver.latencies(&up_routes).is_empty(), "lost: no latency");
+    // While blocked, reconnecting fails (and retries later); unblocked, it works.
+    assert_eq!(driver.connect(&route("r1", RouteStatus::Failed)).unwrap_err().0, ErrorKind::Network);
+    sh("nft", "delete table inet blockep");
+    driver.connect(&route("r1", RouteStatus::Failed)).expect("reconnects once unblocked");
+
+    // 3c. A config without DNS can't be probed: an idle tunnel stays up (handshake age only).
+    configs.save("r-nodns", &config(client_key, server_pub, "192.0.2.1:51820").replace("DNS = 10.9.0.1\n", "")).unwrap();
+    driver.disconnect(&route("r1", RouteStatus::Up));
+    driver.connect(&route("r-nodns", RouteStatus::Connecting)).expect("connects");
+    std::thread::sleep(down_after * 2);
+    let nodns = [route("r-nodns", RouteStatus::Up)];
+    assert!(driver.dropped(&nodns).is_empty(), "no probe target: not declared dead for being quiet");
+    assert!(driver.latencies(&nodns).is_empty());
+    driver.disconnect(&nodns[0]);
+    driver.connect(&route("r1", RouteStatus::Connecting)).unwrap();
+    let first_index = iface_up(&iface).unwrap();
 
     // 4. Reconnecting builds a fresh interface (new index); the old one goes.
     driver.connect(&route("r1", RouteStatus::Up)).expect("reconnects");
@@ -443,7 +510,7 @@ fn in_sandbox_gated() {
     ip("link add gate-0f00 type wireguard");
 
     let gated = Command::new(env!("CARGO_BIN_EXE_gated"))
-        .args(["--enforce", "--app-cgroup", &format!("cli:curl={}", own_cgroup().expect("an app cgroup"))])
+        .args(["--enforce", "--down-after", "2", "--app-cgroup", &format!("cli:curl={}", own_cgroup().expect("an app cgroup"))])
         .arg("--state-dir")
         .arg(dir.join("state"))
         .arg("--socket")
@@ -519,6 +586,36 @@ fn in_sandbox_gated() {
     let new = nix::net::if_::if_nametoindex(iface.as_str()).unwrap();
     assert_ne!(old, new);
     assert_eq!(route_status(&socket, &id), "up");
+
+    // 2b. Health (5.3): the probe's latency reaches the card.
+    let latency = || -> Option<u64> {
+        let v: serde_json::Value = serde_json::from_str(&ctl(&socket, &["json"])).unwrap();
+        v["routes"].as_array().unwrap().iter().find(|r| r["id"] == id.as_str())?["latency"].as_u64()
+    };
+    wait_for("a latency", 5, || latency().is_some());
+    // The endpoint is blocked by a firewall: Down within the grace period,
+    // the app is blocked (no fallback), never direct, and the route keeps retrying.
+    sh("nft", "add table inet blockep");
+    sh("nft", "add chain inet blockep out { type filter hook output priority 0 ; }");
+    sh("nft", "add rule inet blockep out ip daddr 192.0.2.1 udp dport 51820 drop");
+    wait_for("the route down", 10, || route_status(&socket, &id) == "failed");
+    let v: serde_json::Value = serde_json::from_str(&ctl(&socket, &["json"])).unwrap();
+    let r = v["routes"].as_array().unwrap().iter().find(|r| r["id"] == id.as_str()).unwrap().clone();
+    assert!(r["error"].as_str().unwrap().starts_with("No answer from 192.0.2.1:51820"), "{r}");
+    assert_eq!(r["errorKind"], "network");
+    assert!(r["retryAt"].is_u64(), "a network error retries: {r}");
+    for _ in 0..5 {
+        assert_eq!(http(SITE), None, "Down with no fallback: blocked, never direct");
+    }
+    // Unblocked: the next retry brings it back, and after the 10 s
+    // switch-back window (decision 3) new connections use it again.
+    sh("nft", "delete table inet blockep");
+    wait_for("the route back up", 25, || route_status(&socket, &id) == "up");
+    wait_for("traffic through the tunnel again", 15, || {
+        let a = http(SITE);
+        assert_ne!(a.as_deref(), Some("isp 192.0.2.0"), "never direct");
+        a.as_deref() == Some("isp 10.9.0.2")
+    });
 
     // 3. Disconnect: the interface goes and the app is blocked.
     ctl(&socket, &["send", &format!(r#"{{"cmd":"disconnect","id":"{id}"}}"#)]);

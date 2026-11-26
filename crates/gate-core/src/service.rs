@@ -323,6 +323,9 @@ impl Service {
             for (id, kind, msg) in self.driver.dropped(&e.routes) {
                 e.route_lost(&id, kind, &msg, t);
             }
+            for (id, ms) in self.driver.latencies(&e.routes) {
+                e.set_latency(&id, ms);
+            }
 
             let load = e.load();
             let rates = if e.on { self.driver.rates(&e.routes, &load) } else { Default::default() };
@@ -390,6 +393,39 @@ mod tests {
 
     fn service() -> Arc<Service> {
         Service::new(crate::sample::sample_engine(), Arc::new(InstantDriver))
+    }
+
+    /// Reports a fresh latency for every Up route.
+    struct Probing;
+    impl Driver for Probing {
+        fn connect(&self, r: &Route) -> Result<Connected, (ErrorKind, String)> {
+            InstantDriver.connect(r)
+        }
+        fn disconnect(&self, _: &Route) {}
+        fn rates(&self, _: &[Route], _: &HashMap<String, usize>) -> HashMap<String, f64> {
+            HashMap::new()
+        }
+        fn blocked_attempts(&self, _: &[&App]) -> Vec<String> {
+            vec![]
+        }
+        fn app_changes(&self, _: &[App]) -> Vec<(String, bool)> {
+            vec![]
+        }
+        fn dropped(&self, _: &[Route]) -> Vec<(String, ErrorKind, String)> {
+            vec![]
+        }
+        fn latencies(&self, routes: &[Route]) -> HashMap<String, u32> {
+            routes.iter().filter(|r| r.status == RouteStatus::Up).map(|r| (r.id.clone(), 77)).collect()
+        }
+    }
+
+    #[test]
+    fn the_tick_takes_the_drivers_latencies() {
+        let s = Service::new(crate::sample::sample_engine(), Arc::new(Probing));
+        s.tick();
+        let snap = s.snapshot();
+        assert!(snap.routes.iter().filter(|r| r.status == RouteStatus::Up).all(|r| r.latency == Some(77)));
+        assert!(snap.routes.iter().any(|r| r.status == RouteStatus::Up));
     }
 
     fn wait_for(cond: impl Fn() -> bool) {

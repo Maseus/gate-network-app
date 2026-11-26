@@ -12,6 +12,7 @@ pub mod apps;
 pub mod enforce;
 pub mod fake;
 pub mod genl;
+pub mod health;
 pub mod netlink;
 pub mod routing;
 pub mod ruleset;

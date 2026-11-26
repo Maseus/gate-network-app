@@ -10,8 +10,9 @@
 //!     gated --wg-show IFACE       a tunnel's state, like `wg show` (no private keys)
 //!
 //! Development and tests only: `--fake-tunnels` gives tunnel routes fake far
-//! ends instead of real tunnels (roadmap 3.4, `fake.rs`), and `--app-cgroup`
-//! says which cgroup an app runs in (repeatable).
+//! ends instead of real tunnels (roadmap 3.4, `fake.rs`), `--app-cgroup`
+//! says which cgroup an app runs in (repeatable), and `--down-after SECS`
+//! declares a silent tunnel Down sooner than the usual 15 s (5.3).
 //!
 //! Enforcing needs CAP_NET_ADMIN. The rules stay in place when gated exits,
 //! whether it crashed or was stopped (decision 2): only `--remove-rules`
@@ -59,11 +60,16 @@ fn main() {
     let mut state = state_dir();
     let mut enforcing = false;
     let mut fake_tunnels = false;
+    let mut health = gated::health::HealthConfig::default();
     let mut cgroups = AppCgroups::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--enforce" => enforcing = true,
             "--fake-tunnels" => fake_tunnels = true,
+            "--down-after" => {
+                let secs: f64 = args.next().and_then(|s| s.parse().ok()).filter(|s: &f64| *s > 0.0).unwrap_or_else(|| die("--down-after needs seconds"));
+                health = gated::health::HealthConfig::quick(Duration::from_secs_f64(secs));
+            }
             "--app-cgroup" => {
                 let spec = args.next().unwrap_or_else(|| die("--app-cgroup needs APP_ID=PATH"));
                 let (app, path) = spec.split_once('=').unwrap_or_else(|| die("--app-cgroup needs APP_ID=PATH"));
@@ -155,7 +161,7 @@ fn main() {
             Some((slots, stats)) if fake_tunnels => Arc::new(FakeDriver::new(uid, Arc::clone(slots), Arc::clone(stats))),
             Some((slots, stats)) => {
                 let configs = gate_core::state::Store::for_user(&state_for_users, uid).configs();
-                Arc::new(TunnelDriver::new(uid, Arc::clone(slots), Arc::clone(stats), configs))
+                Arc::new(TunnelDriver::new(uid, Arc::clone(slots), Arc::clone(stats), configs).with_health(health))
             }
             None => Arc::new(MockDriver),
         };

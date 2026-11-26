@@ -37,6 +37,12 @@ pub trait Driver: Send + Sync + 'static {
 
     /// Up routes whose tunnel dropped since the last call, with the reason.
     fn dropped(&self, routes: &[Route]) -> Vec<(String, ErrorKind, String)>;
+
+    /// The latest measured latency (ms) of Up routes, where there's a new
+    /// one (5.3). Drivers that only know it at connect time return none.
+    fn latencies(&self, _routes: &[Route]) -> HashMap<String, u32> {
+        HashMap::new()
+    }
 }
 
 pub struct MockDriver;

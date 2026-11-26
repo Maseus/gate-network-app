@@ -75,7 +75,8 @@ With `--enforce`, the app list is the machine's: apps appear as their cgroups do
 With `--enforce`, WireGuard and Proton routes are real tunnels: kernel
 WireGuard, configured over netlink from the imported `.conf` (no
 wireguard-tools needed). A route is Up once the server has answered the
-handshake. `gated --wg-show gate-0001` shows a tunnel like `wg show` does,
+handshake; after that a probe through the tunnel every 5 s gives the
+latency, and 15 s without a sign of life takes it Down (it retries). `gated --wg-show gate-0001` shows a tunnel like `wg show` does,
 without private keys. `sudo dev/wireguard-check.sh PATH/TO.conf` brings
 your own config up and down without routing any app through it.
 
