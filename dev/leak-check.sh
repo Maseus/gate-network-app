@@ -91,23 +91,33 @@ ffid() { snap | python3 -I -c 'import json,sys; print(next((a["id"] for a in jso
 wait_until 20 test -n "$(ffid)" || { bad "gated doesn't list Firefox"; exit 1; }
 FF=$(ffid)
 
-# The leak watch: after Gate's own rules (priority 300, output), every packet
-# from Firefox's cgroups by where it leaves. Through the tunnel is fine; out
-# any other interface is a leak; DNS to the local resolver means a lookup
-# went around the tunnel (resolved would forward it the normal way).
+# The leak watch. Two steps, because nftables can't do it in one: only
+# output chains can tell which cgroup a packet comes from, but there the
+# outgoing interface is still the one chosen *before* Gate's mark
+# re-routes the packet (the first run counted every tunnelled packet as
+# leaked). So an output chain tags Firefox's connections with a conntrack
+# label (Gate doesn't use labels), after Gate's own rules (priority 300:
+# what Gate drops is never tagged), and a postrouting chain counts tagged
+# packets by where they really leave: through the tunnel, out any other
+# interface (leaked), or DNS to the local resolver (a lookup that went
+# around the tunnel; resolved would forward it the normal way).
+LABEL=101
 {
   echo "table inet gate_leakwatch {"
   echo "  counter via_tunnel {}"
   echo "  counter leaked {}"
   echo "  counter dns_local {}"
-  echo "  chain watch {"
+  echo "  chain tag {"
   echo "    type filter hook output priority 300; policy accept;"
   for cg in $CGS; do
-    p="user.slice/user-$USER_ID.slice/user@$USER_ID.service/app.slice/$cg"
-    echo "    socket cgroupv2 level 5 \"$p\" oifname \"$IFACE\" counter name via_tunnel"
-    echo "    socket cgroupv2 level 5 \"$p\" oifname \"lo\" th dport 53 counter name dns_local"
-    echo "    socket cgroupv2 level 5 \"$p\" oifname != { \"lo\", \"$IFACE\" } counter name leaked"
+    echo "    socket cgroupv2 level 5 \"user.slice/user-$USER_ID.slice/user@$USER_ID.service/app.slice/$cg\" ct label set $LABEL"
   done
+  echo "  }"
+  echo "  chain count {"
+  echo "    type filter hook postrouting priority 300; policy accept;"
+  echo "    ct label $LABEL oifname \"$IFACE\" counter name via_tunnel"
+  echo "    ct label $LABEL oifname \"lo\" th dport 53 counter name dns_local"
+  echo "    ct label $LABEL oifname != { \"lo\", \"$IFACE\" } counter name leaked"
   echo "  }"
   echo "}"
 } > "$TMP/leakwatch.nft"
