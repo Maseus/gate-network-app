@@ -15,6 +15,14 @@ table inet gate {
 	map app_l2 {
 		typeof socket cgroupv2 level 2 : meta mark
 	}
+	# Blocked apps' attempts by cgroup (6.2): "tried 2 min ago". No destinations.
+	set tried_l5 {
+		typeof socket cgroupv2 level 5
+		size 65535
+		flags dynamic,timeout
+		timeout 1h
+		counter
+	}
 	counter blocked {}
 	counter stale {}
 	counter guard {}
@@ -55,6 +63,7 @@ table inet gate {
 
 	chain filter_out {
 		type filter hook output priority filter; policy accept;
+		meta mark 0x4761ffff update @tried_l5 { socket cgroupv2 level 5 }
 		meta mark 0x4761ffff counter name blocked drop
 		# A route that was removed: its pinned connections end here, not in the main table.
 		meta mark & 0xffff0000 == 0x47610000 meta mark != @live_marks counter name stale drop

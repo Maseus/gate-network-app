@@ -558,6 +558,24 @@ fn in_sandbox_gated() {
     let log = || std::fs::read_to_string(dir.join("gated.log")).unwrap_or_default();
     wait_for("gated's socket", 5, || socket.exists());
     assert_eq!(http(SITE), None, "unrouted under Block: blocked");
+    // Blocked attempts (6.2): the app's "tried" time comes from the ruleset's count.
+    let tried_at = || -> Option<u64> {
+        let v: serde_json::Value = serde_json::from_str(&ctl(&socket, &["json"])).unwrap();
+        v["apps"].as_array().unwrap().iter().find(|a| a["id"] == "a1")?["triedAt"].as_u64()
+    };
+    wait_for("the blocked attempt reported", 5, || tried_at().is_some());
+    // "No attempt, no new time" is the unit tests' (attempts.rs): here the
+    // kernel's own ICMPv6 socket for this namespace belongs to our cgroup
+    // (we created the namespace), so its router solicitations and MLD
+    // reports count as our attempts too. Not so on a real machine, where
+    // those sockets are created at boot, outside any session.
+    std::thread::sleep(Duration::from_secs(1));
+    let first = tried_at().unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    let udp = UdpSocket::bind("0.0.0.0:0").unwrap();
+    assert!(udp.send_to(b"try", "203.0.113.5:9").is_err(), "blocked: refused at once");
+    wait_for("the next attempt reported", 5, || tried_at().is_some_and(|t| t > first));
+    // Once routed, its traffic isn't blocked, so it stops "trying" (checked after step 1).
 
     // 0. The unrouted policy (6.1), and the start-up race (4.5). A brand-new
     //    scope in the session sends to the internet from its first moment,
@@ -666,6 +684,10 @@ fn in_sandbox_gated() {
         );
     }
     assert!(!ip("-4 route show table main").contains(&iface), "nothing in the main table");
+    // Routed now: nothing of its is blocked, so its "tried" time stays.
+    let routed_since = tried_at();
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(tried_at(), routed_since, "a routed app doesn't count as trying");
     let table = ip(&format!("-4 route show table all dev {iface}"));
     assert!(table.contains("default"), "the route's table sends to the tunnel:\n{table}");
 

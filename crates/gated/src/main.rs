@@ -164,7 +164,8 @@ fn main() {
         }
         (Enforcer::new(nl, Arc::clone(&slots), Arc::clone(&cgroups), Arc::clone(&stats)), slots, cgroups, stats)
     });
-    let kernel = enforcer.as_ref().map(|(_, s, _, st)| (Arc::clone(s), Arc::clone(st)));
+    let tried = Arc::new(gated::attempts::TriedReader::kernel());
+    let kernel = enforcer.as_ref().map(|(_, s, apps, st)| (Arc::clone(s), Arc::clone(st), Arc::clone(apps)));
 
     // Every change to any user's Gate wakes the enforcer, and so do apps
     // starting and stopping.
@@ -186,11 +187,12 @@ fn main() {
     }
     let state_for_users = state.clone();
     let server = Server::new(move |uid| {
+        let watch = |apps: &Arc<AppSources>| gated::attempts::Watch::new(uid, Arc::clone(&tried), Arc::clone(apps));
         let driver: Arc<dyn Driver> = match &kernel {
-            Some((slots, stats)) if fake_tunnels => Arc::new(FakeDriver::new(uid, Arc::clone(slots), Arc::clone(stats))),
-            Some((slots, stats)) => {
+            Some((slots, stats, apps)) if fake_tunnels => Arc::new(FakeDriver::new(uid, Arc::clone(slots), Arc::clone(stats)).with_attempts(watch(apps))),
+            Some((slots, stats, apps)) => {
                 let configs = gate_core::state::Store::for_user(&state_for_users, uid).configs();
-                Arc::new(TunnelDriver::new(uid, Arc::clone(slots), Arc::clone(stats), configs).with_health(health))
+                Arc::new(TunnelDriver::new(uid, Arc::clone(slots), Arc::clone(stats), configs).with_health(health).with_attempts(watch(apps)))
             }
             None => Arc::new(MockDriver),
         };

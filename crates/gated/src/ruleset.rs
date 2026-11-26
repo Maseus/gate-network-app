@@ -11,7 +11,8 @@
 //!   the local-destination return, so lookups to the resolved stub are caught
 //!   (decision 9). Everything else is marked after it.
 //! - **`dns_out`** (nat, output): each route's lookups are DNATed to its server.
-//! - **`filter_out`** (filter, output): blocked apps, marks of routes that no
+//! - **`filter_out`** (filter, output): blocked apps (each attempt counted
+//!   per cgroup in `tried_l5`, 6.2), marks of routes that no
 //!   longer exist, DNS without a server, and multicast/broadcast for Local
 //!   network Block (dnslan rule 2).
 //! - **`guard`** (filter, prerouting, raw): drops packets from a tunnel addressed
@@ -338,6 +339,14 @@ pub fn ruleset(rules: &Rules) -> Result<String, Error> {
         }
         w!("\t}}");
     }
+    w!("\t# Blocked apps' attempts by cgroup (6.2): \"tried 2 min ago\". No destinations.");
+    w!("\tset tried_l5 {{");
+    w!("\t\ttypeof socket cgroupv2 level 5");
+    w!("\t\tsize 65535");
+    w!("\t\tflags dynamic,timeout");
+    w!("\t\ttimeout 1h");
+    w!("\t\tcounter");
+    w!("\t}}");
     w!("\tcounter blocked {{}}");
     w!("\tcounter stale {{}}");
     w!("\tcounter guard {{}}");
@@ -382,6 +391,7 @@ pub fn ruleset(rules: &Rules) -> Result<String, Error> {
     w!("");
     w!("\tchain filter_out {{");
     w!("\t\ttype filter hook output priority filter; policy accept;");
+    w!("\t\tmeta mark {block:#010x} update @tried_l5 {{ socket cgroupv2 level 5 }}");
     w!("\t\tmeta mark {block:#010x} counter name blocked drop");
     w!("\t\t# A route that was removed: its pinned connections end here, not in the main table.");
     w!("\t\tmeta mark & {MARK_MASK:#010x} == {MARK_BASE:#010x} meta mark != @live_marks counter name stale drop");

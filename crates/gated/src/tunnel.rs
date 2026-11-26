@@ -283,11 +283,19 @@ pub struct TunnelDriver {
     up: Mutex<HashMap<String, Tunnel>>,
     handshake_timeout: Duration,
     health: HealthConfig,
+    /// Blocked apps' attempts (6.2); none without it.
+    attempts: Option<crate::attempts::Watch>,
 }
 
 impl TunnelDriver {
     pub fn new(uid: u32, slots: Arc<SlotTable>, stats: Arc<Stats>, configs: ConfigStore) -> Self {
-        TunnelDriver { uid, slots, stats, configs, ticks: Mutex::default(), up: Mutex::default(), handshake_timeout: HANDSHAKE_TIMEOUT, health: HealthConfig::default() }
+        TunnelDriver { uid, slots, stats, configs, ticks: Mutex::default(), up: Mutex::default(), handshake_timeout: HANDSHAKE_TIMEOUT, health: HealthConfig::default(), attempts: None }
+    }
+
+    /// Reports blocked apps' attempts from the ruleset's counts (6.2).
+    pub fn with_attempts(mut self, w: crate::attempts::Watch) -> Self {
+        self.attempts = Some(w);
+        self
     }
 
     /// How quickly a dead tunnel counts as Down (tests make it quick).
@@ -381,8 +389,8 @@ impl Driver for TunnelDriver {
         self.ticks.lock().unwrap_or_else(|e| e.into_inner()).kb(per_route.collect::<Vec<_>>())
     }
 
-    fn blocked_attempts(&self, _blocked: &[&App]) -> Vec<String> {
-        vec![] // 6.2
+    fn blocked_attempts(&self, blocked: &[&App]) -> Vec<String> {
+        self.attempts.as_ref().map_or_else(Vec::new, |w| w.blocked_attempts(blocked))
     }
 
     fn app_changes(&self, _apps: &[App]) -> Vec<(String, bool)> {

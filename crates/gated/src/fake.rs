@@ -120,11 +120,19 @@ pub struct FakeDriver {
     stats: Arc<Stats>,
     ticks: Mutex<Ticks>,
     tunnels: Mutex<HashMap<String, FarEnd>>,
+    /// Blocked apps' attempts (6.2); none without it.
+    attempts: Option<crate::attempts::Watch>,
 }
 
 impl FakeDriver {
     pub fn new(uid: u32, slots: Arc<SlotTable>, stats: Arc<Stats>) -> Self {
-        FakeDriver { uid, slots, stats, ticks: Mutex::default(), tunnels: Mutex::default() }
+        FakeDriver { uid, slots, stats, ticks: Mutex::default(), tunnels: Mutex::default(), attempts: None }
+    }
+
+    /// Reports blocked apps' attempts from the ruleset's counts (6.2).
+    pub fn with_attempts(mut self, w: crate::attempts::Watch) -> Self {
+        self.attempts = Some(w);
+        self
     }
 
     fn tunnels(&self) -> std::sync::MutexGuard<'_, HashMap<String, FarEnd>> {
@@ -163,8 +171,8 @@ impl Driver for FakeDriver {
         self.ticks.lock().unwrap_or_else(|e| e.into_inner()).kb(per_route.collect::<Vec<_>>())
     }
 
-    fn blocked_attempts(&self, _blocked: &[&App]) -> Vec<String> {
-        vec![] // 6.2
+    fn blocked_attempts(&self, blocked: &[&App]) -> Vec<String> {
+        self.attempts.as_ref().map_or_else(Vec::new, |w| w.blocked_attempts(blocked))
     }
 
     /// Running apps come from the cgroup tree (4.5), not the driver.
