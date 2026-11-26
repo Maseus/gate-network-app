@@ -806,6 +806,26 @@ fn in_sandbox_gated() {
     assert_eq!(http("192.0.2.1").as_deref(), Some("isp 192.0.2.0"), "back to Allow");
     let _ = Command::new("nft").args(["delete", "table", "inet", "lanwatch"]).output();
 
+    // 1d. Pause and Always protected (6.3, decision 2). Paused: unmanaged,
+    //     so new connections go direct and nothing in the session is blocked
+    //     (no catch-all), but a locked app stays blocked. Tunnels stay up,
+    //     so resuming is immediate.
+    ctl(&socket, &["send", r#"{"cmd":"setOn","on":false}"#]);
+    wait_for("paused: direct", 5, || http(SITE).as_deref() == Some("isp 192.0.2.0"));
+    assert_eq!(route_status(&socket, &id), "up", "the tunnel stays up while paused");
+    let (leaked, _, dns) = new_scope("paused");
+    assert!(leaked > 0 && dns == "dns:answered", "paused under Block: a new scope is unmanaged too");
+    ctl(&socket, &["send", r#"{"cmd":"setLocked","appId":"a1","locked":true}"#]);
+    wait_for("paused, locked: blocked", 5, || http(SITE).is_none());
+    assert_eq!(lookup("192.0.2.1", false), None, "a locked app gets no DNS while paused either");
+    ctl(&socket, &["send", r#"{"cmd":"setLocked","appId":"a1","locked":false}"#]);
+    wait_for("paused, unlocked: direct again", 5, || http(SITE).as_deref() == Some("isp 192.0.2.0"));
+    ctl(&socket, &["send", r#"{"cmd":"setLocked","appId":"a1","locked":true}"#]);
+    ctl(&socket, &["send", r#"{"cmd":"setOn","on":true}"#]);
+    wait_for("resumed: through the tunnel at once", 5, || http(SITE).as_deref() == Some("isp 10.9.0.2"));
+    assert_eq!(http(SITE).as_deref(), Some("isp 10.9.0.2"), "locked and on: on its route (the lock only matters while paused)");
+    ctl(&socket, &["send", r#"{"cmd":"setLocked","appId":"a1","locked":false}"#]);
+
     // 2. The tunnel vanishes: blocked at once (never direct), then reconnected
     //    on its own with a new interface, and routing follows its new index.
     let old = nix::net::if_::if_nametoindex(iface.as_str()).unwrap();
