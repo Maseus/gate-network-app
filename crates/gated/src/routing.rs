@@ -149,6 +149,25 @@ pub struct TableSpec {
     pub lan: LanMode,
 }
 
+/// Whether this kernel has IPv6 at all (8.0d). Booted with
+/// `ipv6.disable=1` it doesn't: `/proc/sys/net/ipv6` is missing, and IPv6
+/// rule and route requests fail (`EAFNOSUPPORT`), so routing leaves IPv6
+/// out entirely. With IPv6 merely switched off (`disable_ipv6=1`) the
+/// family is still there and works as usual. Looked at once.
+pub fn ipv6() -> bool {
+    static V6: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V6.get_or_init(|| std::path::Path::new("/proc/sys/net/ipv6").exists())
+}
+
+/// The address families to manage: IPv4, and IPv6 if the kernel has it.
+fn families(v6: bool) -> &'static [bool] {
+    if v6 {
+        &[false, true]
+    } else {
+        &[false]
+    }
+}
+
 /// One user's tables. `iface` names a route's tunnel interface (5.2).
 pub fn user_tables(e: &Engine, slots: &std::collections::HashMap<String, Slot>, iface: impl Fn(&Route) -> Option<String>) -> Vec<TableSpec> {
     e.routes
@@ -214,11 +233,17 @@ pub struct State {
 /// that is up (see [`iface_up`]); routes via one that isn't are left out, so
 /// the blackhole applies until it is.
 pub fn desired(tables: &[TableSpec], lan: &[LanNet], ifindex: impl Fn(&str) -> Option<u32>) -> State {
+    desired_for(tables, lan, ifindex, ipv6())
+}
+
+/// [`desired`], for a kernel with or without IPv6 (8.0d).
+pub fn desired_for(tables: &[TableSpec], lan: &[LanNet], ifindex: impl Fn(&str) -> Option<u32>, v6: bool) -> State {
+    let have_v6 = v6;
     let mut s = State::default();
     for t in tables {
         let table = table_of(t.slot);
         let dns_table = dns_table_of(t.slot);
-        for v6 in [false, true] {
+        for &v6 in families(have_v6) {
             s.rules.insert(RuleEntry { v6, priority: RULE_PRIORITY, fwmark: Some(table), table, dns: None });
             for p in [DnsProto::Udp, DnsProto::Tcp] {
                 s.rules.insert(RuleEntry { v6, priority: DNS_RULE_PRIORITY, fwmark: Some(table), table: dns_table, dns: Some(p) });
@@ -226,14 +251,14 @@ pub fn desired(tables: &[TableSpec], lan: &[LanNet], ifindex: impl Fn(&str) -> O
         }
         let tunnel = t.tunnel.as_deref().and_then(&ifindex);
         for table in [table, dns_table] {
-            for dst in [Net::default_v4(), Net::default_v6()] {
+            for dst in [Net::default_v4(), Net::default_v6()].into_iter().filter(|d| have_v6 || !d.is_v6()) {
                 s.routes.insert(RouteEntry { table, dst, metric: BLACKHOLE_METRIC, kind: Kind::Blackhole });
             }
             if let Some(i) = tunnel {
                 s.routes.insert(RouteEntry { table, dst: Net::default_v4(), metric: TUNNEL_METRIC, kind: Kind::Dev(i) });
             }
         }
-        for l in lan {
+        for l in lan.iter().filter(|l| have_v6 || !l.net.is_v6()) {
             let kind = match t.lan {
                 LanMode::Block => Kind::Blackhole,
                 LanMode::Allow => match ifindex(&l.dev) {
@@ -472,7 +497,7 @@ pub fn lan_nets(main: &[MainRoute], name: impl Fn(u32) -> Option<String>) -> Vec
 pub fn read_main(nl: &mut Netlink) -> io::Result<Vec<MainRoute>> {
     const RT_TABLE_MAIN: u32 = 254;
     let mut out = vec![];
-    for v6 in [false, true] {
+    for &v6 in families(ipv6()) {
         let mut q = RouteMessage::default();
         q.header.address_family = family(v6);
         for m in nl.dump(RouteNetlinkMessage::GetRoute(q))? {
@@ -509,8 +534,13 @@ pub fn name_of(index: u32) -> Option<String> {
 
 /// Gate's current rules and routes, as the kernel has them.
 pub fn read(nl: &mut Netlink) -> io::Result<State> {
+    read_for(nl, ipv6())
+}
+
+/// [`read`], for a kernel with or without IPv6 (8.0d).
+pub fn read_for(nl: &mut Netlink, v6: bool) -> io::Result<State> {
     let mut s = State::default();
-    for v6 in [false, true] {
+    for &v6 in families(v6) {
         let mut q = RuleMessage::default();
         q.header.family = family(v6);
         for m in nl.dump(RouteNetlinkMessage::GetRule(q))? {
@@ -690,7 +720,7 @@ mod tests {
 
     #[test]
     fn tables_hold_blackholes_tunnel_and_lan() {
-        let s = desired(&[spec(1, Some("gate-a"), LanMode::Allow), spec(2, Some("gate-b"), LanMode::Block)], &lan(), up);
+        let s = desired_for(&[spec(1, Some("gate-a"), LanMode::Allow), spec(2, Some("gate-b"), LanMode::Block)], &lan(), up, true);
         let t1 = table_of(Slot(1));
         let t2 = table_of(Slot(2));
         let has = |table, dst: &str, metric, kind| s.routes.contains(&RouteEntry { table, dst: n(dst), metric, kind });
@@ -728,6 +758,23 @@ mod tests {
         }
         const { assert!(DNS_RULE_PRIORITY < RULE_PRIORITY, "the DNS rule comes first") };
         assert!(is_gate_table(d1) && is_gate_table(t1) && !is_gate_table(DNS_TABLE_BASE) && !is_gate_table(254));
+    }
+
+    /// 8.0d: on a kernel without IPv6 nothing IPv6 is asked for (the
+    /// kernel would refuse it all, and enforcing would stop there); IPv4 is
+    /// exactly what it is with IPv6.
+    #[test]
+    fn without_ipv6_only_ipv4() {
+        let specs = [spec(1, Some("gate-a"), LanMode::Allow), spec(2, Some("gate-b"), LanMode::Block)];
+        let with = desired_for(&specs, &lan(), up, true);
+        let without = desired_for(&specs, &lan(), up, false);
+        assert!(!without.rules.iter().any(|r| r.v6), "{:?}", without.rules);
+        assert!(!without.routes.iter().any(|r| r.dst.is_v6()), "{:?}", without.routes);
+        let v4 = |s: &State| (s.rules.iter().filter(|r| !r.v6).cloned().collect::<Vec<_>>(), s.routes.iter().filter(|r| !r.dst.is_v6()).cloned().collect::<Vec<_>>());
+        assert_eq!(v4(&without), v4(&with));
+        assert!(!without.routes.is_empty() && !without.rules.is_empty());
+        assert_eq!(families(false), &[false]);
+        assert_eq!(families(true), &[false, true]);
     }
 
     #[test]

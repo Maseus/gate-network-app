@@ -153,8 +153,8 @@ fn main() {
     let tor_data = state.with_file_name(format!("{}-tor", state.file_name().and_then(|n| n.to_str()).unwrap_or("gate")));
     let tor = gated::tor::TorSetup::new(path.parent().unwrap_or(Path::new("/run/gate")).join("tor"), tor_data);
     let enforcer = enforcing.then(|| {
-        let mut nl = Netlink::open().unwrap_or_else(|e| die(&format!("can't enforce: {e} (gated needs CAP_NET_ADMIN)")));
-        let slots = SlotTable::open(&state, &mut nl).unwrap_or_else(|e| die(&format!("can't enforce: {e} (gated needs CAP_NET_ADMIN)")));
+        let mut nl = Netlink::open().unwrap_or_else(|e| die(&format!("can't enforce: {e}{}", needs_admin(&e))));
+        let slots = SlotTable::open(&state, &mut nl).unwrap_or_else(|e| die(&format!("can't enforce: {e}{}", needs_admin(&e))));
         // Slots numbered afresh: a Gate mark still on a connection names a
         // route of an earlier life, which a new route may now have (6.4).
         if slots.fresh {
@@ -295,6 +295,15 @@ fn main() {
     server.serve(listener);
 }
 
+/// The CAP_NET_ADMIN hint, only when that's what the error is: "needs
+/// CAP_NET_ADMIN" on any failure sent people the wrong way (8.0d).
+fn needs_admin(e: &std::io::Error) -> &'static str {
+    match e.raw_os_error() {
+        Some(nix::libc::EPERM | nix::libc::EACCES) => " (gated needs CAP_NET_ADMIN)",
+        _ => "",
+    }
+}
+
 /// Binds the socket, replacing a stale one but never a live gated's.
 fn bind(path: &Path) -> Result<UnixListener, String> {
     if let Ok(meta) = fs::symlink_metadata(path) {
@@ -354,4 +363,18 @@ fn wg_show(iface: &str) -> std::io::Result<()> {
 fn die(msg: &str) -> ! {
     eprintln!("gated: {msg}");
     process::exit(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_capability_hint_only_for_permission_errors() {
+        let e = |code| std::io::Error::from_raw_os_error(code);
+        assert_eq!(needs_admin(&e(nix::libc::EPERM)), " (gated needs CAP_NET_ADMIN)");
+        assert_eq!(needs_admin(&e(nix::libc::EACCES)), " (gated needs CAP_NET_ADMIN)");
+        assert_eq!(needs_admin(&e(nix::libc::EAFNOSUPPORT)), "", "a kernel without IPv6 isn't a permission problem");
+        assert_eq!(needs_admin(&std::io::Error::other("x")), "");
+    }
 }

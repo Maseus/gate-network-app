@@ -169,4 +169,15 @@ fn in_sandbox() {
     assert!(must("route show table 100").contains("blackhole default"));
     assert!(must("route show table 0x47620001").contains("10.0.0.0/8"));
     assert_eq!(route_get("1.1.1.1", Some(m1)).as_deref(), Some("up0"), "no Gate rule left: main table");
+
+    // ---- 8.0d: told the kernel has no IPv6, reading never asks for IPv6 ----
+    // (such a kernel refuses), so it sees none of Gate's IPv6 rules or routes.
+    must("-6 rule add fwmark 0x47610042 table 0x47610042 priority 9000 proto 71");
+    must("-6 route add blackhole ::/0 table 0x47610042 metric 4000 proto 71");
+    let with = gated::routing::read_for(&mut nl, true).unwrap();
+    let without = gated::routing::read_for(&mut nl, false).unwrap();
+    assert!(with.rules.iter().any(|r| r.v6) && with.routes.iter().any(|r| r.dst.is_v6()), "with IPv6: seen\n{with:?}");
+    assert!(!without.rules.iter().any(|r| r.v6) && !without.routes.iter().any(|r| r.dst.is_v6()), "without IPv6: not asked for\n{without:?}");
+    reconcile(&mut nl, &State::default()).unwrap();
+    assert_eq!(read(&mut nl).unwrap(), State::default(), "and removed again");
 }

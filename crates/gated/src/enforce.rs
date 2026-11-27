@@ -546,23 +546,39 @@ impl Enforcer {
 
 /// Removes everything Gate put in the kernel (uninstall).
 pub fn remove_all() -> io::Result<()> {
-    let have_table = Command::new("nft")
-        .args(["list", "table", "inet", TABLE])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if have_table {
-        nft(&format!("delete table inet {TABLE}\n"))?;
+    let netlink = std::cell::RefCell::new(None::<Netlink>);
+    let with_nl = |f: &dyn Fn(&mut Netlink) -> io::Result<()>| -> io::Result<()> {
+        let mut nl = netlink.borrow_mut();
+        if nl.is_none() {
+            *nl = Some(Netlink::open()?);
+        }
+        f(nl.as_mut().expect("just opened"))
+    };
+    run_all(vec![
+        ("the nftables table", &|| {
+            if table_present() {
+                nft(&format!("delete table inet {TABLE}\n"))?;
+            }
+            Ok(())
+        }),
+        ("the routing rules and tables", &|| with_nl(&|nl| routing::reconcile(nl, &State::default()).map(drop))),
+        ("the tunnel interfaces", &|| with_nl(&|nl| crate::tunnel::remove_stale(nl).map(drop))),
+        // Connections pinned with Gate's marks: nothing will read those marks
+        // again, and a later install would reuse them for other routes (6.4).
+        ("connections pinned by Gate", &|| crate::conntrack::forget_gate_marks()),
+    ])
+}
+
+/// Runs every step even when one fails (8.0d): removing Gate is the way
+/// out, so one part that can't go (a kernel without IPv6, a missing tool)
+/// mustn't leave the others in place. Every failure is reported.
+fn run_all(steps: Vec<(&str, &dyn Fn() -> io::Result<()>)>) -> io::Result<()> {
+    let failed: Vec<String> = steps.into_iter().filter_map(|(what, step)| step().err().map(|e| format!("couldn't remove {what}: {e}"))).collect();
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(io::Error::other(failed.join("; ")))
     }
-    let mut nl = Netlink::open()?;
-    routing::reconcile(&mut nl, &State::default())?;
-    crate::tunnel::remove_stale(&mut nl)?;
-    // Connections pinned with Gate's marks: nothing will read those marks
-    // again, and a later install would reuse them for other routes (6.4).
-    crate::conntrack::forget_gate_marks()?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -706,6 +722,23 @@ mod tests {
         assert!(!index_exists(999_999));
         // While it still exists, the old route stays for the old marks.
         assert!(overlap(&old, &new, |_| true).routes.iter().any(|r| r.kind == Kind::Dev(5)));
+    }
+
+    #[test]
+    fn removal_runs_every_step_and_reports_each_failure() {
+        let ran = std::cell::RefCell::new(vec![]);
+        let step = |name: &'static str, ok: bool| {
+            let ran = &ran;
+            move || -> io::Result<()> {
+                ran.borrow_mut().push(name);
+                if ok { Ok(()) } else { Err(io::Error::other("no")) }
+            }
+        };
+        let (a, b, c, d) = (step("a", true), step("b", false), step("c", true), step("d", false));
+        let e = run_all(vec![("A", &a), ("B", &b), ("C", &c), ("D", &d)]).unwrap_err();
+        assert_eq!(*ran.borrow(), ["a", "b", "c", "d"], "a failure doesn't stop the rest");
+        assert_eq!(e.to_string(), "couldn't remove B: no; couldn't remove D: no");
+        assert!(run_all(vec![("A", &a)]).is_ok());
     }
 
     #[test]
