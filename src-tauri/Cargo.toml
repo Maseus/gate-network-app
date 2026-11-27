@@ -1,5 +1,5 @@
 [package]
-name = "gate"
+name = "gate-app"
 version.workspace = true
 description = "Per-app connection manager"
 edition.workspace = true
