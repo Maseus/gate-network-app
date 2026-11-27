@@ -76,6 +76,12 @@ pub fn load_service(state_dir: &Path, uid: u32, driver: Arc<dyn Driver>, real_tu
         if real_apps {
             e.apps.clear();
         }
+        // On, but Allow direct (8.0a): nothing is blocked until the user
+        // chooses Block. The sample's Block would block a new user's whole
+        // session the moment their app first connects to an enforcing
+        // gated, and a damaged state file would do the same to a user who
+        // had chosen Allow direct.
+        e.policy = gate_core::model::Policy::Direct;
         if real_tunnels {
             gate_core::state::SavedState::capture(&e).restore(today)
         } else {

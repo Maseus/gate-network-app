@@ -24,6 +24,8 @@ export GATE_SOCKET="$D/gated.sock"
 PID=$!
 for _ in $(seq 50); do [ -S "$GATE_SOCKET" ] && break; sleep 0.1; done
 "$GATECTL" status >/dev/null     # uid 0 (us, here): the sample
+# A new user starts on Allow direct (8.0a); these checks are about Block.
+"$GATECTL" send '{"cmd":"setPolicy","policy":"block"}' >/dev/null
 map() { nft list map inet gate app_l5 2>/dev/null | tr -d '\n\t' ; }
 has() { map | grep -q "$1"; }
 # How many elements the map holds. Counted, not searched for: an element

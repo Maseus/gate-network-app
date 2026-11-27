@@ -272,6 +272,8 @@ fn in_sandbox() {
     let (_, r2_dns) = gated::fake::addresses(u16::from_str_radix(&r2[5..], 16).unwrap());
 
     // ---- Unrouted under Block: nothing gets out ----
+    // A new user starts on Allow direct (8.0a); Block is chosen.
+    g.send(r#"{"cmd":"setPolicy","policy":"block"}"#);
     std::thread::sleep(Duration::from_millis(1500));
     assert_eq!(http(SITE), None, "{}", report("unrouted app under Block reached the internet"));
     assert_eq!(dns_udp(&ISP.to_string()), None, "unrouted app under Block resolved a name");
@@ -379,6 +381,13 @@ fn in_sandbox_stats() {
         return; // only meaningful when sandbox_statistics runs it
     }
     let (_world, g) = setup("stats");
+    // Block, as before 8.0a made new users start on Allow direct. Under
+    // Allow direct the app's first connections go out directly before it's
+    // moved to r2, and a late packet of one is then marked into r2 and
+    // counted (1 run in 5 showed 0.056 KB/s "once idle"): review finding #5,
+    // existing connections re-marked mid-flow. To be checked and fixed in
+    // 8.0c, with a test of its own; this test is about the counters.
+    g.send(r#"{"cmd":"setPolicy","policy":"block"}"#);
     let curl = g.app("cli:curl");
     let r2 = g.tunnel("r2");
     g.send(&format!(r#"{{"cmd":"moveApp","appId":"{curl}","routeId":"r2"}}"#));

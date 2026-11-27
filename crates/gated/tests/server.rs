@@ -135,13 +135,14 @@ fn settings_survive_a_gated_restart() {
 
     let first = client(&start_with_state(&dir));
     first.request(Command::RenameRoute { id: "r1".into(), name: "My ISP".into() }).unwrap();
-    first.request(Command::SetPolicy { policy: Policy::Direct }).unwrap();
+    // Block, not the default (8.0a), so the test shows it was saved.
+    first.request(Command::SetPolicy { policy: Policy::Block }).unwrap();
     first.close();
 
     // A second gated with the same state directory, as after a restart.
     let s = snapshot(&client(&start_with_state(&dir)));
     assert_eq!(s.routes[0].name, "My ISP");
-    assert_eq!(s.policy, Policy::Direct);
+    assert_eq!(s.policy, Policy::Block);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -187,4 +188,42 @@ fn client_notices_when_the_connection_ends() {
     c.close();
     rx.recv_timeout(Duration::from_secs(2)).expect("on_close ran");
     assert!(c.request(Command::GetSnapshot).is_err());
+}
+
+/// Roadmap 8.0a: a user gated has never seen, or whose state file is
+/// damaged, starts on and Allow direct: nothing of theirs is blocked until
+/// they choose Block. (The sample's Block blocked a new user's session the
+/// moment their app connected to an enforcing gated.)
+#[test]
+fn a_new_user_starts_on_allow_direct() {
+    for damaged in [false, true] {
+        let dir = std::env::temp_dir().join(format!("gated-newuser-{}-{damaged}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let uid = nix::unistd::getuid().as_raw();
+        if damaged {
+            std::fs::create_dir_all(dir.join(uid.to_string())).unwrap();
+            std::fs::write(dir.join(format!("{uid}/state.json")), "{\"version\":1,\"on\":tr").unwrap();
+        }
+        for (real_tunnels, real_apps) in [(false, false), (true, true)] {
+            let _ = std::fs::remove_file(dir.join(format!("{uid}/state.json")));
+            if damaged {
+                std::fs::write(dir.join(format!("{uid}/state.json")), "{\"version\":1,\"on\":tr").unwrap();
+            }
+            let s = gated::load_service(&dir, uid, Arc::new(MockDriver), real_tunnels, real_apps);
+            let snap = s.snapshot();
+            assert!(snap.on, "on (damaged: {damaged}, enforcing: {real_apps})");
+            assert_eq!(snap.policy, Policy::Direct, "Allow direct (damaged: {damaged}, enforcing: {real_apps})");
+            // And that's what's saved: a restart keeps it.
+            let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join(format!("{uid}/state.json"))).unwrap()).unwrap();
+            assert_eq!((saved["on"].as_bool(), saved["policy"].as_str()), (Some(true), Some("direct")), "saved as such");
+            // No catch-all for the session under Allow direct (6.1).
+            assert_eq!(s.with_engine(|e| gated::enforce::session_catch_all(e, uid)), None);
+        }
+        if damaged {
+            // The damaged file is kept aside, not overwritten.
+            let names: Vec<String> = std::fs::read_dir(dir.join(uid.to_string())).unwrap().filter_map(|e| Some(e.ok()?.file_name().to_string_lossy().into_owned())).collect();
+            assert!(names.iter().any(|n| n != "state.json" && n.starts_with("state.json")), "{names:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
