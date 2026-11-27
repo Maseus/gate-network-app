@@ -63,6 +63,11 @@ fn sandbox_statistics() {
     run_in_sandbox("in_sandbox_stats");
 }
 
+#[test]
+fn sandbox_table_comes_back() {
+    run_in_sandbox("in_sandbox_table");
+}
+
 // ---- Helpers ---------------------------------------------------------------
 
 fn ip(args: &str) {
@@ -431,4 +436,78 @@ fn in_sandbox_stats() {
     // Idle again: throughput back to zero.
     let v: serde_json::Value = serde_json::from_str(&g.ctl(&["json"])).unwrap();
     assert_eq!(v["rates"]["r2"].as_f64(), Some(0.0), "r2's rate once idle");
+}
+
+fn nft(args: &str) -> String {
+    let out = Command::new("nft").args(args.split_whitespace()).output().unwrap();
+    assert!(out.status.success(), "nft {args}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Packets the app sent to SITE that left by the uplink, not a tunnel:
+/// counted in a table of the test's own.
+fn leaked() -> u64 {
+    nft("list counter inet probe leak").split("packets ").nth(1).and_then(|s| s.split_whitespace().next()?.parse().ok()).unwrap_or(0)
+}
+
+/// Roadmap 8.0b: something else removes Gate's table (a firewall manager
+/// deleting it, `systemctl restart nftables` flushing everything) under a
+/// running gated. It's back at once (gated watches nftables), the routed
+/// app goes through its tunnel again, and the gap is a few packets at most.
+#[test]
+fn in_sandbox_table() {
+    if std::env::var_os(INNER).is_none() {
+        return; // only meaningful when sandbox_table_comes_back runs it
+    }
+    let (_world, g) = setup("table");
+    g.send(r#"{"cmd":"setPolicy","policy":"block"}"#);
+    let curl = g.app("cli:curl");
+    let r2 = g.tunnel("r2");
+    g.send(&format!(r#"{{"cmd":"moveApp","appId":"{curl}","routeId":"r2"}}"#));
+    wait_for("the app on r2", 5, || http(SITE).as_deref() == Some(r2.as_str()));
+
+    // An independent count of the app's packets to SITE leaving by the uplink.
+    nft("add table inet probe");
+    nft("add counter inet probe leak");
+    nft("add chain inet probe post { type filter hook postrouting priority 300 ; }");
+    nft(&format!("add rule inet probe post oifname up0 ip daddr {SITE} udp dport 9 counter name leak"));
+    // The app keeps sending, a packet every 5 ms.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let s2 = std::sync::Arc::clone(&stop);
+    let sender = std::thread::spawn(move || {
+        let s = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        while !s2.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = s.send_to(b"x", format!("{SITE}:9"));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(leaked(), 0, "nothing leaks while the table is there");
+
+    for (how, cmd) in [("deleted", "delete table inet gate"), ("flushed", "flush ruleset")] {
+        let present = gated::enforce::table_present;
+        assert!(present());
+        let t = std::time::Instant::now();
+        nft(cmd);
+        while !present() {
+            assert!(t.elapsed() < Duration::from_secs(10), "{how}: the table never came back\n{}", g.log());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let back = t.elapsed();
+        eprintln!("{how}: Gate's table back after {} ms", back.as_millis());
+        // The events make it quick; the 5 s periodic look is only a backstop.
+        assert!(back < Duration::from_secs(2), "{how}: back only after {back:?}\n{}", g.log());
+        wait_for(&format!("{how}: the app on r2 again"), 5, || http(SITE).as_deref() == Some(r2.as_str()));
+        if how == "deleted" {
+            // The probe survived: what got out meanwhile, and nothing after.
+            let gap = leaked();
+            eprintln!("{how}: {gap} packet(s) went out by the uplink while it was gone");
+            assert!(gap <= 20, "{how}: {gap} packets out by the uplink");
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!(leaked(), gap, "{how}: nothing more once it's back");
+        }
+        assert!(g.log().contains("table is gone"), "{how}: gated said what happened\n{}", g.log());
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    sender.join().unwrap();
 }

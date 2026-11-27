@@ -38,6 +38,19 @@ use std::time::{Duration, Instant};
 /// Re-check the kernel's routing this often even when nothing changed, so
 /// something else deleting Gate's routes is repaired.
 const ROUTING_RECHECK: Duration = Duration::from_secs(30);
+/// How often the enforcer makes sure Gate's nft table is still there even
+/// without an nftables event (8.0b): the events are the quick path.
+const TABLE_RECHECK: Duration = Duration::from_secs(5);
+
+/// Whether the kernel has Gate's table. (`nft list tables` is small: it
+/// doesn't print the table's contents.)
+pub fn table_present() -> bool {
+    Command::new("nft")
+        .args(["list", "tables", "inet"])
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).lines().any(|l| l.trim() == format!("table inet {}", ruleset::TABLE)))
+}
 
 // ---- Slots -----------------------------------------------------------------
 
@@ -369,11 +382,34 @@ pub struct Enforcer {
     routing: Option<State>,
     checked: Instant,
     tor_uid: Option<u32>,
+    /// Set when nftables changed (8.0b, `Netlink::watch_nftables`): look
+    /// whether Gate's table is still there.
+    nft_changed: Arc<std::sync::atomic::AtomicBool>,
+    table_checked: Instant,
 }
 
 impl Enforcer {
     pub fn new(nl: Netlink, slots: Arc<SlotTable>, apps: Arc<AppSources>, stats: Arc<Stats>) -> Enforcer {
-        Enforcer { nl, slots, apps, catalog: Catalog::default(), stats, structure: None, elements: None, routing: None, checked: Instant::now(), tor_uid: None }
+        Enforcer {
+            nl,
+            slots,
+            apps,
+            catalog: Catalog::default(),
+            stats,
+            structure: None,
+            elements: None,
+            routing: None,
+            checked: Instant::now(),
+            tor_uid: None,
+            nft_changed: Arc::default(),
+            table_checked: Instant::now(),
+        }
+    }
+
+    /// Set it when nftables changes (8.0b): the next sync looks whether
+    /// Gate's table is still there.
+    pub fn nft_changed(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.nft_changed)
     }
 
     /// The user gated runs tor as (7.4): its connections are never marked.
@@ -421,7 +457,33 @@ impl Enforcer {
     }
 
     /// Brings the kernel in line with `users`. Returns whether it changed anything.
+    ///
+    /// What's in the kernel is known from what gated last applied, so two
+    /// things make it forget that and rebuild everything (8.0b): any failed
+    /// sync (a half-applied state), and Gate's table being gone, which an
+    /// nftables event or the periodic look notices. Without that, a table
+    /// someone else flushed stayed gone: only a change to the table's
+    /// structure would have reloaded it, and refilling its maps failed
+    /// every second.
     pub fn sync(&mut self, users: &[(u32, Arc<Service>)]) -> io::Result<bool> {
+        let event = self.nft_changed.swap(false, std::sync::atomic::Ordering::Relaxed);
+        if self.structure.is_some() && (event || self.table_checked.elapsed() >= TABLE_RECHECK) {
+            self.table_checked = Instant::now();
+            if !table_present() {
+                eprintln!("gated: Gate's nftables table is gone (flushed by something else?); putting it back");
+                self.structure = None;
+                self.elements = None;
+            }
+        }
+        let result = self.sync_inner(users);
+        if result.is_err() {
+            self.structure = None;
+            self.elements = None;
+        }
+        result
+    }
+
+    fn sync_inner(&mut self, users: &[(u32, Arc<Service>)]) -> io::Result<bool> {
         self.apps.scan();
         // Each user's app list follows what runs (decision 15).
         let system = crate::apps::system_locale();

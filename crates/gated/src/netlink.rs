@@ -108,6 +108,33 @@ impl Netlink {
         Ok(())
     }
 
+    /// Calls `f` whenever anything in nftables changes (roadmap 8.0b):
+    /// tables, chains, rules, sets, elements. gated's own changes too; the
+    /// caller only uses it as a cue to check that Gate's table is still
+    /// there, so something else flushing the ruleset (`systemctl restart
+    /// nftables`, a firewall reload) is noticed at once, not at the next
+    /// periodic look. Needs CAP_NET_ADMIN, like enforcing.
+    pub fn watch_nftables(f: impl Fn() + Send + 'static) -> io::Result<()> {
+        const NFNLGRP_NFTABLES: u32 = 7;
+        let mut sock = Socket::new(netlink_sys::protocols::NETLINK_NETFILTER)?;
+        sock.bind(&SocketAddr::new(0, 0))?;
+        sock.add_membership(NFNLGRP_NFTABLES)?;
+        std::thread::spawn(move || {
+            let mut buf = vec![0; 64 * 1024];
+            loop {
+                match sock.recv(&mut &mut buf[..], 0) {
+                    Ok(_) => f(),
+                    Err(e) if e.raw_os_error() == Some(nix::libc::ENOBUFS) => f(),
+                    Err(e) => {
+                        eprintln!("gated: stopped watching nftables: {e}");
+                        return;
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+
     /// Everything the kernel returns for a dump request.
     pub fn dump(&mut self, msg: RouteNetlinkMessage) -> io::Result<Vec<RouteNetlinkMessage>> {
         let seq = self.send(msg, NLM_F_DUMP)?;

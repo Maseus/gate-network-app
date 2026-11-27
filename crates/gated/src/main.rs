@@ -203,6 +203,7 @@ fn main() {
     // OpenVPN's rebuilt profiles and management sockets (7.2): next to the
     // socket, so /run/gate/ovpn for the service.
     let ovpn = gated::ovpn::OvpnSetup::new(path.parent().unwrap_or(Path::new("/run/gate")).join("ovpn"));
+    let wake_on_nft = wake.clone();
     let server = Server::new(move |uid| {
         let watch = |apps: &Arc<AppSources>| gated::attempts::Watch::new(uid, Arc::clone(&tried), Arc::clone(apps));
         let driver: Arc<dyn Driver> = match &kernel {
@@ -221,6 +222,16 @@ fn main() {
     });
 
     if let Some((mut enforcer, ..)) = enforcer {
+        // Gate's table flushed by something else (8.0b): noticed at once.
+        // Not fatal if it can't watch: the enforcer also looks every 5 s.
+        let flag = enforcer.nft_changed();
+        let w = wake_on_nft;
+        if let Err(e) = gated::netlink::Netlink::watch_nftables(move || {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = w.try_send(());
+        }) {
+            eprintln!("gated: can't watch nftables ({e}); checking Gate's table every few seconds instead");
+        }
         // Everyone with saved settings, connected or not: a restart must not
         // drop the rules of users who haven't opened Gate yet.
         for uid in saved_users(&state) {
