@@ -60,7 +60,7 @@ GPID=$!
 for _ in $(seq 20); do [[ -S $GATE_SOCKET ]] && break; sleep 0.5; done
 [[ -S $GATE_SOCKET ]] || { bad "gated didn't start: $(cat "$TMP/gated.log")"; exit 1; }
 sleep 2
-nft list map inet gate app_l5 2>/dev/null | grep -q '"user\.slice' && bad "apps got nft elements under Allow direct" || ok "no app has an nft element: your traffic is untouched"
+grep -q '"user\.slice' <<<"$(nft list map inet gate app_l5 2>/dev/null)" && bad "apps got nft elements under Allow direct" || ok "no app has an nft element: your traffic is untouched"
 
 say "What your Gate lists"
 apps | awk -F'|' '{ printf "    %-40s %-28s %-8s %s\n", $1, $2, $3, $4 }'
@@ -72,7 +72,7 @@ if [[ -n $(field org.kde.kdeconnect.daemon 1) ]]; then
   [[ $(field org.kde.kdeconnect.daemon 4) == background ]] && ok "KDE Connect's daemon (NoDisplay) is a background app" || bad "KDE Connect's daemon isn't background"
 fi
 [[ $(field syncthing.service 4) == background || -z $(field syncthing.service 1) ]] && ok "user services are background" || bad "syncthing.service isn't background"
-apps | grep -q '^kitty-' && bad "a kitty window scope is listed on its own" || ok "kitty's window scopes are part of kitty, not listed apart"
+grep -q '^kitty-' <<<"$(apps)" && bad "a kitty window scope is listed on its own" || ok "kitty's window scopes are part of kitty, not listed apart"
 
 say "Now look at it in the app"
 cat <<EOF

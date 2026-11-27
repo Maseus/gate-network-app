@@ -76,7 +76,7 @@ fi
 say "1. Open Firefox now, from the app launcher (not from a terminal). Waiting up to 2 minutes"
 if wait_for 120 firefox_on; then
   ok "Firefox appeared: $(elements | grep '/app-firefox[@-]' | head -1)"
-  elements | grep '/app-firefox[@-]' | grep -q ' 0x47610001$' && ok "on the Direct route's mark" || bad "not on Direct's mark"
+  grep -q ' 0x47610001$' <<<"$(elements | grep '/app-firefox[@-]')" && ok "on the Direct route's mark" || bad "not on Direct's mark"
   grep -q "uid $USER_ID: firefox started" "$TMP/gated.log" && ok "logged as started" || bad "no 'started' log line"
 else
   bad "Firefox didn't appear in 2 minutes"

@@ -29,7 +29,7 @@ GATECTL=$ROOT/target/debug/gatectl
 command -v openvpn >/dev/null || { echo "openvpn isn't installed" >&2; exit 1; }
 runuser -u "$USER_NAME" -- test -r "$PROFILE" || { echo "$PROFILE isn't readable by $USER_NAME" >&2; exit 1; }
 nft list table inet gate >/dev/null 2>&1 && { echo "an inet gate table already exists (is an enforcing gated running?); not touching it" >&2; exit 1; }
-ip -o link | grep -q ': gate-' && { echo "gate-* interfaces already exist; not touching them" >&2; exit 1; }
+grep -q ': gate-' <<<"$(ip -o link)" && { echo "gate-* interfaces already exist; not touching them" >&2; exit 1; }
 
 TMP=$(mktemp -d /tmp/gate-ov.XXXX)
 chmod 755 "$TMP"
@@ -50,7 +50,7 @@ cleanup() {
   for p in $(gate_openvpns); do kill "$p" 2>/dev/null; done
   run "$GATED" --remove-rules
   rm -rf "$TMP"
-  ip -o link | grep -q ': gate-' && bad "a gate-* interface is still there" || ok "no gate-* interface left"
+  grep -q ': gate-' <<<"$(ip -o link)" && bad "a gate-* interface is still there" || ok "no gate-* interface left"
   [[ -z $(gate_openvpns) ]] && ok "no openvpn left running" || bad "an openvpn is still running"
   printf '\n%d passed, %d failed\n' "$pass" "$fail"
 }
@@ -137,7 +137,7 @@ OUT=$(send_creds "$ID" "$U" "$P")
 unset P
 [[ $OUT == ok* ]] && ok "stored" || bad "refused: $OUT"
 [[ $(stat -c '%a %U' "$TMP/state/$USER_ID/wg/$ID.auth") == "600 root" ]] && ok "kept root-only (0600)" || bad "kept with $(stat -c '%a %U' "$TMP/state/$USER_ID/wg/$ID.auth")"
-json | grep -qF "$U" && bad "the username shows up in snapshots" || ok "never sent back to the app"
+grep -qF "$U" <<<"$(json)" && bad "the username shows up in snapshots" || ok "never sent back to the app"
 
 say "Connecting (it retries by itself after a sign-in error, once new ones are stored)"
 sleep 1
@@ -154,7 +154,7 @@ IFACE=$(python3 -I -c 'import json,sys; print("gate-%04x" % json.load(open(sys.a
 say "The tunnel ($IFACE)"
 ip -d -o link show dev "$IFACE" | grep -o ' mtu [0-9]*' | sed 's/^ //' | tr '\n' ' ' | sed 's/^/    /'; echo
 ip -o addr show dev "$IFACE" | awk '{ print "    address: " $4 }'
-ip -o addr show dev "$IFACE" | grep -q 'inet .*/32 .*noprefixroute' && ok "an address with no prefix route" || bad "unexpected addresses on $IFACE"
+grep -q 'inet .*/32 .*noprefixroute' <<<"$(ip -o addr show dev "$IFACE")" && ok "an address with no prefix route" || bad "unexpected addresses on $IFACE"
 OVPN_PID=$(gate_openvpns | head -1)
 if [[ -n $OVPN_PID ]]; then
   CMD=$(tr '\0' ' ' </proc/"$OVPN_PID"/cmdline)
@@ -162,7 +162,7 @@ if [[ -n $OVPN_PID ]]; then
     grep -qF -- "$opt" <<<"$CMD" && ok "openvpn runs with $opt" || bad "openvpn runs without $opt"
   done
   # -a: openvpn's UDP socket (nobind) isn't a connected one.
-  if ss -uanp 2>/dev/null | grep -q "pid=$OVPN_PID" || ss -tanp 2>/dev/null | grep -q "pid=$OVPN_PID"; then
+  if grep -q "pid=$OVPN_PID" <<<"$(ss -uanp 2>/dev/null)" || grep -q "pid=$OVPN_PID" <<<"$(ss -tanp 2>/dev/null)"; then
     ok "openvpn has its socket to the server"
   else
     info "couldn't see openvpn's socket in ss"
@@ -174,7 +174,7 @@ grep -q '^up\|^script-security\|^route \|^redirect-gateway' "$TMP/ovpn/$IFACE.ov
   || ok "the profile openvpn got has no scripts, routes or DNS options"
 [[ $(cat /proc/sys/net/ipv4/conf/"$IFACE"/rp_filter) == 2 && $(cat /proc/sys/net/ipv4/conf/"$IFACE"/route_localnet) == 1 ]] \
   && ok "rp_filter=2, route_localnet=1 on $IFACE" || bad "sysctls on $IFACE are wrong"
-ip -4 route show table all dev "$IFACE" | grep -q '^default .*table' && ok "the route's own table sends to $IFACE" || bad "no default route to $IFACE in Gate's table"
+grep -q '^default .*table' <<<"$(ip -4 route show table all dev "$IFACE")" && ok "the route's own table sends to $IFACE" || bad "no default route to $IFACE in Gate's table"
 [[ $(main_routes) == "$BEFORE" ]] && ok "your main routing table is unchanged (the server's pushed routes were ignored)" || { bad "the main routing table changed:"; diff <(echo "$BEFORE") <(main_routes) | sed 's/^/    /'; }
 [[ $(dns_state) == "$DNS_BEFORE" ]] && ok "your system DNS is unchanged (resolv.conf and resolved)" || { bad "your system DNS changed:"; diff <(echo "$DNS_BEFORE") <(dns_state) | sed 's/^/    /'; }
 DNS=$(route_field "$ID" tunnelDns)

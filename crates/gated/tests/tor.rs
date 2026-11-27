@@ -63,6 +63,88 @@ fn sandbox_tor() {
     assert!(out.status.success() && text.contains("1 passed") && text.contains("all checks passed"), "{text}");
 }
 
+/// The same in a sandbox that also maps subordinate uids (`unshare
+/// --map-auto`), so the `tor` user exists in it and gated, root there, can
+/// become it: the path a real root gated takes. Skips without subordinate
+/// ids or a `tor` user.
+#[test]
+fn sandbox_tor_as_its_own_user() {
+    if std::env::var_os(INNER).is_some() {
+        return;
+    }
+    let Ok(Some(tor)) = nix::unistd::User::from_name("tor") else {
+        assert!(!require(), "no tor user");
+        return eprintln!("SKIPPED: no tor user");
+    };
+    let out = Command::new("unshare")
+        .args(["--map-auto", "--map-root-user", "-n"])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", "in_sandbox_own_user", "--nocapture", "--test-threads=1"])
+        .env(INNER, "1")
+        .output();
+    let out = match out {
+        Ok(o) => o,
+        Err(e) => return eprintln!("SKIPPED: no unshare ({e})"),
+    };
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    // No subordinate ids for this user: newuidmap refuses. Not something a test can fix.
+    if text.starts_with("unshare:") {
+        return eprintln!("SKIPPED: {text}");
+    }
+    assert!(out.status.success() && text.contains("1 passed") && text.contains("own user: all checks passed"), "tor uid {}:\n{text}", tor.uid);
+}
+
+#[test]
+fn in_sandbox_own_user() {
+    if std::env::var_os(INNER).is_none() {
+        return;
+    }
+    assert!(Command::new("ip").args(["link", "set", "lo", "up"]).status().unwrap().success());
+    let tor = nix::unistd::User::from_name("tor").unwrap().unwrap();
+    let dir = std::env::temp_dir().join(format!("gate-tor-user-{}", std::process::id()));
+    let run = PathBuf::from(format!("/tmp/gtu-{}", std::process::id()));
+    let _tidy = Tidy(vec![dir.clone(), run.clone()]);
+    std::fs::create_dir_all(&dir).unwrap();
+    // A temp dir anyone may pass through, like /var/lib.
+    assert!(Command::new("chmod").args(["755", dir.to_str().unwrap()]).status().unwrap().success());
+
+    let mut setup = TorSetup::new(run.clone(), dir.join("gate-tor"));
+    assert_eq!(setup.user, Some((tor.uid.as_raw(), tor.gid.as_raw())), "root here, and the tor user is mapped: tor runs as it");
+    assert_eq!(setup.uid(), Some(tor.uid.as_raw()), "so its uid is exempt in the ruleset");
+    setup.connect_timeout = Duration::from_secs(6);
+
+    // Watch the tor process's uid while the connect runs.
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+    let run2 = run.clone();
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            for pid in tors(&run2) {
+                if let Ok(s) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
+                    if let Some(l) = s.lines().find(|l| l.starts_with("Uid:")) {
+                        let _ = seen_tx.send(l.split_whitespace().skip(1).map(|n| n.parse::<u32>().unwrap()).collect::<Vec<_>>());
+                        return;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    let e = gated::tor::connect(&setup, UID, "r1", 7).err().expect("no network: it can't bootstrap");
+    // A network error means tor read its torrc and opened its data
+    // directory and control socket as its own user: the directories
+    // above them let it through (0711), its own are its (0700).
+    assert_eq!(e.0, ErrorKind::Network, "{e:?}");
+    assert!(e.1.contains("Network is unreachable"), "{}", e.1);
+    let uids = seen_rx.recv_timeout(Duration::from_secs(1)).expect("saw the tor process");
+    assert!(uids.iter().all(|u| *u == tor.uid.as_raw()), "real, effective, saved and fs uid are tor's: {uids:?}");
+    let data = dir.join("gate-tor/1000/r1");
+    assert_eq!(std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&data).unwrap()), tor.uid.as_raw(), "its data directory is its own");
+    assert_eq!(std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(dir.join("gate-tor")).unwrap()), 0, "the levels above stay root's");
+    wait_for("tor to exit", 5, || tors(&run).is_empty());
+    println!("tor sandbox, own user: all checks passed");
+}
+
 /// Enough of tor for gated: reads its torrc, opens the control socket and
 /// two listening ports, answers the commands gated sends, reports
 /// bootstrap 100 a moment after SETEVENTS, reports the network down on

@@ -25,7 +25,7 @@ GATECTL=$ROOT/target/debug/gatectl
 [[ -x $GATED && -x $GATECTL ]] || { echo "build first, as yourself: cargo build -p gated" >&2; exit 1; }
 runuser -u "$USER_NAME" -- test -r "$CONF" || { echo "$CONF isn't readable by $USER_NAME" >&2; exit 1; }
 nft list table inet gate >/dev/null 2>&1 && { echo "an inet gate table already exists (is an enforcing gated running?); not touching it" >&2; exit 1; }
-ip -o link | grep -q ': gate-' && { echo "gate-* interfaces already exist; not touching them" >&2; exit 1; }
+grep -q ': gate-' <<<"$(ip -o link)" && { echo "gate-* interfaces already exist; not touching them" >&2; exit 1; }
 
 APPS=/sys/fs/cgroup/user.slice/user-$USER_ID.slice/user@$USER_ID.service/app.slice
 TMP=$(mktemp -d /tmp/gate-leak.XXXX)
@@ -46,7 +46,7 @@ cleanup() {
   [[ -n $GPID ]] && kill "$GPID" 2>/dev/null && wait "$GPID" 2>/dev/null
   run "$GATED" --remove-rules
   rm -rf "$TMP"
-  ip -o link | grep -q ': gate-' && bad "a gate-* interface is still there" || ok "no gate-* interface left; Firefox is back on your normal connection (reload its tabs)"
+  grep -q ': gate-' <<<"$(ip -o link)" && bad "a gate-* interface is still there" || ok "no gate-* interface left; Firefox is back on your normal connection (reload its tabs)"
   printf '\n%d passed, %d failed\n' "$pass" "$fail"
 }
 trap cleanup EXIT

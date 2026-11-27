@@ -115,7 +115,7 @@ out=$(new_scope block)
 n=$(watch_count)
 (( n == 0 )) && ok "a new scope sent nothing out, not even in its first moments (start-up race closed)" || bad "a new scope got $n packets out under Block"
 [[ $out == dns:none ]] && ok "it got no DNS (decision 9)" || bad "its lookup: $out"
-snap | grep -q "gate-race-block-$$" && info "gated listed it (as a transient app) while it ran" || true
+grep -q "gate-race-block-$$" <<<"$(snap)" && info "gated listed it (as a transient app) while it ran" || true
 # The login session's scope: not an app, nothing to route; blocked under Block.
 LOGIN=$(ls -d "$SESSION"/session-*.scope 2>/dev/null | head -1)
 if [[ -n $LOGIN ]]; then

@@ -65,7 +65,7 @@ GPID=$!
 for _ in $(seq 20); do [[ -S $GATE_SOCKET ]] && break; sleep 0.5; done
 [[ -S $GATE_SOCKET ]] || { bad "gated didn't start: $(cat "$TMP/gated.log")"; exit 1; }
 sleep 2
-nft list map inet gate app_l5 2>/dev/null | grep -q '"user\.slice' && bad "apps got nft elements under Allow direct" || ok "no app has an nft element: your traffic is untouched"
+grep -q '"user\.slice' <<<"$(nft list map inet gate app_l5 2>/dev/null)" && bad "apps got nft elements under Allow direct" || ok "no app has an nft element: your traffic is untouched"
 
 say "Your icon theme"
 as_user "$ICONS" kitty | awk 'NR == 1' | sed 's/^/    /'

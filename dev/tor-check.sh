@@ -97,7 +97,7 @@ else
 fi
 TOR_PID=$(gate_tors | head -1)
 [[ $(ps -o user= -p "$TOR_PID" 2>/dev/null) == tor ]] && ok "tor runs as the tor user, not root" || bad "tor runs as $(ps -o user= -p "$TOR_PID")"
-nft list chain inet gate mark_out | grep -q "meta skuid $(id -u tor) return" && ok "tor's own connections are exempt from marking (by its uid)" || bad "no exemption for tor's uid in the ruleset"
+grep -q "meta skuid $(id -u tor) return" <<<"$(nft list chain inet gate mark_out)" && ok "tor's own connections are exempt from marking (by its uid)" || bad "no exemption for tor's uid in the ruleset"
 [[ $(main_routes) == "$BEFORE" ]] && ok "your main routing table is unchanged" || bad "the main routing table changed"
 [[ $(dns_state) == "$DNS_BEFORE" ]] && ok "your system DNS is unchanged" || bad "your system DNS changed"
 
@@ -110,11 +110,6 @@ V=$(via_tor)
 [[ $V == true* ]] && ok "check.torproject.org: gate run curl came through Tor (exit ${V#true })" || bad "gate run curl: check.torproject.org said '${V:-no answer}'"
 D=$(direct)
 [[ $D == false ]] && ok "check.torproject.org: plain curl in this terminal did not (nothing else affected)" || bad "plain curl: '${D:-no answer}' (expected false)"
-if as_user "$GATE" run curl -s -m 60 -o /dev/null -w '%{http_code}' "$ONION" 2>/dev/null | grep -q '^[23]'; then
-  ok "the Tor Project's .onion site loads through the route"
-else
-  info "the .onion site didn't load in 60 s (onion services can be slow; the check above is what counts)"
-fi
 N=$(nft list counter inet gate "tx_$(python3 -I -c 'import json,sys; print("%04x" % json.load(open(sys.argv[1]))["slots"][sys.argv[2]])' "$TMP/state/slots.json" "$USER_ID/$TOR")" | awk '/bytes/{print $4}')
 [[ ${N:-0} -gt 0 ]] && ok "the route counts its traffic ($N bytes sent to tor)" || bad "the route's counter is 0"
 
@@ -131,6 +126,14 @@ try:
 except OSError as e:
     print("refused:", e.strerror)' 2>&1)
 [[ $OUT == refused:* ]] && ok "UDP to the internet refused ($OUT)" || bad "UDP from a Tor app: $OUT"
+
+say ".onion names through the route"
+V=$(as_user "$GATE" run python3 -I -c '
+import sys, urllib.request
+try: print(urllib.request.urlopen(sys.argv[1], timeout=90).status)
+except Exception as e: print(type(e).__name__, e)' "$ONION" 2>&1)
+# (curl refuses .onion names on principle, RFC 7686; an ordinary program resolves them, and tor answers.)
+[[ $V =~ ^[23][0-9][0-9]$ ]] && ok "the Tor Project's .onion site loads through the route (HTTP $V, from python3)" || bad "the .onion site didn't load: $V"
 
 say "tor killed: the route's apps fail instead of going direct, then it comes back"
 run kill -9 "$TOR_PID"

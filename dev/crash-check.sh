@@ -23,7 +23,7 @@ GATECTL=$ROOT/target/debug/gatectl
 [[ -x $GATED && -x $GATECTL ]] || { echo "build first, as yourself: cargo build -p gated" >&2; exit 1; }
 runuser -u "$USER_NAME" -- test -r "$CONF" || { echo "$CONF isn't readable by $USER_NAME" >&2; exit 1; }
 nft list table inet gate >/dev/null 2>&1 && { echo "an inet gate table already exists (is an enforcing gated running?); not touching it" >&2; exit 1; }
-ip -o link | grep -q ': gate-' && { echo "gate-* interfaces already exist; not touching them" >&2; exit 1; }
+grep -q ': gate-' <<<"$(ip -o link)" && { echo "gate-* interfaces already exist; not touching them" >&2; exit 1; }
 
 TMP=$(mktemp -d /tmp/gate-crash.XXXX)
 chmod 755 "$TMP"
@@ -47,7 +47,7 @@ cleanup() {
   run "$GATED" --remove-rules
   [[ -f /sys/fs/cgroup/$CG/cgroup.procs ]] && xargs -r kill < "/sys/fs/cgroup/$CG/cgroup.procs" 2>/dev/null
   rm -rf "$TMP"
-  ip -o link | grep -q ': gate-' && bad "a gate-* interface is still there" || ok "no gate-* interface left"
+  grep -q ': gate-' <<<"$(ip -o link)" && bad "a gate-* interface is still there" || ok "no gate-* interface left"
   curl -s -m 5 -o /dev/null "$SITE" && ok "your session reaches the internet again" || bad "the internet doesn't work after cleanup"
   printf '\n%d passed, %d failed\n' "$pass" "$fail"
 }

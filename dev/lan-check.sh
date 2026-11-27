@@ -25,7 +25,7 @@ GATECTL=$ROOT/target/debug/gatectl
 [[ -x $GATED && -x $GATECTL ]] || { echo "build first, as yourself: cargo build -p gated" >&2; exit 1; }
 runuser -u "$USER_NAME" -- test -r "$CONF" || { echo "$CONF isn't readable by $USER_NAME" >&2; exit 1; }
 nft list table inet gate >/dev/null 2>&1 && { echo "an inet gate table already exists (is an enforcing gated running?); not touching it" >&2; exit 1; }
-ip -o link | grep -q ': gate-' && { echo "gate-* interfaces already exist; not touching them" >&2; exit 1; }
+grep -q ': gate-' <<<"$(ip -o link)" && { echo "gate-* interfaces already exist; not touching them" >&2; exit 1; }
 
 TMP=$(mktemp -d /tmp/gate-lan.XXXX)
 chmod 755 "$TMP"
@@ -48,7 +48,7 @@ cleanup() {
   run "$GATED" --remove-rules
   [[ -f /sys/fs/cgroup/$CG/cgroup.procs ]] && xargs -r kill < "/sys/fs/cgroup/$CG/cgroup.procs" 2>/dev/null
   rm -rf "$TMP"
-  ip -o link | grep -q ': gate-' && bad "a gate-* interface is still there" || ok "no gate-* interface left"
+  grep -q ': gate-' <<<"$(ip -o link)" && bad "a gate-* interface is still there" || ok "no gate-* interface left"
   printf '\n%d passed, %d failed\n' "$pass" "$fail"
 }
 trap cleanup EXIT
@@ -143,7 +143,7 @@ info "route $ID is up on $IFACE; its table is $TABLE"
 say "1. Local network: Allow (the default)"
 [[ $(route lan) == allow ]] && ok "the route's setting is Allow" || bad "the route's setting is $(route lan)"
 lan_entries | sed 's/^/    /'
-lan_entries | grep -q "dev $(uplink)" && ok "the route's table sends your local network to $(uplink)" || bad "no local network entries in the route's table"
+grep -q "dev $(uplink)" <<<"$(lan_entries)" && ok "the route's table sends your local network to $(uplink)" || bad "no local network entries in the route's table"
 app_pings "$ROUTER" && ok "the app reaches your router ($ROUTER) directly" || bad "the app can't reach your router under Allow"
 through_tunnel && ok "the internet still goes through the tunnel" || bad "the internet didn't go through the tunnel"
 n=$(mdns_out); (( n > 0 )) && ok "mDNS goes out on $(uplink) ($n packets): casting/discovery works" || bad "no mDNS out under Allow"

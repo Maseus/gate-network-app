@@ -46,7 +46,7 @@ cleanup() {
   [[ -f /sys/fs/cgroup/$CG/cgroup.procs ]] && xargs -r kill < "/sys/fs/cgroup/$CG/cgroup.procs" 2>/dev/null
   rm -rf "$TMP"
   nft list table inet gate >/dev/null 2>&1 && echo "  WARNING: the inet gate table is still there"
-  ip rule show | grep -q 'proto 71' && echo "  WARNING: Gate ip rules are still there"
+  grep -q 'proto 71' <<<"$(ip rule show)" && echo "  WARNING: Gate ip rules are still there"
   printf '\n%d passed, %d failed\n' "$pass" "$fail"
 }
 trap cleanup EXIT
@@ -63,7 +63,7 @@ status() { "$GATECTL" status | awk -v r="$1" '$1 == r { for (i=2;i<=NF;i++) if (
 wait_until() { local n=$1; shift; for _ in $(seq "$n"); do "$@" && return 0; sleep 0.5; done; return 1; }
 app_gets() { [ "$(who in_app)" = "$1" ]; }
 route_is() { [ "$(status "$1")" = "$2" ]; }
-no_tunnels() { ! ip -o link | grep -q 'gate-[0-9a-f]\{4\}'; }
+no_tunnels() { ! grep -q 'gate-[0-9a-f]\{4\}' <<<"$(ip -o link)"; }
 
 say "Setting up"
 run runuser -u "$USER_NAME" -- env XDG_RUNTIME_DIR=/run/user/$USER_ID \

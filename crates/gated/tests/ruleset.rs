@@ -490,3 +490,90 @@ time.sleep(6)' & O=$!
     assert!(has("tor-died", "TCP 198.51.100.10:80 ConnectionRefusedError"), "{ctx}");
     assert!(!section("tor-died").contains("UDP 192.168.1.1:53 sent ok") && probe("tor-died", "DIED").0 == 0, "{ctx}");
 }
+
+/// Roadmap 7.4: tor's own connections are never sent to tor, whatever
+/// cgroup it's in (it runs as its own user; `meta skuid`). Needs a sandbox
+/// that maps subordinate uids too (`unshare --map-auto`), so a second user
+/// exists: a process as `tor`'s uid in this test's own cgroup, which is on
+/// a Tor route. With the exemption it goes out the uplink; without it (the
+/// control run) it's redirected like the app.
+#[test]
+fn sandbox_tor_own_connections_go_out() {
+    let own = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let own = own.trim().strip_prefix("0::/").unwrap_or("").to_string();
+    if cgroup_level(&own) != Some(5) {
+        return eprintln!("SKIPPED: not running in an app cgroup ({own:?})");
+    }
+    let Ok(Some(tor)) = nix::unistd::User::from_name("tor") else { return eprintln!("SKIPPED: no tor user") };
+    let uid = tor.uid.as_raw();
+    let rules = |tor_uid| Rules {
+        routes: vec![RouteRules { slot: Slot(5), dns: Dns::Server("127.0.0.1:9998".parse().unwrap()), lan: LanMode::Block, tor: Some(TorPorts { trans: 9999, dns: 9998 }) }],
+        apps: vec![AppRules { cgroup: own.clone(), target: Target::Route(Slot(5)) }],
+        tor_uid,
+    };
+    let sh = r#"
+        set -e
+        ip link set lo up
+        ip link add isp0 type veth peer name isp1; ip addr add 192.0.2.2/24 dev isp0; ip link set isp0 up; ip link set isp1 up
+        ip route add default via 192.0.2.1
+        ip neigh add 192.0.2.1 lladdr 02:00:00:00:00:01 dev isp0
+        ip route add blackhole default table 0x47610005 metric 4000
+        ip rule add fwmark 0x47610005 table 0x47610005 priority 9000
+        nft add table inet probe
+        nft add chain inet probe post '{ type filter hook postrouting priority 100; }'
+        # One destination and one counter per case: a late retransmit can't land in another's count.
+        n=0
+        for d in 198.51.100.11 198.51.100.12 198.51.100.13 198.51.100.14; do
+          n=$((n+1)); nft add counter inet probe up$n; nft add rule inet probe post oifname isp0 ip daddr $d counter name up$n
+        done
+        python3 -I -c '
+import socket
+t = socket.socket(); t.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); t.bind(("127.0.0.1", 9999)); t.listen(16)
+while True:
+    c, _ = t.accept(); print("REDIRECTED", flush=True); c.close()' & L=$!
+        sleep 0.3
+        # As uid $TORUID (setuid after fork: same cgroup), then as the app itself.
+        conn() { python3 -I -c '
+import os, socket, sys
+if sys.argv[1] != "0":
+    os.setgroups([]); os.setgid(int(sys.argv[1])); os.setuid(int(sys.argv[1]))
+s = socket.socket(); s.settimeout(1)
+try: s.connect((sys.argv[2], 80))
+except Exception: pass' "$1" "$2"; }
+        up() { nft list counter inet probe "up$1" | awk '/packets/{print $2}'; }
+        printf '%s\n' "$WITH" | nft -f -
+        echo "@@ exempt tor"; conn "$TORUID" 198.51.100.11; sleep 0.2; echo "UP $(up 1)"
+        echo "@@ exempt app"; conn 0 198.51.100.12; sleep 0.2; echo "UP $(up 2)"
+        printf '%s\n' "$WITHOUT" | nft -f -
+        echo "@@ control tor"; conn "$TORUID" 198.51.100.13; sleep 0.2; echo "UP $(up 3)"
+        echo "@@ control app"; conn 0 198.51.100.14; sleep 0.2; echo "UP $(up 4)"
+        kill $L
+    "#;
+    let out = Command::new("unshare")
+        .args(["--map-auto", "--map-root-user", "-n", "sh", "-c", sh])
+        .env("WITH", ruleset(&rules(Some(uid))).unwrap())
+        .env("WITHOUT", ruleset(&rules(None)).unwrap())
+        .env("TORUID", uid.to_string())
+        .output();
+    let out = match out {
+        Ok(o) => o,
+        Err(e) => return eprintln!("SKIPPED: no unshare ({e})"),
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let err = String::from_utf8_lossy(&out.stderr);
+    // No subordinate ids for this user: newuidmap refuses.
+    if !out.status.success() && err.starts_with("unshare:") {
+        return eprintln!("SKIPPED: {err}");
+    }
+    assert!(out.status.success(), "{stdout}\n{err}");
+    let part = |name: &str| {
+        let s = stdout.find(&format!("@@ {name}\n")).unwrap_or_else(|| panic!("no {name}:\n{stdout}"));
+        let rest = &stdout[s + name.len() + 4..];
+        rest[..rest.find("@@ ").unwrap_or(rest.len())].to_string()
+    };
+    let up = |name: &str| part(name).lines().find_map(|l| l.strip_prefix("UP ")?.parse::<u64>().ok()).unwrap();
+    let ctx = format!("\n{stdout}\n{err}");
+    assert!(up("exempt tor") > 0 && !part("exempt tor").contains("REDIRECTED"), "tor's own connection goes out the uplink{ctx}");
+    assert!(part("exempt app").contains("REDIRECTED") && up("exempt app") == 0, "the app itself still goes to tor{ctx}");
+    assert!(part("control tor").contains("REDIRECTED") && up("control tor") == 0, "control: without the exemption tor's uid is redirected too{ctx}");
+}

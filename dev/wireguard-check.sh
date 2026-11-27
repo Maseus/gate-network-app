@@ -24,7 +24,7 @@ GATECTL=$ROOT/target/debug/gatectl
 [[ -x $GATED && -x $GATECTL ]] || { echo "build first, as yourself: cargo build -p gated" >&2; exit 1; }
 runuser -u "$USER_NAME" -- test -r "$CONF" || { echo "$CONF isn't readable by $USER_NAME" >&2; exit 1; }
 nft list table inet gate >/dev/null 2>&1 && { echo "an inet gate table already exists (is an enforcing gated running?); not touching it" >&2; exit 1; }
-ip -o link | grep -q ': gate-' && { echo "gate-* interfaces already exist; not touching them" >&2; exit 1; }
+grep -q ': gate-' <<<"$(ip -o link)" && { echo "gate-* interfaces already exist; not touching them" >&2; exit 1; }
 
 TMP=$(mktemp -d /tmp/gate-wg.XXXX)
 chmod 755 "$TMP"
@@ -42,7 +42,7 @@ cleanup() {
   [[ -n $GPID ]] && kill "$GPID" 2>/dev/null && wait "$GPID" 2>/dev/null
   run "$GATED" --remove-rules
   rm -rf "$TMP"
-  ip -o link | grep -q ': gate-' && bad "a gate-* interface is still there" || ok "no gate-* interface left"
+  grep -q ': gate-' <<<"$(ip -o link)" && bad "a gate-* interface is still there" || ok "no gate-* interface left"
   printf '\n%d passed, %d failed\n' "$pass" "$fail"
 }
 trap cleanup EXIT
@@ -98,7 +98,7 @@ ip -o addr show dev "$IFACE" | awk '{ print "    address: " $4 }'
 grep -q 'latest handshake: [0-9]* s ago' <<<"$SHOW" && ok "the kernel has a handshake with the server" || bad "no handshake in the kernel's view"
 [[ $(cat /proc/sys/net/ipv4/conf/"$IFACE"/rp_filter) == 2 && $(cat /proc/sys/net/ipv4/conf/"$IFACE"/route_localnet) == 1 ]] \
   && ok "rp_filter=2, route_localnet=1 on $IFACE" || bad "sysctls on $IFACE are wrong"
-ip -4 route show table all dev "$IFACE" | grep -q '^default .*table' && ok "the route's own table sends to $IFACE" || bad "no default route to $IFACE in Gate's table"
+grep -q '^default .*table' <<<"$(ip -4 route show table all dev "$IFACE")" && ok "the route's own table sends to $IFACE" || bad "no default route to $IFACE in Gate's table"
 [[ $(main_routes) == "$BEFORE" ]] && ok "your main routing table is unchanged (nothing else goes through the tunnel)" || { bad "the main routing table changed:"; diff <(echo "$BEFORE") <(main_routes) | sed 's/^/    /'; }
 DNS=$(route_field "$ID" tunnelDns)
 if [[ -n $DNS ]]; then
