@@ -80,9 +80,20 @@ cat <<EOT
    c. Leave the name empty, look at its placeholder and the preview, and
       press Add route.
 
-  Waiting for the route (up to 10 minutes) ...
+  Add it only once, as Proton. Waiting for the route (up to 10 minutes) ...
 EOT
-wait_until 1200 test -n "$(proton_route)" || { bad "no Proton route was added"; exit 1; }
+# Say so if a route arrives as WireGuard instead (added before switching the type).
+warned=
+for _ in $(seq 1200); do
+  [[ -n $(proton_route) ]] && break
+  WG=$(json | python3 -I -c 'import json,sys; print(next((r["name"] for r in json.load(sys.stdin)["routes"] if r["type"] == "wg"), ""))')
+  if [[ -n $WG && -z $warned ]]; then
+    info "a WireGuard route \"$WG\" arrived, not a Proton one: delete it in the app, then add the file again and click \"Use the Proton type\" before Add route"
+    warned=1
+  fi
+  sleep 0.5
+done
+[[ -n $(proton_route) ]] || { bad "no Proton route was added"; exit 1; }
 ID=$(proton_route)
 ok "a Proton route arrived: $ID"
 ask "Did the preview say \"This is one of Proton's configs\" while the type was WireGuard?" "the dialog recognised a Proton file under WireGuard"
