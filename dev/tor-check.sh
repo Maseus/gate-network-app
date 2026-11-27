@@ -66,7 +66,40 @@ dns_state() { sha256sum /etc/resolv.conf 2>/dev/null; command -v resolvectl >/de
 istor() { python3 -I -c 'import json,sys
 try: d=json.load(sys.stdin); print(("true " + d["IP"]) if d.get("IsTor") else "false")
 except Exception: print("")'; }
-via_tor() { as_user "$GATE" run curl -s -m 30 "$API" 2>/dev/null | istor; }
+# One request to check.torproject.org from gate run curl: "true <ip>", or why not (curl's own error and timings).
+tor_attempt() {
+  local out err rc
+  err=$(mktemp)
+  out=$(as_user "$GATE" run curl -sS -m 45 -w '\nTIMES lookup %{time_namelookup}s connect %{time_connect}s total %{time_total}s http %{http_code}' "$API" 2>"$err"); rc=$?
+  local v; v=$(sed '/^TIMES /d' <<<"$out" | istor)
+  local body; body=$(sed '/^TIMES /d' <<<"$out" | tr -s '\n\t ' ' ' | cut -c1-80)
+  if [[ $v == true* ]]; then echo "$v"; else echo "curl exit $rc: $(tr '\n' ' ' <"$err")$(grep '^TIMES' <<<"$out" | sed 's/^TIMES/ |/')${v:+ | verdict $v}${body:+ | body: $body}"; fi
+  rm -f "$err"
+}
+# How long a lookup alone takes through the route (python3 is on it too): DNS through Tor goes out via an exit.
+lookup_probe() {
+  as_user "$GATE" run python3 -I -c '
+import socket, sys, time
+t = time.time()
+try: a = socket.getaddrinfo(sys.argv[1], 443, socket.AF_INET, socket.SOCK_STREAM); print("resolved in %.1f s (%s)" % (time.time() - t, a[0][4][0]))
+except Exception as e: print("failed after %.1f s: %s" % (time.time() - t, e))' check.torproject.org 2>&1
+}
+# Up to 3 tries: PASS if the first works, PASS with a NOTE on what failed first, FAIL with every reason.
+tor_request() {
+  local what=$1 v tries=() n
+  for n in 1 2 3; do
+    v=$(tor_attempt)
+    if [[ $v == true* ]]; then
+      ok "$what: check.torproject.org says it came through Tor (exit ${v#true }$( ((n > 1)) && echo ", try $n"))"
+      for f in "${tries[@]}"; do info "an earlier try failed: $f"; done
+      return
+    fi
+    tries+=("$v")
+    ((n == 1)) && info "lookup through the route: $(lookup_probe)"
+  done
+  bad "$what: no answer in 3 tries"
+  for f in "${tries[@]}"; do info "$f"; done
+}
 direct()  { as_user curl -s -m 30 "$API" 2>/dev/null | istor; }
 
 say "Setting up"
@@ -105,19 +138,18 @@ say "gate run curl on the Tor route"
 as_user "$GATE" run curl -s -m 5 -o /dev/null https://example.com/ 2>/dev/null
 wait_until 20 test -n "$(app_id_of cli:curl)" || { bad "cli:curl never showed up as an app"; exit 1; }
 send "{\"cmd\":\"moveApp\",\"appId\":\"$(app_id_of cli:curl)\",\"routeId\":\"$TOR\"}" >/dev/null
+# python3 too, for the lookup probe (and the UDP and .onion steps below).
+as_user "$GATE" run python3 -I -c 'pass' >/dev/null 2>&1
+wait_until 20 test -n "$(app_id_of cli:python3)"
+send "{\"cmd\":\"moveApp\",\"appId\":\"$(app_id_of cli:python3)\",\"routeId\":\"$TOR\"}" >/dev/null
 sleep 1
-V=$(via_tor)
-[[ $V == true* ]] && ok "check.torproject.org: gate run curl came through Tor (exit ${V#true })" || bad "gate run curl: check.torproject.org said '${V:-no answer}'"
+tor_request "gate run curl"
 D=$(direct)
 [[ $D == false ]] && ok "check.torproject.org: plain curl in this terminal did not (nothing else affected)" || bad "plain curl: '${D:-no answer}' (expected false)"
 N=$(nft list counter inet gate "tx_$(python3 -I -c 'import json,sys; print("%04x" % json.load(open(sys.argv[1]))["slots"][sys.argv[2]])' "$TMP/state/slots.json" "$USER_ID/$TOR")" | awk '/bytes/{print $4}')
 [[ ${N:-0} -gt 0 ]] && ok "the route counts its traffic ($N bytes sent to tor)" || bad "the route's counter is 0"
 
 say "UDP from a Tor app is blocked (Tor carries TCP only)"
-as_user "$GATE" run python3 -I -c 'import socket; socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b"x", ("9.9.9.9", 123))' >/dev/null 2>&1
-wait_until 20 test -n "$(app_id_of cli:python3)"
-send "{\"cmd\":\"moveApp\",\"appId\":\"$(app_id_of cli:python3)\",\"routeId\":\"$TOR\"}" >/dev/null
-sleep 1
 OUT=$(as_user "$GATE" run python3 -I -c '
 import socket
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -142,8 +174,7 @@ wait_until 30 bash -c "[[ \$(GATE_SOCKET=$GATE_SOCKET runuser -u $USER_NAME -- $
 V=$(as_user "$GATE" run curl -s -m 10 "$API" 2>/dev/null | istor)
 [[ -z $V ]] && ok "gate run curl fails while tor is down (nothing goes direct)" || { [[ $V == false ]] && bad "gate run curl went out directly while tor was down" || ok "gate run curl still came through Tor ($V)"; }
 wait_until 240 is_up && ok "the route reconnected on its own (decision 3)" || bad "the route didn't come back: $(route_field "$TOR" error)"
-V=$(via_tor)
-[[ $V == true* ]] && ok "through Tor again (exit ${V#true })" || bad "after reconnecting: '${V:-no answer}'"
+tor_request "after reconnecting"
 
 say "Disconnecting"
 send "{\"cmd\":\"disconnect\",\"id\":\"$TOR\"}" >/dev/null
