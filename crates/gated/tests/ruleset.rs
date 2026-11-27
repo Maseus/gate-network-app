@@ -577,3 +577,148 @@ except Exception: pass' "$1" "$2"; }
     assert!(part("exempt app").contains("REDIRECTED") && up("exempt app") == 0, "the app itself still goes to tor{ctx}");
     assert!(part("control tor").contains("REDIRECTED") && up("control tor") == 0, "control: without the exemption tor's uid is redirected too{ctx}");
 }
+
+/// Roadmap 8.0c, with real packets (the test's own cgroup as the app; a
+/// second namespace as the internet and as a tunnel's far end, the tunnel
+/// a veth named like Gate's, `gate-0001`):
+///
+/// - An incoming connection to the app, which is blocked, is answered,
+///   and keeps working once Gate is paused: replies are never marked, so
+///   no block mark is pinned on it.
+/// - A connection the app opened while unrouted ends when the app is put
+///   on a route: nothing more of it leaves, directly or through the
+///   tunnel. A new one goes through the tunnel.
+#[test]
+fn sandbox_replies_and_moved_connections() {
+    let own = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let own = own.trim().strip_prefix("0::/").unwrap_or("").to_string();
+    if cgroup_level(&own) != Some(5) {
+        return eprintln!("SKIPPED: not running in an app cgroup ({own:?})");
+    }
+    let route = RouteRules { slot: Slot(1), dns: Dns::Blocked, lan: LanMode::Block, tor: None };
+    let rules = |target: Option<Target>| Rules { routes: vec![route.clone()], apps: target.map(|t| vec![AppRules { cgroup: own.clone(), target: t }]).unwrap_or_default(), tor_uid: None };
+    let sh = r#"
+        set -e
+        ip link set lo up
+        # Background helpers don't keep the test's output open, and all go on exit.
+        SRV= APP= ASK=
+        trap 'kill $NS $SRV $APP $ASK 2>/dev/null || true' EXIT
+        unshare -n sleep 60 >/dev/null 2>&1 & NS=$!
+        sleep 0.3
+        # The internet: isp0 here (192.0.2.2), eth0 there (192.0.2.1).
+        ip link add isp0 type veth peer name eth0 netns $NS
+        ip addr add 192.0.2.2/24 dev isp0; ip link set isp0 up
+        ip route add default via 192.0.2.1
+        # The tunnel: gate-0001 here (10.9.0.2), tun0 there (10.9.0.1). Slot 1's table sends to it.
+        ip link add gate-0001 type veth peer name tun0 netns $NS
+        ip addr add 10.9.0.2/32 dev gate-0001 noprefixroute; ip link set gate-0001 up
+        # Loose reverse-path checking, as Gate sets on its tunnels (tunnel.rs): answers come in
+        # from addresses the main table sends elsewhere.
+        echo 2 > /proc/sys/net/ipv4/conf/gate-0001/rp_filter
+        ip route add default dev gate-0001 table 0x47610001 metric 10
+        ip route add blackhole default table 0x47610001 metric 4000
+        ip rule add fwmark 0x47610001 table 0x47610001 priority 9000
+        there() { nsenter -t $NS -n "$@"; }
+        there sh -c 'ip link set lo up; ip addr add 192.0.2.1/24 dev eth0; ip link set eth0 up; ip addr add 10.9.0.1/24 dev tun0; ip link set tun0 up'
+        # The far side: an echo server that says which way a connection came in.
+        nsenter -t $NS -n python3 -I -c '
+import socket, threading
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("0.0.0.0", 7)); s.listen(8)
+def serve(c, a):
+    for line in c.makefile("rb"):
+        c.sendall(("from %s: %s" % (a[0], line.decode())).encode())
+while True:
+    c, a = s.accept(); threading.Thread(target=serve, args=(c, a), daemon=True).start()' >/dev/null 2>&1 &
+        SRV=$!
+        # Independent counts of what leaves here, by way out.
+        nft add table inet probe
+        nft add counter inet probe up; nft add counter inet probe tun
+        nft add chain inet probe post '{ type filter hook postrouting priority 300; }'
+        nft add rule inet probe post oifname isp0 tcp dport 7 counter name up
+        nft add rule inet probe post oifname gate-0001 tcp dport 7 counter name tun
+        n() { nft list counter inet probe $1 | awk '/packets/{print $2}'; }
+        load() { printf '%s\n' "$1" | nft -f -; }
+        sleep 0.3
+
+        echo "@@ inbound"
+        # The app listens; the far side connects in. The app is blocked.
+        python3 -I -c '
+import socket, sys, time
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("192.0.2.2", 8)); s.listen(1); s.settimeout(8)
+c, _ = s.accept(); f = c.makefile("rwb", buffering=0)
+for line in f:
+    f.write(b"app got " + line)' >/dev/null 2>&1 &
+        APP=$!
+        load "$BLOCKED"
+        sleep 0.3
+        nsenter -t $NS -n python3 -I -c '
+import socket, sys, time
+c = socket.create_connection(("192.0.2.2", 8), timeout=2); c.settimeout(2); f = c.makefile("rwb", buffering=0)
+def ask(word):
+    try: f.write(word + b"\n"); print("INBOUND", word.decode(), (f.readline().decode().strip() or "no answer"), flush=True)
+    except Exception as e: print("INBOUND", word.decode(), type(e).__name__, flush=True)
+ask(b"blocked")
+open("/tmp/gate-pause-'$$'", "w").close()
+while not __import__("os").path.exists("/tmp/gate-paused-'$$'"): time.sleep(0.05)
+ask(b"paused")' &
+        ASK=$!
+        while [ ! -e /tmp/gate-pause-$$ ]; do sleep 0.05; done
+        load "$PAUSED"; touch /tmp/gate-paused-$$
+        wait $ASK || true
+        kill $APP 2>/dev/null || true
+        rm -f /tmp/gate-pause-$$ /tmp/gate-paused-$$
+
+        echo "@@ moved"
+        load "$PAUSED"
+        nft reset counters table inet probe >/dev/null
+        python3 -I -c '
+import socket, os, time
+old = socket.create_connection(("192.0.2.1", 7), timeout=2); old.settimeout(2); fo = old.makefile("rwb", buffering=0)
+def ask(f, word):
+    try: f.write(word + b"\n"); return f.readline().decode().strip() or "no answer"
+    except Exception as e: return type(e).__name__
+print("OLD before", ask(fo, b"one"), flush=True)
+open("/tmp/gate-move-'$$'", "w").close()
+while not os.path.exists("/tmp/gate-moved-'$$'"): time.sleep(0.05)
+print("OLD after", ask(fo, b"two"), flush=True)
+new = socket.create_connection(("192.0.2.1", 7), timeout=2); new.settimeout(2)
+print("NEW", ask(new.makefile("rwb", buffering=0), b"three"), flush=True)' &
+        P=$!
+        while [ ! -e /tmp/gate-move-$$ ]; do sleep 0.05; done
+        UP_BEFORE=$(n up); TUN_BEFORE=$(n tun)
+        load "$ON_ROUTE"; touch /tmp/gate-moved-$$
+        wait $P || true
+        echo "COUNTS up_before=$UP_BEFORE up_after=$(n up) tun=$(n tun) moved=$(nft list counter inet gate moved | awk '/packets/{print $2}')"
+        rm -f /tmp/gate-move-$$ /tmp/gate-moved-$$
+    "#;
+    let out = Command::new("unshare")
+        .args(["-rn", "sh", "-c", sh])
+        .env("BLOCKED", ruleset(&rules(Some(Target::Block))).unwrap())
+        .env("PAUSED", ruleset(&rules(None)).unwrap())
+        .env("ON_ROUTE", ruleset(&rules(Some(Target::Route(Slot(1))))).unwrap())
+        .output();
+    let out = match out {
+        Ok(o) => o,
+        Err(_) if std::env::var_os("GATE_REQUIRE_SANDBOX").is_none() => return eprintln!("SKIPPED: no unshare"),
+        Err(e) => panic!("{e}"),
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let err = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() && err.contains("unshare:") && std::env::var_os("GATE_REQUIRE_SANDBOX").is_none() {
+        return eprintln!("SKIPPED: {err}");
+    }
+    assert!(out.status.success(), "{stdout}\n{err}");
+    let ctx = format!("\n{stdout}\n{err}");
+    let has = |l: &str| stdout.lines().any(|x| x.trim() == l);
+    // Incoming, while blocked, and after a pause: answered both times.
+    assert!(has("INBOUND blocked app got blocked"), "a blocked app answers an incoming connection{ctx}");
+    assert!(has("INBOUND paused app got paused"), "and nothing pinned a block on it{ctx}");
+    // Moved: the old direct connection ends; the new one takes the tunnel.
+    assert!(has("OLD before from 192.0.2.2: one"), "the old connection went out directly{ctx}");
+    assert!(stdout.lines().any(|l| l.starts_with("OLD after ") && !l.contains("from ")), "the old connection must end once the app is on a route{ctx}");
+    assert!(has("NEW from 10.9.0.2: three"), "a new connection goes through the tunnel{ctx}");
+    let counts = stdout.lines().find(|l| l.starts_with("COUNTS ")).unwrap_or_else(|| panic!("no counts{ctx}"));
+    let get = |k: &str| counts.split_whitespace().find_map(|w| w.strip_prefix(&format!("{k}="))?.parse::<u64>().ok()).unwrap();
+    assert_eq!(get("up_after"), get("up_before"), "nothing more of the old connection out directly{ctx}");
+    assert!(get("moved") > 0, "the old connection's packets counted as ended{ctx}");
+}

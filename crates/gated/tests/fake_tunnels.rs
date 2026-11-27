@@ -239,6 +239,16 @@ fn setup(name: &str) -> (World, Gated) {
 
     // ---- The uplink: a fake ISP, also a fake far end ----
     ip("link set lo up");
+    // No IPv6 router solicitations from interfaces made here. This network
+    // namespace was created by this test, so the kernel's own ICMPv6
+    // socket belongs to the test's cgroup, which is an app on a route here:
+    // a solicitation from a tunnel interface coming up got that route's
+    // mark and showed as traffic on it (once in a few runs, 56 bytes,
+    // `nd-router-solicit` to ff02::2; found in 8.0c). On a real machine
+    // the kernel's sockets belong to the root cgroup, which Gate never routes.
+    for conf in ["all", "default"] {
+        let _ = std::fs::write(format!("/proc/sys/net/ipv6/conf/{conf}/router_solicitations"), "0");
+    }
     let mut isp = Command::new(env!("CARGO_BIN_EXE_gated"))
         .args(["--fake-far-end", "isp", &format!("{ISP}/31"), "192.0.2.0"])
         .stdin(Stdio::piped())
@@ -386,13 +396,6 @@ fn in_sandbox_stats() {
         return; // only meaningful when sandbox_statistics runs it
     }
     let (_world, g) = setup("stats");
-    // Block, as before 8.0a made new users start on Allow direct. Under
-    // Allow direct the app's first connections go out directly before it's
-    // moved to r2, and a late packet of one is then marked into r2 and
-    // counted (1 run in 5 showed 0.056 KB/s "once idle"): review finding #5,
-    // existing connections re-marked mid-flow. To be checked and fixed in
-    // 8.0c, with a test of its own; this test is about the counters.
-    g.send(r#"{"cmd":"setPolicy","policy":"block"}"#);
     let curl = g.app("cli:curl");
     let r2 = g.tunnel("r2");
     g.send(&format!(r#"{{"cmd":"moveApp","appId":"{curl}","routeId":"r2"}}"#));

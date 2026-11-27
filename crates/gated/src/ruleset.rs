@@ -459,6 +459,7 @@ pub fn ruleset(rules: &Rules) -> Result<String, Error> {
     w!("\t}}");
     w!("\tcounter blocked {{}}");
     w!("\tcounter stale {{}}");
+    w!("\tcounter moved {{}}");
     w!("\tcounter guard {{}}");
     for r in &routes {
         w!("\tcounter tx_{:04x} {{}}", r.slot.0);
@@ -474,6 +475,8 @@ pub fn ruleset(rules: &Rules) -> Result<String, Error> {
         w!("\t\t# Gate's tor's own connections (7.4), wherever it runs.");
         w!("\t\tmeta skuid {uid} return");
     }
+    w!("\t\t# Replies (8.0c): an incoming connection's answers go back the way it came, whatever the app's route.");
+    w!("\t\tct direction reply return");
     w!("\t\t# Existing connections keep the route they started on (decision 3).");
     w!("\t\tct mark & {MARK_MASK:#010x} == {MARK_BASE:#010x} meta mark set ct mark return");
     w!("\t\t# Connections redirected to tor (7.4): unmarked, conntrack's NAT sends them to tor.");
@@ -483,11 +486,19 @@ pub fn ruleset(rules: &Rules) -> Result<String, Error> {
     w!("\t\t# confirms the connection, and the mark is discarded with it.");
     w!("\t\t# A Tor route's apps' lookups go to tor (7.4): the tor mark, for dns_out. Only a connection's");
     w!("\t\t# first packet: a later one of a flow NAT didn't redirect gets the route's own mark.");
+    w!("\t\t# A connection that went out unmarked (its app was unrouted, or Gate paused) ends when its app");
+    w!("\t\t# gets a route or is blocked (8.0c): never re-marked mid-flow, never on directly. New ones take the route.");
+    for level in LEVELS {
+        w!("\t\tct status & confirmed == confirmed meta l4proto {{ tcp, udp }} th dport 53 socket cgroupv2 level {level} @app_l{level} counter name moved drop");
+    }
     for level in LEVELS {
         w!("\t\tct status & confirmed == 0 meta nfproto ipv4 meta l4proto {{ tcp, udp }} th dport 53 meta mark set socket cgroupv2 level {level} map @tor_l{level} ct mark set meta mark return");
         w!("\t\tmeta l4proto {{ tcp, udp }} th dport 53 meta mark set socket cgroupv2 level {level} map @app_l{level} ct mark set meta mark return");
     }
     w!("\t\tfib daddr type local return");
+    for level in LEVELS {
+        w!("\t\tct status & confirmed == confirmed socket cgroupv2 level {level} @app_l{level} counter name moved drop");
+    }
     w!("\t\t# A Tor route's apps' TCP to the internet, and to tor's .onion addresses, goes to tor (7.4).");
     w!("\t\t# The rest (UDP, IPv6, private addresses) gets the route's mark: its local networks or its blackhole.");
     for level in LEVELS {

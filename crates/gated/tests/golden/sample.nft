@@ -48,6 +48,7 @@ table inet gate {
 	}
 	counter blocked {}
 	counter stale {}
+	counter moved {}
 	counter guard {}
 	counter tx_0001 {}
 	counter rx_0001 {}
@@ -64,6 +65,8 @@ table inet gate {
 		type route hook output priority mangle; policy accept;
 		# Gate's tunnels' own packets: always out the normal way, never into a tunnel.
 		meta mark 0x47620000 return
+		# Replies (8.0c): an incoming connection's answers go back the way it came, whatever the app's route.
+		ct direction reply return
 		# Existing connections keep the route they started on (decision 3).
 		ct mark & 0xffff0000 == 0x47610000 meta mark set ct mark return
 		# Connections redirected to tor (7.4): unmarked, conntrack's NAT sends them to tor.
@@ -73,11 +76,17 @@ table inet gate {
 		# confirms the connection, and the mark is discarded with it.
 		# A Tor route's apps' lookups go to tor (7.4): the tor mark, for dns_out. Only a connection's
 		# first packet: a later one of a flow NAT didn't redirect gets the route's own mark.
+		# A connection that went out unmarked (its app was unrouted, or Gate paused) ends when its app
+		# gets a route or is blocked (8.0c): never re-marked mid-flow, never on directly. New ones take the route.
+		ct status & confirmed == confirmed meta l4proto { tcp, udp } th dport 53 socket cgroupv2 level 5 @app_l5 counter name moved drop
+		ct status & confirmed == confirmed meta l4proto { tcp, udp } th dport 53 socket cgroupv2 level 2 @app_l2 counter name moved drop
 		ct status & confirmed == 0 meta nfproto ipv4 meta l4proto { tcp, udp } th dport 53 meta mark set socket cgroupv2 level 5 map @tor_l5 ct mark set meta mark return
 		meta l4proto { tcp, udp } th dport 53 meta mark set socket cgroupv2 level 5 map @app_l5 ct mark set meta mark return
 		ct status & confirmed == 0 meta nfproto ipv4 meta l4proto { tcp, udp } th dport 53 meta mark set socket cgroupv2 level 2 map @tor_l2 ct mark set meta mark return
 		meta l4proto { tcp, udp } th dport 53 meta mark set socket cgroupv2 level 2 map @app_l2 ct mark set meta mark return
 		fib daddr type local return
+		ct status & confirmed == confirmed socket cgroupv2 level 5 @app_l5 counter name moved drop
+		ct status & confirmed == confirmed socket cgroupv2 level 2 @app_l2 counter name moved drop
 		# A Tor route's apps' TCP to the internet, and to tor's .onion addresses, goes to tor (7.4).
 		# The rest (UDP, IPv6, private addresses) gets the route's mark: its local networks or its blackhole.
 		ct status & confirmed == 0 meta nfproto ipv4 meta l4proto tcp ip daddr 10.192.0.0/10 meta mark set socket cgroupv2 level 5 map @tor_l5 ct mark set meta mark return
