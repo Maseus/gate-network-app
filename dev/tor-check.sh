@@ -59,6 +59,9 @@ json() { as_user "$GATECTL" json; }
 route_field() { json | python3 -I -c 'import json,sys; r=next(r for r in json.load(sys.stdin)["routes"] if r["id"] == sys.argv[1]); v=r.get(sys.argv[2]); print("" if v is None else v)' "$1" "$2"; }
 app_id_of() { json | python3 -I -c 'import json,sys; print(next((a["id"] for a in json.load(sys.stdin)["apps"] if a["appId"] == sys.argv[1]), ""))' "$1"; }
 wait_until() { local n=$1; shift; for _ in $(seq "$n"); do "$@" && return 0; sleep 0.5; done; return 1; }
+# Conditions for wait_until: functions, so they're checked again on every try.
+has_app() { [[ -n $(app_id_of "$1") ]]; }
+no_tors() { [[ -z $(gate_tors) ]]; }
 is_up() { [[ $(route_field "$TOR" status) == up && $(route_field "$TOR" settling) != True ]]; }
 main_routes() { ip -4 route show table main; ip -6 route show table main; }
 dns_state() { sha256sum /etc/resolv.conf 2>/dev/null; command -v resolvectl >/dev/null && resolvectl dns 2>/dev/null; }
@@ -136,11 +139,11 @@ grep -q "meta skuid $(id -u tor) return" <<<"$(nft list chain inet gate mark_out
 
 say "gate run curl on the Tor route"
 as_user "$GATE" run curl -s -m 5 -o /dev/null https://example.com/ 2>/dev/null
-wait_until 20 test -n "$(app_id_of cli:curl)" || { bad "cli:curl never showed up as an app"; exit 1; }
+wait_until 20 has_app cli:curl || { bad "cli:curl never showed up as an app"; exit 1; }
 send "{\"cmd\":\"moveApp\",\"appId\":\"$(app_id_of cli:curl)\",\"routeId\":\"$TOR\"}" >/dev/null
 # python3 too, for the lookup probe (and the UDP and .onion steps below).
 as_user "$GATE" run python3 -I -c 'pass' >/dev/null 2>&1
-wait_until 20 test -n "$(app_id_of cli:python3)"
+wait_until 20 has_app cli:python3
 send "{\"cmd\":\"moveApp\",\"appId\":\"$(app_id_of cli:python3)\",\"routeId\":\"$TOR\"}" >/dev/null
 sleep 1
 tor_request "gate run curl"
@@ -178,7 +181,7 @@ tor_request "after reconnecting"
 
 say "Disconnecting"
 send "{\"cmd\":\"disconnect\",\"id\":\"$TOR\"}" >/dev/null
-wait_until 10 test -z "$(gate_tors)" && ok "tor stopped" || bad "tor is still running"
+wait_until 10 no_tors && ok "tor stopped" || bad "tor is still running"
 V=$(as_user "$GATE" run curl -s -m 10 "$API" 2>/dev/null | istor)
 [[ -z $V ]] && ok "gate run curl is blocked while its route is off (its fallback is Block)" || bad "gate run curl got out: '$V'"
 
@@ -188,7 +191,7 @@ if wait_until 200 is_up; then
   run kill -9 "$GPID"
   wait "$GPID" 2>/dev/null
   GPID=
-  wait_until 20 test -z "$(gate_tors)" && ok "tor ended with gated" || bad "tor outlived gated"
+  wait_until 20 no_tors && ok "tor ended with gated" || bad "tor outlived gated"
 else
   bad "couldn't reconnect for this step: $(route_field "$TOR" error)"
 fi

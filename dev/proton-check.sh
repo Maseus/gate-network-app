@@ -55,6 +55,11 @@ proton_route() { json | python3 -I -c 'import json,sys; print(next((r["id"] for 
 wait_until() { local n=$1; shift; for _ in $(seq "$n"); do "$@" && return 0; sleep 0.5; done; return 1; }
 main_routes() { ip -4 route show table main; ip -6 route show table main; }
 
+# Conditions for wait_until: functions, so they're checked again on every try
+# (`wait_until N test "$(f)" = x` would run f once, before the first try).
+is() { [[ $(route_field "$1" "$2") == "$3" ]]; }
+has_app() { [[ -n $(app_id_of "$1") ]]; }
+
 say "Setting up"
 BEFORE=$(main_routes)
 mkdir -p "$TMP/state/$USER_ID"
@@ -106,10 +111,10 @@ if [[ $SERVER =~ ^[A-Z]{2}(-[A-Z0-9]{2,8})*#[0-9]+$ ]]; then ok "the route's ser
 
 say "2. Connect it and use it"
 echo "  Press Connect on the route in the app (or wait: this does it after 20 s)."
-wait_until 40 test "$(route_field "$ID" status)" = up || send "{\"cmd\":\"connect\",\"id\":\"$ID\"}" >/dev/null
-wait_until 30 test "$(route_field "$ID" status)" = up && ok "up ($(route_field "$ID" latency) ms)" || { bad "not up: $(route_field "$ID" error)"; exit 1; }
+wait_until 40 is "$ID" status up || send "{\"cmd\":\"connect\",\"id\":\"$ID\"}" >/dev/null
+wait_until 30 is "$ID" status up && ok "up ($(route_field "$ID" latency) ms)" || { bad "not up: $(route_field "$ID" error)"; exit 1; }
 as_user "$GATE" run curl -s -m 5 -o /dev/null https://example.com/ 2>/dev/null
-wait_until 20 test -n "$(app_id_of cli:curl)" || { bad "cli:curl never showed up as an app"; exit 1; }
+wait_until 20 has_app cli:curl || { bad "cli:curl never showed up as an app"; exit 1; }
 send "{\"cmd\":\"moveApp\",\"appId\":\"$(app_id_of cli:curl)\",\"routeId\":\"$ID\"}" >/dev/null
 sleep 1
 IFACE=$(python3 -I -c 'import json,sys; print("gate-%04x" % json.load(open(sys.argv[1]))["slots"][sys.argv[2]])' "$TMP/state/slots.json" "$USER_ID/$ID")
@@ -127,10 +132,10 @@ cat <<EOT
   In the route's panel, set DNS to "Custom server" and enter 9.9.9.9
   (only gate run curl is on this route, so nothing else is affected).
 EOT
-wait_until 600 test "$(route_field "$ID" dns)" = custom && ok "DNS set to custom ($(route_field "$ID" dnsServer))" || bad "DNS wasn't changed to custom"
+wait_until 600 is "$ID" dns custom && ok "DNS set to custom ($(route_field "$ID" dnsServer))" || bad "DNS wasn't changed to custom"
 ask "Under DNS, does the hint now say NetShield and Proton's own DNS protection don't apply with a custom server?" "the panel explains what a custom server costs on Proton"
 echo "  Now set DNS back to \"Tunnel's own (10.2.0.1)\"."
-wait_until 600 test "$(route_field "$ID" dns)" = tunnel && ok "back to Proton's resolver" || bad "DNS wasn't set back"
+wait_until 600 is "$ID" dns tunnel && ok "back to Proton's resolver" || bad "DNS wasn't set back"
 
 say "4. A file that isn't Proton's, as Proton (not added)"
 cat <<EOT

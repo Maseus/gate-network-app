@@ -104,7 +104,9 @@ ok "route $ID is up on $IFACE ($(route latency) ms)"
 
 # Firefox, as gated lists it (detected from its cgroup, 4.4).
 ffid() { snap | python3 -I -c 'import json,sys; print(next((a["id"] for a in json.load(sys.stdin)["apps"] if a["appId"] in ("firefox", "org.mozilla.firefox")), ""))'; }
-wait_until 20 test -n "$(ffid)" || { bad "gated doesn't list Firefox"; exit 1; }
+# A function, so wait_until checks it again on every try.
+has_ff() { [[ -n $(ffid) ]]; }
+wait_until 20 has_ff || { bad "gated doesn't list Firefox"; exit 1; }
 FF=$(ffid)
 
 # The leak watch. Two steps, because nftables can't do it in one: only
