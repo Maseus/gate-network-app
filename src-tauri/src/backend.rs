@@ -26,6 +26,15 @@ pub struct ServiceStatus {
     /// The server's name when connected; why not, otherwise.
     pub detail: Option<String>,
     pub socket: Option<String>,
+    /// This boot was started with `gate.off` (roadmap 8.1): gated and the
+    /// boot lock didn't run, on purpose.
+    pub boot_off: bool,
+}
+
+/// Whether the kernel command line has `gate.off` (systemd's
+/// `ConditionKernelCommandLine=!gate.off` on Gate's units).
+pub fn boot_off(cmdline: &str) -> bool {
+    cmdline.split_whitespace().any(|w| w == "gate.off")
 }
 
 pub trait Backend: Send + Sync {
@@ -70,7 +79,7 @@ impl Backend for Local {
         Some(self.0.snapshot())
     }
     fn status(&self) -> ServiceStatus {
-        ServiceStatus { mode: "mock", connected: true, detail: Some("built-in mock".into()), socket: None }
+        ServiceStatus { mode: "mock", connected: true, detail: Some("built-in mock".into()), socket: None, boot_off: false }
     }
 
     /// The mock only pretends (GATE_MOCK_RESOLVED=1 shows the warning).
@@ -108,6 +117,7 @@ impl Remote {
                 connected: false,
                 detail: Some("Connecting…".into()),
                 socket: Some(path.display().to_string()),
+                boot_off: boot_off(&std::fs::read_to_string("/proc/cmdline").unwrap_or_default()),
             }),
             path,
             client: Mutex::new(None),
@@ -184,5 +194,18 @@ impl Backend for Remote {
     }
     fn status(&self) -> ServiceStatus {
         lock(&self.status).clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::boot_off;
+
+    #[test]
+    fn gate_off_only_as_its_own_word() {
+        assert!(boot_off("initrd=\\initramfs-linux.img root=/dev/mapper/root rw quiet gate.off\n"));
+        assert!(boot_off("gate.off quiet"));
+        assert!(!boot_off("initrd=\\initramfs-linux.img root=/dev/mapper/root rw quiet\n"));
+        assert!(!boot_off("gate.offline=1 xgate.off"));
     }
 }

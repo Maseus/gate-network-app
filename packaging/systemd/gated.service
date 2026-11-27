@@ -1,57 +1,85 @@
-# gated: Gate's privileged helper (decision 2), as a system service.
+# gated: Gate's privileged helper (decision 2), enforcing (roadmap 8.1).
 #
-# Roadmap 2.7: gated only serves its socket and saves per-user settings (mock
-# backend), so it runs with NO capabilities and a tight sandbox. Later phases
-# loosen exactly what they need; each line below says which step.
+# It loads Gate's nftables table and routing, runs the tunnels (WireGuard in
+# the kernel, openvpn and tor as its children) and serves the app's socket.
+# Its rules stay in the kernel when it stops or crashes (fail closed); only
+# `gated --remove-rules` takes them out. gate-lock.service blocks login
+# users at boot until this has loaded them.
+#
+# Way out (docs/recovery.md): `sudo gated --remove-rules` from any console;
+# `gate.off` on the kernel command line starts neither unit for that boot.
 
 [Unit]
 Description=Gate per-app traffic router (helper service)
-After=local-fs.target
-# Phase 6.5 (boot lock) will order this against network-pre.target.
+Documentation=file:///usr/local/share/doc/gate/recovery.md
+After=local-fs.target gate-lock.service
+Wants=gate-lock.service
+# The way out at boot (8.1).
+ConditionKernelCommandLine=!gate.off
+# Never give up (8.1): with the boot lock or its own rules in, a gated that
+# stopped retrying would leave the session blocked with nothing to unblock
+# it. (systemd's default gives up after 5 starts in 10 s.)
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/gated
-# /run/gate (socket) and /var/lib/gate (per-user state, decision 11).
-# systemd creates both, owned by root, and keeps them writable under
-# ProtectSystem=strict.
+ExecStart=/usr/local/bin/gated --enforce
+# /run/gate: the socket, tor's and openvpn's runtime files.
+# /var/lib/gate: per-user settings and configs (root-only, decision 11).
+# /var/lib/gate-tor: tor's data directories. gated keeps it 0711 and hands
+#   each route's directory to the tor user (7.4).
 RuntimeDirectory=gate
 RuntimeDirectoryMode=0755
-StateDirectory=gate
+StateDirectory=gate gate-tor
 StateDirectoryMode=0700
 # gated sets the socket to 0666 itself (any local user, decision 11); every
 # other file it creates is private.
 UMask=0077
 
-# SIGTERM makes gated save and exit (roadmap 2.6).
+# SIGTERM makes gated save and exit (2.6); its rules stay.
 KillSignal=SIGTERM
 TimeoutStopSec=10
-Restart=on-failure
+# Any exit but `systemctl stop` restarts it, sooner at first, then once a
+# minute, forever.
+Restart=always
 RestartSec=1
+RestartSteps=6
+RestartMaxDelaySec=60
 
 # ---- Sandbox -----------------------------------------------------------------
-# Phase 3 adds CAP_NET_ADMIN (nftables, routes, WireGuard) here.
-CapabilityBoundingSet=
+# What enforcing needs, and nothing else:
+#   CAP_NET_ADMIN    nftables, routing, WireGuard, tun devices, SO_MARK
+#   CAP_SETUID/GID   tor runs as the tor user (7.4)
+#   CAP_CHOWN        handing tor its directories
+#   CAP_FOWNER       re-securing them once they're tor's
+#   CAP_DAC_OVERRIDE tor's control socket and run directory are tor's (0700);
+#                    also reading users' desktop files (4.5) in 0700 homes
+#   CAP_KILL         stopping tor, which runs as another user
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_SETUID CAP_SETGID CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_KILL
 AmbientCapabilities=
 NoNewPrivileges=yes
-# Phase 3 adds AF_NETLINK (and AF_INET/AF_INET6 for tunnel health probes).
-RestrictAddressFamilies=AF_UNIX
-# Phase 3 needs to set per-interface sysctls (rp_filter, route_localnet):
-# this becomes no then, or a ReadWritePaths= for /proc/sys/net.
+# Netlink (rules, routes, WireGuard, conntrack, the watchers); INET/INET6 for
+# health probes, openvpn and tor.
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+# openvpn's tun device (7.2); nothing else from /dev.
+PrivateDevices=no
+DevicePolicy=closed
+DeviceAllow=/dev/net/tun rw
+# The tunnels' per-interface sysctls (rp_filter, route_localnet, addr_gen_mode).
 ProtectKernelTunables=yes
-# Phase 4 reads /sys/fs/cgroup; read-only (which this gives) is enough.
+ReadWritePaths=/proc/sys/net
+# Reads /sys/fs/cgroup (4.4); read-only is enough.
 ProtectControlGroups=yes
 ProtectSystem=strict
-# Phase 4.5 reads users' desktop files (~/.local/share/applications, with
-# the checks in crates/gated/src/apps.rs): this becomes read-only then.
-ProtectHome=yes
+# Users' desktop files (4.5), read only.
+ProtectHome=read-only
 PrivateTmp=yes
-PrivateDevices=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
 ProtectClock=yes
 ProtectHostname=yes
-ProtectProc=invisible
+# Not `invisible`: gated reads every user's /proc/<pid>/cgroup and stat (4.4).
+ProtectProc=default
 RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes

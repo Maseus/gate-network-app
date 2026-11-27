@@ -6,7 +6,8 @@
 //!
 //!     gated [--enforce [--fake-tunnels] [--app-cgroup APP_ID=PATH]...]
 //!           [--socket PATH] [--state-dir DIR]
-//!     gated --remove-rules        take Gate's rules out of the kernel (uninstall)
+//!     gated --remove-rules        take Gate's rules out of the kernel (uninstall, recovery)
+//!     gated --boot-lock           block login users until gated's rules are in (8.1, gate-lock.service)
 //!     gated --wg-show IFACE       a tunnel's state, like `wg show` (no private keys)
 //!     gated --dns-fix apply|undo  decision 16's nsswitch.conf change (the app runs it via pkexec)
 //!
@@ -111,6 +112,18 @@ fn main() {
                 }
                 session_cgroup = Some(path);
             }
+            "--boot-lock" => {
+                match gated::bootlock::lock() {
+                    Ok(gated::bootlock::Outcome::Locked) => eprintln!(
+                        "gated: boot lock in: login users (uid {}-{}) are blocked until gated's rules are in",
+                        gated::bootlock::FIRST_UID,
+                        gated::bootlock::LAST_UID
+                    ),
+                    Ok(gated::bootlock::Outcome::AlreadyThere) => eprintln!("gated: Gate's table is already in the kernel; left it as it is"),
+                    Err(e) => die(&format!("can't load the boot lock: {e}")),
+                }
+                return;
+            }
             "--remove-rules" => {
                 enforce::remove_all().unwrap_or_else(|e| die(&format!("can't remove Gate's rules: {e}")));
                 eprintln!("gated: removed Gate's nftables table, routing and tunnels");
@@ -120,7 +133,8 @@ fn main() {
             "--state-dir" => state = args.next().map(PathBuf::from).unwrap_or_else(|| die("--state-dir needs a path")),
             "-h" | "--help" => {
                 println!("usage: gated [--enforce [--fake-tunnels] [--app-cgroup APP_ID=PATH]...] [--socket PATH] [--state-dir DIR]");
-                println!("       gated --remove-rules");
+                println!("       gated --remove-rules         take all of Gate's rules, routing and tunnels out of the kernel");
+                println!("       gated --boot-lock            block login users' traffic until gated's rules are in (at boot)");
                 println!("       gated --wg-show IFACE      a tunnel's peers, handshakes and traffic (no private keys)");
                 println!("       gated --dns-fix apply|undo take resolve out of nsswitch.conf's hosts line, or put it back (decision 16)");
                 println!("  socket:    $GATE_SOCKET, else /run/gate/gated.sock");
@@ -237,14 +251,25 @@ fn main() {
         for uid in saved_users(&state) {
             server.service_for(uid);
         }
-        // Until this first sync, whatever an earlier gated left keeps enforcing.
-        if let Err(e) = enforcer.sync(&server.users()) {
-            eprintln!("gated: couldn't apply the rules yet: {e}");
+        // Until this first sync, whatever an earlier gated left keeps
+        // enforcing: the boot lock (8.1), or an earlier gated's rules.
+        let boot_lock = gated::bootlock::is_locked();
+        if boot_lock {
+            eprintln!("gated: the boot lock is in ({} packets held so far); replacing it with Gate's rules", gated::bootlock::held().unwrap_or(0));
         }
+        if let Err(e) = enforcer.sync(&server.users()) {
+            eprintln!("gated: couldn't apply the rules yet{}: {e}", if boot_lock { " (the boot lock stays until they are)" } else { "" });
+        }
+        // Said once the lock is gone (the first sync, or a later retry).
+        let mut waiting_lock = boot_lock;
         let users = Arc::clone(&server);
         thread::spawn(move || {
             let mut last_error = None;
             loop {
+                if waiting_lock && !gated::bootlock::is_locked() {
+                    eprintln!("gated: Gate's rules are in; the boot lock is gone");
+                    waiting_lock = false;
+                }
                 // Changes wake it at once; the timeout retries failures and re-checks.
                 let _ = woken.recv_timeout(Duration::from_secs(1));
                 match enforcer.sync(&users.users()) {

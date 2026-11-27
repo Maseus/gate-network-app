@@ -6,7 +6,7 @@ import { RouteMap } from './components/RouteMap';
 import { DetailPanel } from './components/DetailPanel';
 import { AddRouteDialog } from './components/AddRouteDialog';
 import { GroupsDialog } from './components/GroupsDialog';
-import { ServiceDown } from './components/ServiceDown';
+import { ServiceDown, SYSTEM_SOCKET, REMOVE_RULES } from './components/ServiceDown';
 
 export function App() {
   const [snap, setSnap] = useState<Snapshot | null>(null);
@@ -266,7 +266,10 @@ export function App() {
         <div className="offline-banner" role="status">
           <span className="status-dot pulse" aria-hidden="true" />
           <span className="ellipsis">{service.detail ?? 'Lost the connection to the Gate service'}</span>
-          <span className="offline-note">Showing the last known state. Changes are paused until it's back.</span>
+          <span className="offline-note">
+            Showing the last known state. Changes are paused until it's back.
+            {(service.socket ?? SYSTEM_SOCKET) === SYSTEM_SOCKET && <> No network meanwhile? <span className="mono">{REMOVE_RULES}</span></>}
+          </span>
         </div>
       )}
       <div className={'map-wrap' + (offline ? ' offline' : '')} aria-disabled={offline || undefined}>

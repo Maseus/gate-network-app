@@ -2,15 +2,23 @@
 # Installs (or removes) a development build of gated as a system service.
 #
 #   cargo build --release -p gated            # first, as yourself (not root)
-#   sudo packaging/dev-install.sh             # install and start (not at boot)
-#   sudo packaging/dev-install.sh --enable    # ...and start at every boot
+#   sudo packaging/dev-install.sh             # install and start, enforcing (not at boot)
+#   sudo packaging/dev-install.sh --enable    # ...and at every boot, with the boot lock
 #   sudo packaging/dev-install.sh uninstall   # stop and remove; keeps settings
 #   sudo packaging/dev-install.sh uninstall --purge   # ...and delete Gate's saved state
 #
 # Installs:
 #   /usr/local/bin/gated, /usr/local/bin/gatectl
-#   /etc/systemd/system/gated.service
-# systemd then creates /run/gate (socket) and /var/lib/gate (settings).
+#   /etc/systemd/system/gated.service      gated, enforcing (roadmap 8.1)
+#   /etc/systemd/system/gate-lock.service  the boot lock (enabled with --enable)
+#   /usr/local/share/doc/gate/recovery.md  the way out if Gate blocks too much
+# systemd then creates /run/gate (socket), /var/lib/gate (settings) and
+# /var/lib/gate-tor (Tor routes' data).
+#
+# gated enforces for real: before starting it, the settings saved for each
+# user are shown, and if any of them would block a session (Block policy,
+# or routes from an older install), you're asked whether to keep them or
+# start fresh (they're moved aside, not deleted).
 #
 # Uninstalling removes everything of Gate's from the system, not just the
 # files: its firewall table, routing rules and tunnels (`gated
@@ -28,6 +36,8 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 BIN=${GATE_BIN:-/usr/local/bin}
 UNIT=${GATE_UNIT:-/etc/systemd/system/gated.service}
+LOCK_UNIT=${GATE_LOCK_UNIT:-/etc/systemd/system/gate-lock.service}
+DOC=${GATE_DOC:-/usr/local/share/doc/gate}
 STATE=${GATE_STATE:-/var/lib/gate}
 TOR_STATE=${GATE_TOR_STATE:-/var/lib/gate-tor}
 NSS_BACKUP=${GATE_NSS_BACKUP:-/etc/nsswitch.conf.gate-backup}
@@ -44,33 +54,117 @@ install_gated() {
       exit 1
     }
   done
-  say "Checking the unit file"
+  grep -q -- '--boot-lock' <<<"$("$ROOT/target/release/gated" --help 2>&1)" || {
+    echo "target/release/gated is an old build (no --boot-lock); rebuild, as yourself: cargo build --release -p gated" >&2
+    exit 1
+  }
+  say "Checking the unit files"
   # Warnings about /usr/local/bin/gated not existing yet are expected on a first install.
-  systemd-analyze verify "$ROOT/packaging/systemd/gated.service" || true
+  systemd-analyze verify "$ROOT/packaging/systemd/gated.service" "$ROOT/packaging/systemd/gate-lock.service" || true
+
+  say "Checking saved settings"
+  # A running gated saves when it stops: stopped first, so what's read here
+  # is final, and settings moved aside aren't written back by it.
+  if systemctl is-active --quiet gated 2>/dev/null; then
+    run systemctl stop gated
+  fi
+  check_saved_settings
 
   say "Installing"
   run install -Dm755 "$ROOT/target/release/gated" "$BIN/gated"
   run install -Dm755 "$ROOT/target/release/gatectl" "$BIN/gatectl"
   run install -Dm644 "$ROOT/packaging/systemd/gated.service" "$UNIT"
+  run install -Dm644 "$ROOT/packaging/systemd/gate-lock.service" "$LOCK_UNIT"
+  run install -Dm644 "$ROOT/docs/recovery.md" "$DOC/recovery.md"
   run systemctl daemon-reload
 
   say "Starting"
   if [[ $enable == yes ]]; then
-    run systemctl enable --now gated
-  else
-    # restart, not start, so reinstalling picks up the new binary.
-    run systemctl restart gated
+    run systemctl enable gate-lock gated
+  elif systemctl is-enabled --quiet gate-lock 2>/dev/null; then
+    # Installed without --enable: no boot lock from an earlier --enable either.
+    run systemctl disable gate-lock
   fi
-  sleep 0.5
-  if systemctl is-active --quiet gated && [[ -S /run/gate/gated.sock ]]; then
-    say "gated is running; socket /run/gate/gated.sock"
+  # restart, not start, so reinstalling picks up the new binary.
+  run systemctl restart gated
+  local up=
+  for _ in $(seq 50); do
+    systemctl is-active --quiet gated && [[ -S /run/gate/gated.sock ]] && { up=1; break; }
+    sleep 0.1
+  done
+  if [[ -n $up ]]; then
+    say "gated is running and enforcing; socket /run/gate/gated.sock"
     run sudo -u "${SUDO_USER:-nobody}" "$BIN/gatectl" status || true
-    [[ $enable == yes ]] || echo "(not enabled at boot; reinstall with --enable for that)"
+    if [[ $enable == yes ]]; then
+      echo "Starts at every boot, with the boot lock. If Gate ever blocks too much: $DOC/recovery.md"
+    else
+      echo "(not enabled at boot, no boot lock; reinstall with --enable for that)"
+    fi
   else
     echo "gated didn't come up. Logs:" >&2
     journalctl -u gated -n 30 --no-pager >&2
     exit 1
   fi
+}
+
+# What each user's saved settings would enforce, one line per user:
+# "<uid> <policy> <on|off> <routes>". A file gated can't read counts as
+# nothing saved (gated starts that user afresh, on Allow direct, 8.0a).
+saved_settings() {
+  local f
+  for f in "$STATE"/*/state.json; do
+    [[ -f $f ]] || continue
+    python3 -I - "$f" <<'PY' 2>/dev/null || true
+import json, os, sys
+p = sys.argv[1]
+s = json.load(open(p))
+uid = os.path.basename(os.path.dirname(p))
+names = ", ".join(r.get("name", "?") for r in s.get("routes", []))
+print(uid, s.get("policy", "block"), "on" if s.get("on", True) else "off", len(s.get("routes", [])), names)
+PY
+  done
+}
+
+# Before an enforcing gated starts: settings that would block someone's
+# session are shown, and kept or moved aside on the answer. The earlier
+# install (2.7) only pretended, so its settings (Block by default then, and
+# sample routes with no tunnels behind them) were never enforced.
+check_saved_settings() {
+  local lines risky=
+  lines=$(saved_settings)
+  if [[ -z $lines ]]; then
+    echo "  none: every user starts on Allow direct"
+    return 0
+  fi
+  while read -r uid policy on n names; do
+    printf '  uid %s: policy %s, Gate %s, %s route(s)%s\n' "$uid" "$policy" "$on" "$n" "${names:+ ($names)}"
+    [[ $on == on && ( $policy == block || $n -gt 0 ) ]] && risky=1
+  done <<<"$lines"
+  [[ -n $risky ]] || return 0
+  warn "gated will now enforce these for real. Under Block, every app without a"
+  warn "working route loses its network, this terminal included; routes from an"
+  warn "older install may have no tunnel behind them."
+  local a=${GATE_SAVED:-}
+  if [[ -z $a ]]; then
+    # Only an answer typed on a terminal counts: no terminal (it can be
+    # there and still not open) or end of input decides nothing.
+    if { exec 3</dev/tty; } 2>/dev/null && read -r -u 3 -p "  Keep them (k), or move them aside and start fresh (f)? [f] " a; then
+      a=${a:-f}
+    else
+      warn "No answer (no terminal to ask on): set GATE_SAVED=keep or GATE_SAVED=fresh."
+      exit 1
+    fi
+  fi
+  case $a in
+    k|keep) echo "  keeping them" ;;
+    f|fresh)
+      local aside
+      aside="$STATE.before-$(date +%Y%m%d-%H%M%S)"
+      run mv "$STATE" "$aside"
+      echo "  moved to $aside; every user starts on Allow direct"
+      ;;
+    *) warn "not an answer: $a"; exit 1 ;;
+  esac
 }
 
 # A gated that can clean up: the installed one, else this repository's
@@ -128,9 +222,13 @@ uninstall_gated() {
   if systemctl list-unit-files gated.service >/dev/null 2>&1; then
     run systemctl disable --now gated || true
   fi
+  if systemctl list-unit-files gate-lock.service >/dev/null 2>&1; then
+    run systemctl disable --now gate-lock || true
+  fi
   # Before the binary goes: it's what removes Gate's rules.
   remove_from_system || removal=1
-  run rm -f "$UNIT" "$BIN/gated" "$BIN/gatectl"
+  run rm -f "$UNIT" "$LOCK_UNIT" "$BIN/gated" "$BIN/gatectl"
+  run rm -rf "$DOC"
   run systemctl daemon-reload
   if [[ $purge == yes ]]; then
     run rm -rf "$STATE" "$TOR_STATE"
@@ -156,7 +254,7 @@ uninstall_gated() {
 }
 
 main() {
-  if [[ ${1:-} == -h || ${1:-} == --help ]]; then sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0; fi
+  if [[ ${1:-} == -h || ${1:-} == --help ]]; then sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 0; fi
   [[ $EUID -eq 0 ]] || { echo "run with sudo (or --help)" >&2; exit 1; }
   # Plain if/else on purpose: `a && b || c` would run c when b fails.
   case "${1:-install}" in

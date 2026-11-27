@@ -354,6 +354,6 @@ select option { background: var(--panel); color: var(--text); }
   background: color-mix(in oklch, var(--warn) 12%, var(--window)); border-bottom: 1px solid color-mix(in oklch, var(--warn) 35%, transparent);
 }
 .offline-banner .status-dot { background: var(--warn); }
-.offline-note { color: var(--muted-2); font-size: 12px; margin-left: auto; white-space: nowrap; }
+.offline-note { color: var(--muted-2); font-size: 12px; margin-left: auto; text-align: right; }
 .map-wrap.offline { opacity: 0.5; pointer-events: none; filter: saturate(0.6); }
 .switch:disabled, .btn-add:disabled { opacity: 0.45; cursor: default; }

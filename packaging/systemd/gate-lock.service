@@ -1,0 +1,52 @@
+# gate-lock: Gate's boot lock (roadmap 8.1, decision 2).
+#
+# Before the network comes up, blocks login users' traffic (uid 1000-60000;
+# system services aren't touched) until gated has loaded its own rules,
+# which replace the lock in one step. If gated can't start, the lock stays:
+# fail closed. It never touches rules that are already in (`gated
+# --boot-lock` only creates Gate's table).
+#
+# Way out (docs/recovery.md): `sudo gated --remove-rules` from any console;
+# `gate.off` on the kernel command line skips this for that boot.
+
+[Unit]
+Description=Gate boot lock (blocks login users until gated is up)
+Documentation=file:///usr/local/share/doc/gate/recovery.md
+DefaultDependencies=no
+After=local-fs.target
+Before=network-pre.target gated.service shutdown.target
+Wants=network-pre.target
+Conflicts=shutdown.target
+ConditionKernelCommandLine=!gate.off
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/gated --boot-lock
+
+CapabilityBoundingSet=CAP_NET_ADMIN
+# No ProtectKernelModules=: this early, nf_tables and the modules the lock
+# uses (fib) may not be loaded yet, and loading the lock loads them.
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+PrivateDevices=yes
+PrivateTmp=yes
+PrivateNetwork=no
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=sysinit.target

@@ -142,6 +142,8 @@ export interface ServiceStatus {
   /** The server's name when connected; why not, otherwise. */
   detail: string | null;
   socket: string | null;
+  /** This boot was started with gate.off: Gate's service didn't run, on purpose. */
+  bootOff: boolean;
 }
 
 export interface Point {
