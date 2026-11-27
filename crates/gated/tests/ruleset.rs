@@ -62,19 +62,22 @@ fn cases() -> Vec<(&'static str, Rules)> {
     let paused = user_rules(&paused, &sample_slots(), &sample_cgroups());
 
     // DNS and LAN edge cases, by hand.
-    let r = |slot, dns, lan| RouteRules { slot: Slot(slot), dns, lan };
+    let r = |slot, dns, lan| RouteRules { slot: Slot(slot), dns, lan, tor: None };
     let edges = Rules {
         routes: vec![
             r(0x10, Dns::Server("[2001:db8::53]:53".parse().unwrap()), LanMode::Allow),
             r(0x11, Dns::Blocked, LanMode::Block),
-            r(0x12, Dns::Server("127.0.0.1:9053".parse().unwrap()), LanMode::Block),
+            // A Tor route whose tor is up (7.4).
+            RouteRules { slot: Slot(0x12), dns: Dns::Server("127.0.0.1:9053".parse().unwrap()), lan: LanMode::Block, tor: Some(TorPorts { trans: 9040, dns: 9053 }) },
             r(0xfffe, Dns::System, LanMode::Allow),
         ],
         apps: vec![
             AppRules { cgroup: format!("{USER}/app-google\\x2dchrome@1.service"), target: Target::Route(Slot(0x10)) },
             AppRules { cgroup: "system.slice/cups.service".into(), target: Target::Route(Slot(0x11)) },
             AppRules { cgroup: format!("{USER}/gate-torsocks-2.scope"), target: Target::Route(Slot(0x12)) },
+            AppRules { cgroup: "system.slice/tor-only.service".into(), target: Target::Route(Slot(0x12)) },
         ],
+        tor_uid: Some(43),
     };
 
     // Two users together: their routes and apps sit side by side.
@@ -238,6 +241,7 @@ fn sandbox_rejects_a_vanished_cgroup() {
     let rules = Rules {
         routes: vec![],
         apps: vec![AppRules { cgroup: "system.slice/gone.service".into(), target: Target::Block }],
+        tor_uid: None,
     };
     let script = ruleset(&rules).unwrap();
     if let Some(r) = sandbox_load(&script, &[]) {
@@ -257,11 +261,11 @@ fn sandbox_blocked_and_stale_flows() {
         eprintln!("SKIPPED: not running in an app cgroup ({own:?})");
         return;
     }
-    let r = |n| RouteRules { slot: Slot(n), dns: Dns::System, lan: LanMode::Allow };
+    let r = |n| RouteRules { slot: Slot(n), dns: Dns::System, lan: LanMode::Allow, tor: None };
     let app = |target| vec![AppRules { cgroup: own.clone(), target }];
-    let blocked = ruleset(&Rules { routes: vec![r(1), r(2)], apps: app(Target::Block) }).unwrap();
-    let on_r2 = ruleset(&Rules { routes: vec![r(1), r(2)], apps: app(Target::Route(Slot(2))) }).unwrap();
-    let r2_gone = ruleset(&Rules { routes: vec![r(1)], apps: app(Target::Route(Slot(1))) }).unwrap();
+    let blocked = ruleset(&Rules { routes: vec![r(1), r(2)], apps: app(Target::Block), tor_uid: None }).unwrap();
+    let on_r2 = ruleset(&Rules { routes: vec![r(1), r(2)], apps: app(Target::Route(Slot(2))), tor_uid: None }).unwrap();
+    let r2_gone = ruleset(&Rules { routes: vec![r(1)], apps: app(Target::Route(Slot(1))), tor_uid: None }).unwrap();
 
     // One UDP flow keeps sending while the rulesets change under it.
     let sh = r#"
@@ -315,4 +319,174 @@ while True:
     assert!(b[3] > 0 && b[4] > 0 && b[4].abs_diff(b[3]) <= 1 && b[..3] == [0, 0, 0], "same flow once it has a route: {b:?}");
     assert!(c[1] > 0 && c[0] == 0 && c[2] == 0 && c[4] == 0, "flow pinned to a deleted route must be dropped: {c:?}");
     assert!(d[2] == 1 && d[4] == 1, "a new flow takes the new route: {d:?}");
+}
+
+/// Roadmap 7.4: a Tor route's redirect, with real packets. Listeners stand
+/// in for tor's TransPort and DNSPort; the route's table holds what
+/// routing.rs gives a Tor route (its blackhole and a local network under
+/// Allow). An independent counter on the uplink says what really left.
+/// Uses the test's own cgroup, like the test above.
+#[test]
+fn sandbox_tor_redirect() {
+    let own = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let own = own.trim().strip_prefix("0::/").unwrap_or("").to_string();
+    if cgroup_level(&own) != Some(5) {
+        eprintln!("SKIPPED: not running in an app cgroup ({own:?})");
+        return;
+    }
+    let tor = |up: bool| RouteRules {
+        slot: Slot(5),
+        dns: if up { Dns::Server("127.0.0.1:9998".parse().unwrap()) } else { Dns::Blocked },
+        lan: LanMode::Allow,
+        tor: up.then_some(TorPorts { trans: 9999, dns: 9998 }),
+    };
+    let on_tor = vec![AppRules { cgroup: own.clone(), target: Target::Route(Slot(5)) }];
+    let up = Rules { routes: vec![tor(true)], apps: on_tor.clone(), tor_uid: None };
+    let unrouted = Rules { routes: vec![tor(true)], apps: vec![], tor_uid: None };
+    let down = Rules { routes: vec![tor(false)], apps: on_tor, tor_uid: None };
+    let script = |r: &Rules| ruleset(r).unwrap();
+
+    let sh = r#"
+        set -e
+        ip link set lo up
+        ip link add isp0 type veth peer name isp1; ip addr add 192.0.2.2/24 dev isp0; ip link set isp0 up; ip link set isp1 up
+        ip route add default via 192.0.2.1
+        # So packets really leave (a gateway that never answers ARP makes TCP give up silently).
+        ip neigh add 192.0.2.1 lladdr 02:00:00:00:00:01 dev isp0
+        ip link add lan0 type dummy; ip addr add 172.16.5.2/24 dev lan0; ip link set lan0 up
+        # What routing.rs gives slot 5: its table and its DNS table, blackholed, the local network under Allow.
+        ip route add blackhole default table 0x47610005 metric 4000
+        ip route add 172.16.5.0/24 dev lan0 table 0x47610005 metric 10
+        ip route add blackhole default table 0x47630005 metric 4000
+        ip rule add fwmark 0x47610005 table 0x47610005 priority 9000
+        ip rule add fwmark 0x47610005 ipproto udp dport 53 table 0x47630005 priority 8999
+        # The independent count: IPv4 out the uplink, and to the local network.
+        nft add table inet probe
+        nft add counter inet probe up
+        nft add counter inet probe lan
+        nft add chain inet probe post '{ type filter hook postrouting priority 100; }'
+        nft add rule inet probe post oifname isp0 meta nfproto ipv4 counter name up
+        nft add rule inet probe post oifname lan0 meta nfproto ipv4 counter name lan
+        load() { printf '%s\n' "$1" | nft -f -; nft reset counters table inet probe >/dev/null; }
+        probe() { echo "$1 $(nft list counter inet probe up | awk '/packets/{print $2}') $(nft list counter inet probe lan | awk '/packets/{print $2}')"; }
+        # Stand-ins for tor: say what they got and where it was going (SO_ORIGINAL_DST, what tor reads).
+        python3 -I -c '
+import socket, struct, sys, threading
+t = socket.socket(); t.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); t.bind(("127.0.0.1", 9999)); t.listen(16)
+d = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); d.bind(("127.0.0.1", 9998))
+def dns():
+    while True:
+        m, a = d.recvfrom(512); print("DNSPORT", m.decode(), flush=True); d.sendto(b"ok", a)
+threading.Thread(target=dns, daemon=True).start()
+while True:
+    c, _ = t.accept()
+    port, ip = struct.unpack("!2xH4s8x", c.getsockopt(socket.SOL_IP, 80, 16))
+    print("TRANSPORT", socket.inet_ntoa(ip), port, flush=True); c.sendall(b"hello from tor"); c.close()
+' & TOR=$!
+        sleep 0.3
+        tcp() { python3 -I -c '
+import socket, sys
+h, p = sys.argv[1].rsplit(":", 1); fam = socket.AF_INET6 if ":" in h else socket.AF_INET
+s = socket.socket(fam); s.settimeout(1)
+try: s.connect((h.strip("[]"), int(p))); print("TCP", sys.argv[1], "ok", s.recv(64).decode() or "-")
+except Exception as e: print("TCP", sys.argv[1], type(e).__name__)' "$1"; }
+        udp() { python3 -I -c '
+import socket, sys
+h, p = sys.argv[1].split(":"); s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(1)
+try:
+    s.sendto(sys.argv[2].encode(), (h, int(p))); print("UDP", sys.argv[1], "sent", s.recv(64).decode())
+except Exception as e: print("UDP", sys.argv[1], type(e).__name__)' "$1" "$2"; }
+
+        echo "@@ up"; load "$UP"
+        tcp 198.51.100.7:80; tcp 10.192.0.5:80; udp 192.168.1.1:53 lookup-1
+        # Read before anything goes to the local network, which counts under the route's own mark.
+        echo "COUNTERS $(nft list counter inet gate tx_0005 | awk '/packets/{print $2}') $(nft list counter inet gate rx_0005 | awk '/packets/{print $2}')"
+        tcp 10.1.2.3:80; tcp 172.16.5.9:22; tcp [2001:db8::7]:80; udp 198.51.100.7:9 other
+        sleep 0.3; probe UP
+
+        echo "@@ old"
+        old() { # a connection opened while the app is unrouted, retransmitting once it's on Tor
+          load "$UNROUTED"
+          python3 -I -c '
+import socket, time
+s = socket.socket(); s.setblocking(False)
+try: s.connect(("198.51.100.8", 81))
+except BlockingIOError: pass
+time.sleep(6)' & O=$!
+          sleep 1.5; probe BEFORE
+          load "$1"; sleep 4; probe AFTER
+          kill $O 2>/dev/null || true; wait $O 2>/dev/null || true
+        }
+        echo "@@ old-control"; old "$UNROUTED"
+        echo "@@ old-tor"; old "$UP"
+
+        echo "@@ maps-only"  # the app starts after the table is in: only the maps are refilled (apps.rs, 4.4)
+        load "$UNROUTED"; printf '%s\n' "$ELEMENTS" | nft -f -; tcp 198.51.100.11:443; sleep 0.3; probe MAPS
+
+        echo "@@ tor-not-up"; load "$DOWN"
+        tcp 198.51.100.9:80; udp 192.168.1.1:53 lookup-2; sleep 0.3; probe NOTUP
+
+        echo "@@ tor-died"; load "$UP"; kill $TOR; wait $TOR 2>/dev/null || true; sleep 0.2
+        tcp 198.51.100.10:80; udp 192.168.1.1:53 lookup-3; sleep 0.3; probe DIED
+    "#;
+    let out = Command::new("unshare")
+        .args(["-rn", "sh", "-c", sh])
+        .env("UP", script(&up))
+        .env("UNROUTED", script(&unrouted))
+        .env("DOWN", script(&down))
+        .env("ELEMENTS", elements(&up).unwrap())
+        .output();
+    let out = match out {
+        Ok(o) => o,
+        Err(_) if std::env::var_os("GATE_REQUIRE_SANDBOX").is_none() => return eprintln!("SKIPPED: no unshare"),
+        Err(e) => panic!("{e}"),
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let err = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() && err.contains("unshare:") && std::env::var_os("GATE_REQUIRE_SANDBOX").is_none() {
+        return eprintln!("SKIPPED: {err}");
+    }
+    assert!(out.status.success(), "{stdout}\n{err}");
+    let section = |name: &str| -> String {
+        let start = stdout.find(&format!("@@ {name}\n")).unwrap_or_else(|| panic!("no {name} in\n{stdout}"));
+        let rest = &stdout[start + name.len() + 4..];
+        rest[..rest.find("@@ ").unwrap_or(rest.len())].to_string()
+    };
+    let has = |sec: &str, line: &str| section(sec).lines().any(|l| l.trim() == line);
+    let probe = |sec: &str, key: &str| -> (u64, u64) {
+        let l = section(sec).lines().find(|l| l.starts_with(key)).map(str::to_string).unwrap_or_else(|| panic!("no {key} in {sec}:\n{stdout}"));
+        let n: Vec<u64> = l.split_whitespace().skip(1).map(|n| n.parse().unwrap()).collect();
+        (n[0], n[1])
+    };
+    let ctx = format!("\n--- output ---\n{stdout}\n{err}");
+
+    // Tor up: TCP to the internet and to .onion addresses reaches tor, with its destination.
+    assert!(has("up", "TCP 198.51.100.7:80 ok hello from tor") && has("up", "TRANSPORT 198.51.100.7 80"), "internet TCP to tor{ctx}");
+    assert!(has("up", "TCP 10.192.0.5:80 ok hello from tor") && has("up", "TRANSPORT 10.192.0.5 80"), ".onion addresses to tor{ctx}");
+    assert!(has("up", "TCP 10.1.2.3:80 TimeoutError"), "a private address that isn't local: the blackhole{ctx}");
+    assert!(!section("up").contains("TRANSPORT 172.16.5.9"), "the local network isn't sent to tor{ctx}");
+    assert!(has("up", "TCP [2001:db8::7]:80 OSError"), "IPv6: the blackhole{ctx}");
+    assert!(has("up", "UDP 192.168.1.1:53 sent ok") && has("up", "DNSPORT lookup-1"), "lookups to tor's DNSPort{ctx}");
+    assert!(has("up", "UDP 198.51.100.7:9 OSError"), "other UDP: the blackhole{ctx}");
+    let (up, lan) = probe("up", "UP");
+    assert_eq!(up, 0, "nothing left the uplink{ctx}");
+    assert!(lan >= 1, "the local network (Allow) is reached directly{ctx}");
+    let c: Vec<u64> = section("up").lines().find(|l| l.starts_with("COUNTERS")).unwrap().split_whitespace().skip(1).map(|n| n.parse().unwrap()).collect();
+    assert!(c[0] > 0 && c[1] > 0, "the route's tx/rx count what went to tor: {c:?}{ctx}");
+
+    // A connection from before the move: the control run sees it leave, so a 0 means something.
+    assert!(probe("old-control", "BEFORE").0 > 0 && probe("old-control", "AFTER").0 > 0, "the control must see retransmits{ctx}");
+    assert!(probe("old-tor", "BEFORE").0 > 0, "{ctx}");
+    assert_eq!(probe("old-tor", "AFTER").0, 0, "an unredirected connection's retransmits must not leave once the app is on Tor{ctx}");
+
+    // Maps refilled on their own, as when an app starts.
+    assert!(has("maps-only", "TCP 198.51.100.11:443 ok hello from tor") && probe("maps-only", "MAPS").0 == 0, "{ctx}");
+
+    // tor not up yet: nothing redirected, nothing leaves.
+    assert!(has("tor-not-up", "TCP 198.51.100.9:80 TimeoutError") && !section("tor-not-up").contains("TRANSPORT"), "{ctx}");
+    assert!(!section("tor-not-up").contains("DNSPORT lookup-2") && probe("tor-not-up", "NOTUP").0 == 0, "{ctx}");
+
+    // tor died: connections are refused, lookups go nowhere, nothing leaves (decision 13).
+    assert!(has("tor-died", "TCP 198.51.100.10:80 ConnectionRefusedError"), "{ctx}");
+    assert!(!section("tor-died").contains("UDP 192.168.1.1:53 sent ok") && probe("tor-died", "DIED").0 == 0, "{ctx}");
 }

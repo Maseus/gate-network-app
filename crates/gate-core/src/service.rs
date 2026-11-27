@@ -445,7 +445,7 @@ mod tests {
     struct InstantDriver;
     impl Driver for InstantDriver {
         fn connect(&self, _: &Route) -> Result<Connected, (ErrorKind, String)> {
-            Ok(Connected { latency: 5, dns: None })
+            Ok(Connected { latency: 5, dns: None, ..Default::default() })
         }
         fn disconnect(&self, _: &Route) {}
         fn rates(&self, _: &[Route], _: &HashMap<String, usize>) -> HashMap<String, f64> {

@@ -148,13 +148,13 @@ fn has_tunnel(kind: RouteType) -> bool {
 impl Driver for FakeDriver {
     fn connect(&self, route: &Route) -> Result<Connected, (ErrorKind, String)> {
         if !has_tunnel(route.kind) {
-            return Ok(Connected { latency: 1, dns: None });
+            return Ok(Connected { latency: 1, dns: None, ..Default::default() });
         }
         self.tunnels().remove(&route.id); // a reconnect replaces the old one
         let slot = self.slots.slot(self.uid, &route.id).map_err(|e| (ErrorKind::Config, e.to_string()))?;
         let (far_end, far) = start(slot.0).map_err(|e| (ErrorKind::Network, e.to_string()))?;
         self.tunnels().insert(route.id.clone(), far_end);
-        Ok(Connected { latency: 1, dns: Some(far.to_string()) })
+        Ok(Connected { latency: 1, dns: Some(far.to_string()), ..Default::default() })
     }
 
     fn disconnect(&self, route: &Route) {

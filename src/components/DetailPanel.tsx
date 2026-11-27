@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import type { App, AppKind, ConnectMode, LanMode, Policy, Route, Snapshot } from '../types';
-import { C, TYPES, fmtBytes, fmtRate, metaOf, mix, plural, reaches, resolve, statusOf, toneColor } from '../logic';
+import { C, TYPES, fmtBytes, fmtRate, hasLatency, metaOf, mix, plural, reaches, resolve, statusOf, toneColor } from '../logic';
 import { inGroup } from './GroupsDialog';
 import { LockIcon } from './RouteMap';
 import { AppIcon } from './AppIcon';
@@ -210,7 +210,7 @@ function RouteSection({ snap, routeId, call }: { snap: Snapshot; routeId: string
       : `${fbTarget.name} is down too, so apps would be blocked right now.`;
   const stats = [
     ['Server', r.server],
-    ['Latency', isUp && r.type !== 'direct' ? `${r.latency} ms` : '—'],
+    ['Latency', isUp && hasLatency(r) ? `${r.latency} ms` : '—'],
     ['Throughput', isUp && snap.on ? fmtRate(rate) : '—'],
     ['Data today', fmtBytes(snap.today[r.id] || 0)],
   ];
@@ -334,6 +334,27 @@ function SignInField({ route: r }: { route: Route }) {
 
 /** Decision 9: each route's lookups go to its own server, through the tunnel. */
 function DnsField({ snap, route: r, call }: { snap: Snapshot; route: Route; call: Props['call'] }) {
+  if (r.type === 'tor') return <TorDnsField snap={snap} route={r} />;
+  return <TunnelDnsField snap={snap} route={r} call={call} />;
+}
+
+/** Tor carries TCP only, so its own resolver is the only one: nothing to choose (7.4). */
+function TorDnsField({ snap, route: r }: { snap: Snapshot; route: Route }) {
+  const up = r.status === 'up' && snap.dns[r.id]?.kind === 'server';
+  return (
+    <div className="field">
+      <span className="label">DNS</span>
+      <span className="hint" style={up ? undefined : { color: 'var(--danger-text)' }}>
+        {up
+          ? 'Lookups go to Tor, which resolves them at the exit. .onion addresses work.'
+          : 'Lookups go to Tor once it has connected. Until then, lookups from this route\'s apps are blocked.'}
+      </span>
+      <ResolvedNotice snap={snap} />
+    </div>
+  );
+}
+
+function TunnelDnsField({ snap, route: r, call }: { snap: Snapshot; route: Route; call: Props['call'] }) {
   // Choosing Custom without a stored server only shows the input; nothing changes until one is entered.
   const [pendingCustom, setPendingCustom] = useState(false);
   const [draft, setDraft] = useState(r.dnsServer ?? '');

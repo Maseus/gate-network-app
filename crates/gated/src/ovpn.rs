@@ -33,10 +33,9 @@
 //! leave the route Up while it can't carry anything); gated stops it and
 //! the engine retries with backoff.
 //!
-//! **No orphans.** Each openvpn gets `PR_SET_PDEATHSIG`, so a gated that
-//! dies (even `kill -9`) takes its openvpns with it; their tun devices go
-//! with them. The signal follows the *thread* that forked, so every
-//! openvpn is started from one thread that lives as long as gated.
+//! **No orphans.** Each openvpn is started by [`crate::spawn`], so a gated
+//! that dies (even `kill -9`) takes its openvpns with it; their tun devices
+//! go with them.
 
 use crate::health::{self, Health, HealthConfig, Sample};
 use crate::ruleset::TUNNEL_MARK;
@@ -52,7 +51,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// How long a connect waits for openvpn to be up.
@@ -85,30 +84,6 @@ impl OvpnSetup {
     }
 }
 
-// ---- Starting openvpn from one long-lived thread ------------------------------------
-
-type SpawnRequest = (Command, Sender<io::Result<Child>>);
-
-/// Spawns `cmd` from gated's spawner thread (see "No orphans" above).
-fn spawn(cmd: Command) -> io::Result<Child> {
-    static SPAWNER: OnceLock<Mutex<Sender<SpawnRequest>>> = OnceLock::new();
-    let tx = SPAWNER.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<SpawnRequest>();
-        std::thread::Builder::new()
-            .name("ovpn-spawner".into())
-            .spawn(move || {
-                for (mut cmd, reply) in rx {
-                    let _ = reply.send(cmd.spawn());
-                }
-            })
-            .expect("can't start a thread");
-        Mutex::new(tx)
-    });
-    let (reply, answer) = mpsc::channel();
-    tx.lock().unwrap_or_else(|e| e.into_inner()).send((cmd, reply)).map_err(|_| io::Error::other("the spawner thread is gone"))?;
-    answer.recv().map_err(|_| io::Error::other("the spawner thread is gone"))?
-}
-
 /// The command line (everything Gate sets comes after `--config`, so it wins).
 pub fn command(setup: &OvpnSetup, profile_path: &Path, iface: &str, socket: &Path) -> Command {
     let mut c = Command::new(&setup.binary);
@@ -123,14 +98,9 @@ pub fn command(setup: &OvpnSetup, profile_path: &Path, iface: &str, socket: &Pat
     c.args(["--verb", "3", "--suppress-timestamps"]);
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     c.env_clear().env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin");
-    // SAFETY: prctl is async-signal-safe and touches nothing in this process.
+    // SAFETY: die_with_parent only calls prctl, which is async-signal-safe.
     unsafe {
-        c.pre_exec(|| {
-            if nix::libc::prctl(nix::libc::PR_SET_PDEATHSIG, nix::libc::SIGTERM as nix::libc::c_ulong, 0, 0, 0) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
+        c.pre_exec(crate::spawn::die_with_parent);
     }
     c
 }
@@ -273,7 +243,7 @@ pub fn connect(setup: &OvpnSetup, profile: &Profile, creds: Option<&Credentials>
         }
     };
 
-    let mut child = match spawn(command(setup, &profile_path, iface, &socket)) {
+    let mut child = match crate::spawn::spawn(command(setup, &profile_path, iface, &socket)) {
         Ok(c) => c,
         Err(e) => {
             cleanup(None);

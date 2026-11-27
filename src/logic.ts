@@ -17,7 +17,7 @@ export const TYPES: Record<RouteType, { tag: string; label: string; note: string
   wg: { tag: 'WG', label: 'WireGuard', note: 'Import a WireGuard .conf file. Keys stay on this machine.', config: ['Config file', 'wg0.conf'] },
   ovpn: { tag: 'OVPN', label: 'OpenVPN', note: 'Import an .ovpn profile. If it needs a username and password, enter them in the route panel after adding it. Gate keeps them and never runs the profile\'s scripts.', config: ['Profile', 'client.ovpn'] },
   proton: { tag: 'PROTON', label: 'Proton', note: 'Import a WireGuard config downloaded from your Proton account. Signing in comes later.', config: ['Config file', 'proton.conf'] },
-  tor: { tag: 'TOR', label: 'Tor', note: 'Routes through the Tor network via a bundled client. Slow, but anonymous.', config: null },
+  tor: { tag: 'TOR', label: 'Tor', note: 'Routes through the Tor network with its own copy of your system\'s tor. TCP only: other traffic from its apps is blocked. Slow, but anonymous.', config: null },
 };
 export const TYPE_ORDER: RouteType[] = ['direct', 'wg', 'ovpn', 'proton', 'tor'];
 
@@ -109,11 +109,16 @@ export function statusOf(r: Route, on: boolean): { label: string; tone: Tone; pu
   }
 }
 
+/** Whether a route has a latency worth showing: not Direct (no tunnel) or Tor (circuits change). */
+export function hasLatency(r: Route): boolean {
+  return r.type !== 'direct' && r.type !== 'tor';
+}
+
 export function metaOf(r: Route, now: number): string {
   switch (r.status) {
     case 'up':
-      // A Direct route has no tunnel, so no latency of its own to show (7.1).
-      return r.settling ? `switching back in ${fmtIn(settleLeft(r, now))}` : r.type === 'direct' ? r.server : `${r.server} · ${r.latency} ms`;
+      // Direct has no tunnel, and Tor's circuits change all the time: no latency of their own to show (7.1, 7.4).
+      return r.settling ? `switching back in ${fmtIn(settleLeft(r, now))}` : !hasLatency(r) ? r.server : `${r.server} · ${r.latency} ms`;
     case 'connecting':
       return r.connectingFor ? `Connecting for ${r.connectingFor}…` : `Connecting to ${r.server}…`;
     case 'failed': {

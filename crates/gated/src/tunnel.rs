@@ -229,8 +229,10 @@ pub fn await_handshake(wg: &mut Wg, index: u32, since: std::time::SystemTime, ti
 
 // ---- The driver ------------------------------------------------------------------
 
+/// Routes with something of their own to bring up and watch: a tunnel
+/// device, or a tor (7.4).
 fn has_tunnel(kind: RouteType) -> bool {
-    matches!(kind, RouteType::Wg | RouteType::Proton | RouteType::Ovpn)
+    matches!(kind, RouteType::Wg | RouteType::Proton | RouteType::Ovpn | RouteType::Tor)
 }
 
 /// What the health thread found (5.3).
@@ -249,14 +251,25 @@ struct Tunnel {
     /// The openvpn behind an OpenVPN route's tunnel (7.2); dropping it
     /// stops openvpn, and the device goes with it.
     ovpn: Option<crate::ovpn::Session>,
+    /// A Tor route's tor (7.4): no device of its own; dropping it stops tor.
+    tor: Option<crate::tor::Session>,
 }
 
 impl Tunnel {
     fn failure(&self) -> Option<String> {
+        if let Some(t) = &self.tor {
+            return t.failure.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        }
         match &self.ovpn {
             Some(s) => s.failure.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             None => self.status.lock().unwrap_or_else(|e| e.into_inner()).failure.clone(),
         }
+    }
+
+    /// Its device is gone or was re-created by someone else (a new index).
+    /// A tor has none.
+    fn device_lost(&self) -> bool {
+        self.tor.is_none() && index_of(&self.iface) != Some(self.index)
     }
 
     fn latency(&self) -> Option<u32> {
@@ -307,6 +320,7 @@ pub struct TunnelDriver {
     /// Blocked apps' attempts (6.2); none without it.
     attempts: Option<crate::attempts::Watch>,
     ovpn: crate::ovpn::OvpnSetup,
+    tor: crate::tor::TorSetup,
 }
 
 impl TunnelDriver {
@@ -322,7 +336,14 @@ impl TunnelDriver {
             health: HealthConfig::default(),
             attempts: None,
             ovpn: crate::ovpn::OvpnSetup::new("/run/gate/ovpn".into()),
+            tor: crate::tor::TorSetup::new("/run/gate/tor".into(), "/var/lib/gate-tor".into()),
         }
+    }
+
+    /// Where tor is, who it runs as, where its files go (7.4).
+    pub fn with_tor(mut self, setup: crate::tor::TorSetup) -> Self {
+        self.tor = setup;
+        self
     }
 
     /// Where openvpn is and where its files go (7.2).
@@ -382,8 +403,8 @@ impl TunnelDriver {
                 let target = cfg.interface.dns.first().copied();
                 let health = Health::new(self.health, cfg.server().to_string(), Instant::now());
                 watch(iface.clone(), index, health, self.health, target, Arc::clone(&status));
-                self.up().insert(route.id.clone(), Tunnel { iface, index, status, ovpn: None });
-                Ok(Connected { latency: started.elapsed().as_millis().max(1) as u32, dns: None })
+                self.up().insert(route.id.clone(), Tunnel { iface, index, status, ovpn: None, tor: None });
+                Ok(Connected { latency: started.elapsed().as_millis().max(1) as u32, dns: None, ..Default::default() })
             }
             result => {
                 let _ = delete_link(&mut nl, &iface);
@@ -419,9 +440,25 @@ impl TunnelDriver {
         let session = crate::ovpn::connect(&self.ovpn, &profile, creds.as_ref(), &iface)?;
         crate::ovpn::watch_health(&session, self.health, profile.server());
         let dns = session.dns.clone();
-        let tunnel = Tunnel { iface, index: session.index, status: Arc::default(), ovpn: Some(session) };
+        let tunnel = Tunnel { iface, index: session.index, status: Arc::default(), ovpn: Some(session), tor: None };
         self.up().insert(route.id.clone(), tunnel);
-        Ok(Connected { latency: started.elapsed().as_millis().max(1) as u32, dns })
+        Ok(Connected { latency: started.elapsed().as_millis().max(1) as u32, dns, ..Default::default() })
+    }
+}
+
+impl TunnelDriver {
+    /// A Tor route (7.4): its own tor, Up once bootstrapped. The ports it
+    /// picked go to the engine, and from there into the ruleset.
+    fn connect_tor(&self, route: &Route) -> Result<Connected, (ErrorKind, String)> {
+        let slot = self.slots.slot(self.uid, &route.id).map_err(|e| (ErrorKind::Config, e.to_string()))?;
+        // A reconnect replaces the old tor (dropping it stops it).
+        self.up().remove(&route.id);
+        let started = Instant::now();
+        let session = crate::tor::connect(&self.tor, self.uid, &route.id, slot.0)?;
+        let ports = session.ports;
+        let tunnel = Tunnel { iface: String::new(), index: 0, status: Arc::default(), ovpn: None, tor: Some(session) };
+        self.up().insert(route.id.clone(), tunnel);
+        Ok(Connected { latency: started.elapsed().as_millis().max(1) as u32, dns: Some(format!("127.0.0.1:{}", ports.dns)), trans_port: Some(ports.trans) })
     }
 }
 
@@ -429,10 +466,10 @@ impl Driver for TunnelDriver {
     fn connect(&self, route: &Route) -> Result<Connected, (ErrorKind, String)> {
         match route.kind {
             // No tunnel: nothing to bring up or measure (the UI shows no latency for Direct).
-            RouteType::Direct => Ok(Connected { latency: 1, dns: None }),
+            RouteType::Direct => Ok(Connected { latency: 1, dns: None, ..Default::default() }),
             RouteType::Wg | RouteType::Proton => self.connect_wg(route),
             RouteType::Ovpn => self.connect_ovpn(route),
-            RouteType::Tor => Err((ErrorKind::Config, "Tor routes aren't supported yet".into())),
+            RouteType::Tor => self.connect_tor(route),
         }
     }
 
@@ -475,7 +512,7 @@ impl Driver for TunnelDriver {
             let why = match up.get(&r.id) {
                 // Gone, or re-created by someone else (a new index).
                 None => Some("Connection lost".to_string()),
-                Some(t) if index_of(&t.iface) != Some(t.index) => Some("Connection lost".to_string()),
+                Some(t) if t.device_lost() => Some("Connection lost".to_string()),
                 Some(t) => t.failure(),
             };
             if let Some(msg) = why {

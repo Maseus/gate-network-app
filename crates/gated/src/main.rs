@@ -147,6 +147,11 @@ fn main() {
         }
     );
 
+    // Tor routes' tors (7.4): control sockets next to the socket, data
+    // directories beside the state directory (`/var/lib/gate-tor`): tor
+    // runs as its own user, which the root-only state directory keeps out.
+    let tor_data = state.with_file_name(format!("{}-tor", state.file_name().and_then(|n| n.to_str()).unwrap_or("gate")));
+    let tor = gated::tor::TorSetup::new(path.parent().unwrap_or(Path::new("/run/gate")).join("tor"), tor_data);
     let enforcer = enforcing.then(|| {
         let mut nl = Netlink::open().unwrap_or_else(|e| die(&format!("can't enforce: {e} (gated needs CAP_NET_ADMIN)")));
         let slots = SlotTable::open(&state, &mut nl).unwrap_or_else(|e| die(&format!("can't enforce: {e} (gated needs CAP_NET_ADMIN)")));
@@ -170,7 +175,8 @@ fn main() {
                 Err(e) => eprintln!("gated: couldn't check for leftover tunnels: {e}"),
             }
         }
-        (Enforcer::new(nl, Arc::clone(&slots), Arc::clone(&cgroups), Arc::clone(&stats)), slots, cgroups, stats)
+        // tor's own connections are told apart by its uid (7.4).
+        (Enforcer::new(nl, Arc::clone(&slots), Arc::clone(&cgroups), Arc::clone(&stats)).with_tor_uid(tor.uid()), slots, cgroups, stats)
     });
     let tried = Arc::new(gated::attempts::TriedReader::kernel());
     let kernel = enforcer.as_ref().map(|(_, s, apps, st)| (Arc::clone(s), Arc::clone(st), Arc::clone(apps)));
@@ -203,7 +209,7 @@ fn main() {
             Some((slots, stats, apps)) if fake_tunnels => Arc::new(FakeDriver::new(uid, Arc::clone(slots), Arc::clone(stats)).with_attempts(watch(apps))),
             Some((slots, stats, apps)) => {
                 let configs = gate_core::state::Store::for_user(&state_for_users, uid).configs();
-                Arc::new(TunnelDriver::new(uid, Arc::clone(slots), Arc::clone(stats), configs).with_health(health).with_attempts(watch(apps)).with_ovpn(ovpn.clone()))
+                Arc::new(TunnelDriver::new(uid, Arc::clone(slots), Arc::clone(stats), configs).with_health(health).with_attempts(watch(apps)).with_ovpn(ovpn.clone()).with_tor(tor.clone()))
             }
             None => Arc::new(MockDriver),
         };

@@ -120,7 +120,8 @@ pub struct Route {
     /// The user's server for `DnsMode::Custom`.
     pub dns_server: Option<String>,
     /// The server the tunnel provides: from its config (WireGuard `DNS=`), built
-    /// in (Proton, Tor's DNSPort), or pushed when it connects (OpenVPN).
+    /// in (Proton), or learned when it connects (OpenVPN's pushed server,
+    /// tor's DNSPort).
     pub tunnel_dns: Option<String>,
     pub lan: LanMode,
     /// Name of the app an on-demand connect was started for. Its apps are held
@@ -132,6 +133,11 @@ pub struct Route {
     /// Since when no app on this route has been running (on-demand disconnect).
     #[serde(skip)]
     pub idle_since: Option<u64>,
+    /// A Tor route's TransPort while it's Up (7.4): where gated's ruleset
+    /// redirects its apps' TCP. Learned on connect, never saved or sent:
+    /// none means nothing is redirected, so the route's blackhole applies.
+    #[serde(skip)]
+    pub trans_port: Option<u16>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]

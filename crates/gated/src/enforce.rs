@@ -368,11 +368,18 @@ pub struct Enforcer {
     elements: Option<String>,
     routing: Option<State>,
     checked: Instant,
+    tor_uid: Option<u32>,
 }
 
 impl Enforcer {
     pub fn new(nl: Netlink, slots: Arc<SlotTable>, apps: Arc<AppSources>, stats: Arc<Stats>) -> Enforcer {
-        Enforcer { nl, slots, apps, catalog: Catalog::default(), stats, structure: None, elements: None, routing: None, checked: Instant::now() }
+        Enforcer { nl, slots, apps, catalog: Catalog::default(), stats, structure: None, elements: None, routing: None, checked: Instant::now(), tor_uid: None }
+    }
+
+    /// The user gated runs tor as (7.4): its connections are never marked.
+    pub fn with_tor_uid(mut self, uid: Option<u32>) -> Self {
+        self.tor_uid = uid;
+        self
     }
 
     /// Everything to enforce for these users.
@@ -409,6 +416,7 @@ impl Enforcer {
             });
         }
         one_rule_per_cgroup(&mut rules.apps);
+        rules.tor_uid = self.tor_uid;
         Ok((rules, tables))
     }
 
@@ -428,7 +436,7 @@ impl Enforcer {
             service.apps_running(&seen);
         }
         let (rules, tables) = self.wanted(users)?;
-        let routes_only = Rules { routes: rules.routes.clone(), apps: vec![] };
+        let routes_only = Rules { routes: rules.routes.clone(), apps: vec![], tor_uid: rules.tor_uid };
         let structure = ruleset::ruleset(&routes_only).map_err(io::Error::other)?;
         let elements = ruleset::elements(&rules).map_err(io::Error::other)?;
         // The networks the machine is on now (5.6, decision 10); the
@@ -569,7 +577,7 @@ mod tests {
         assert!(matches!(t("x.scope"), Target::Block), "Block wins, either way round");
         assert!(matches!(t("z.scope"), Target::Block));
         assert!(matches!(t("y.scope"), Target::Route(Slot(2))));
-        assert!(crate::ruleset::ruleset(&crate::ruleset::Rules { routes: vec![crate::ruleset::RouteRules { slot: Slot(2), dns: crate::ruleset::Dns::System, lan: gate_core::model::LanMode::Allow }, crate::ruleset::RouteRules { slot: Slot(3), dns: crate::ruleset::Dns::System, lan: gate_core::model::LanMode::Allow }, crate::ruleset::RouteRules { slot: Slot(4), dns: crate::ruleset::Dns::System, lan: gate_core::model::LanMode::Allow }], apps }).is_ok(), "the ruleset accepts it");
+        assert!(crate::ruleset::ruleset(&crate::ruleset::Rules { routes: vec![crate::ruleset::RouteRules { slot: Slot(2), dns: crate::ruleset::Dns::System, lan: gate_core::model::LanMode::Allow, tor: None }, crate::ruleset::RouteRules { slot: Slot(3), dns: crate::ruleset::Dns::System, lan: gate_core::model::LanMode::Allow, tor: None }, crate::ruleset::RouteRules { slot: Slot(4), dns: crate::ruleset::Dns::System, lan: gate_core::model::LanMode::Allow, tor: None }], apps, tor_uid: None }).is_ok(), "the ruleset accepts it");
     }
 
     #[test]
@@ -642,7 +650,7 @@ mod tests {
     fn apply_live_drops_vanished_cgroups_and_retries() {
         use crate::ruleset::{AppRules, Target};
         let gone = "user.slice/user-1000.slice/user@1000.service/app.slice/gone.service";
-        let rules = Rules { routes: vec![], apps: vec![AppRules { cgroup: gone.into(), target: Target::Block }] };
+        let rules = Rules { routes: vec![], apps: vec![AppRules { cgroup: gone.into(), target: Target::Block }], tor_uid: None };
         let build = |r: &Rules| Ok(format!("{} apps", r.apps.len()));
         // nft refuses while the vanished cgroup is in: retried without it.
         let applied = apply_live(rules.clone(), build, |s| if s == "1 apps" { Err(io::Error::other("refused")) } else { Ok(()) }).unwrap();

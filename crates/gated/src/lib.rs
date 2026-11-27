@@ -18,9 +18,11 @@ pub mod health;
 pub mod netlink;
 pub mod ovpn;
 pub mod routing;
+pub mod spawn;
 pub mod ruleset;
 pub mod stats;
 pub mod sysdns;
+pub mod tor;
 pub mod tunnel;
 pub mod watch;
 

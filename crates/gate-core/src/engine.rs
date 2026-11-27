@@ -72,11 +72,11 @@ pub fn valid_dns_server(s: &str) -> bool {
 }
 
 pub fn new_route(id: String, name: String, kind: RouteType, server: String) -> Route {
-    // Proton's resolver and Tor's DNSPort are known up front. WireGuard reads
-    // `DNS=` from its config when imported; OpenVPN learns it on connect.
+    // Proton's resolver is known up front. WireGuard reads `DNS=` from its
+    // config when imported; OpenVPN and Tor learn it on connect (tor picks
+    // its DNSPort when it starts, 7.4). Until then lookups are dropped.
     let tunnel_dns = match kind {
         RouteType::Proton => Some("10.2.0.1".to_string()),
-        RouteType::Tor => Some("127.0.0.1:9053".to_string()),
         _ => None,
     };
     Route {
@@ -102,6 +102,7 @@ pub fn new_route(id: String, name: String, kind: RouteType, server: String) -> R
         lan: if kind == RouteType::Tor { LanMode::Block } else { LanMode::Allow },
         attempts: 0,
         idle_since: None,
+        trans_port: None,
     }
 }
 
@@ -465,6 +466,11 @@ impl Engine {
         if mode == DnsMode::System {
             return Err("only the Direct route uses system DNS; a tunnel's lookups would leak".into());
         }
+        // Tor carries TCP only: its own resolver (the DNSPort) is the only
+        // one reachable through it, and gated sends every lookup there (7.4).
+        if r.kind == RouteType::Tor && mode != DnsMode::Tunnel {
+            return Err("Tor routes always use Tor's own resolver: other DNS servers can't be reached through Tor".into());
+        }
         let server = server.map(str::trim).filter(|s| !s.is_empty());
         if let Some(s) = server {
             if !valid_dns_server(s) {
@@ -513,6 +519,7 @@ impl Engine {
     fn go_idle(r: &mut Route) {
         r.status = RouteStatus::Idle;
         r.latency = None;
+        r.trans_port = None;
         r.error = None;
         r.error_kind = None;
         r.retry_at = None;
@@ -552,6 +559,7 @@ impl Engine {
                 if c.dns.is_some() {
                     r.tunnel_dns = c.dns;
                 }
+                r.trans_port = c.trans_port;
                 r.error = None;
                 r.error_kind = None;
                 r.attempts = 0;
@@ -564,6 +572,7 @@ impl Engine {
             Err((kind, msg)) => {
                 r.status = RouteStatus::Failed;
                 r.latency = None;
+                r.trans_port = None;
                 r.up_since = None;
                 r.settling = false;
                 r.error = Some(msg);
@@ -669,7 +678,7 @@ mod tests {
     use super::*;
 
     fn up(latency: u32) -> Result<Connected, (ErrorKind, String)> {
-        Ok(Connected { latency, dns: None })
+        Ok(Connected { latency, dns: None, ..Default::default() })
     }
 
     fn route(id: &str, status: RouteStatus, fallback: &str) -> Route {
@@ -992,7 +1001,7 @@ mod tests {
         let t = e.add_route(RouteType::Tor, "");
         let w = e.add_route(RouteType::Wg, "");
         assert_eq!(Engine::dns_target(e.route(&d).unwrap()), DnsTarget::System);
-        assert_eq!(Engine::dns_target(e.route(&t).unwrap()), DnsTarget::Server("127.0.0.1:9053".into()));
+        assert_eq!(Engine::dns_target(e.route(&t).unwrap()), DnsTarget::Blocked, "tor's DNSPort is learned on connect");
         assert_eq!(e.route(&t).unwrap().lan, LanMode::Block);
         assert_eq!(e.route(&w).unwrap().lan, LanMode::Allow);
         assert_eq!(Engine::dns_target(e.route(&w).unwrap()), DnsTarget::Blocked, "no server yet: fail closed");
@@ -1017,8 +1026,33 @@ mod tests {
     fn pushed_dns_is_learned_on_connect() {
         let mut e = engine(vec![route("a", RouteStatus::Idle, "")], vec![], vec![]);
         e.user_connect("a").unwrap();
-        e.finish_connect("a", Ok(Connected { latency: 30, dns: Some("10.8.0.1".into()) }), 100);
+        e.finish_connect("a", Ok(Connected { latency: 30, dns: Some("10.8.0.1".into()), ..Default::default() }), 100);
         assert_eq!(Engine::dns_target(e.route("a").unwrap()), DnsTarget::Server("10.8.0.1".into()));
+    }
+
+    #[test]
+    fn tor_ports_are_learned_on_connect_and_forgotten_when_down() {
+        let mut e = engine(vec![], vec![], vec![]);
+        let t = e.add_route(RouteType::Tor, "");
+        let up = || Ok(Connected { latency: 1, dns: Some("127.0.0.1:46064".into()), trans_port: Some(43145) });
+        e.user_connect(&t).unwrap();
+        e.finish_connect(&t, up(), 100);
+        let r = e.route(&t).unwrap();
+        assert_eq!((Engine::dns_target(r), r.trans_port), (DnsTarget::Server("127.0.0.1:46064".into()), Some(43145)));
+        // Down, or off: nothing is redirected any more (its blackhole applies).
+        e.route_lost(&t, ErrorKind::Network, "tor stopped", 110);
+        assert_eq!(e.route(&t).unwrap().trans_port, None);
+        e.user_connect(&t).unwrap();
+        e.finish_connect(&t, up(), 120);
+        e.user_disconnect(&t).unwrap();
+        assert_eq!(e.route(&t).unwrap().trans_port, None);
+        // Never saved or sent.
+        let json = serde_json::to_string(e.route(&t).unwrap()).unwrap();
+        assert!(!json.contains("43145") && !json.to_lowercase().contains("transport"), "{json}");
+        // Only Tor's own resolver: nothing else is reachable through it.
+        let err = e.set_dns(&t, DnsMode::Custom, Some("9.9.9.9")).unwrap_err();
+        assert!(err.contains("Tor's own resolver"), "{err}");
+        e.set_dns(&t, DnsMode::Tunnel, None).unwrap();
     }
 
     #[test]

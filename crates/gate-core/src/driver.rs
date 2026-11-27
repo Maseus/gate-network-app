@@ -7,11 +7,15 @@
 use crate::model::{App, AppKind, ErrorKind, Route, RouteType};
 
 /// A tunnel that came up.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Connected {
     pub latency: u32,
-    /// DNS server the tunnel pushed while connecting (OpenVPN), if any.
+    /// DNS server the tunnel pushed while connecting (OpenVPN), or tor's
+    /// DNSPort (Tor), if any.
     pub dns: Option<String>,
+    /// Tor's TransPort on 127.0.0.1, where a Tor route's TCP is redirected
+    /// (7.4). Tor routes only.
+    pub trans_port: Option<u16>,
 }
 use rand::Rng;
 use std::collections::HashMap;
@@ -73,7 +77,7 @@ impl Driver for MockDriver {
         let latency = (ms as f64 * rng.gen_range(0.85..1.25)).round() as u32;
         // OpenVPN servers push their DNS server on connect.
         let dns = (route.kind == RouteType::Ovpn).then(|| "10.8.0.1".to_string());
-        Ok(Connected { latency, dns })
+        Ok(Connected { latency, dns, ..Default::default() })
     }
 
     fn disconnect(&self, _route: &Route) {}
