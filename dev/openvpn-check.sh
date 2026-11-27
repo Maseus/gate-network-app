@@ -15,7 +15,8 @@
 #
 # Safe for your session: no app is put on the route and the policy is Allow
 # direct, so all your traffic keeps going the usual way. Nothing printed
-# here contains a key or a password, so the output is safe to paste.
+# here contains a key, the username or the password (both are read
+# without echo), so the output is safe to paste.
 set -uo pipefail
 [[ $EUID -eq 0 ]] || { echo "run with sudo" >&2; exit 1; }
 USER_NAME=${SUDO_USER:?run via sudo from your normal user}
@@ -113,7 +114,7 @@ fi
 say "A wrong password, once (optional)"
 read -r -p "  Try one deliberately wrong password to check it's reported as a sign-in error? [y/N] " WRONG </dev/tty
 if [[ $WRONG == [yY]* ]]; then
-  read -r -p "  Username (it's checked with a wrong password): " U </dev/tty
+  read -r -s -p "  Username (not shown; it's checked with a wrong password): " U </dev/tty; echo
   send_creds "$ID" "$U" "gate-check-deliberately-wrong" >/dev/null
   sleep 1
   wait_status "$ID" 40
@@ -130,7 +131,7 @@ fi
 
 say "Your username and password"
 echo "  For Proton: the OpenVPN / IKEv2 username and password from account.proton.me (not your Proton login)."
-read -r -p "  Username: " U </dev/tty
+read -r -s -p "  Username (not shown): " U </dev/tty; echo
 read -r -s -p "  Password (not shown): " P </dev/tty; echo
 OUT=$(send_creds "$ID" "$U" "$P")
 unset P
@@ -151,7 +152,7 @@ fi
 IFACE=$(python3 -I -c 'import json,sys; print("gate-%04x" % json.load(open(sys.argv[1]))["slots"][sys.argv[2]])' "$TMP/state/slots.json" "$USER_ID/$ID")
 
 say "The tunnel ($IFACE)"
-ip -d -o link show dev "$IFACE" | grep -o 'mtu [0-9]*\| tun ' | tr '\n' ' ' | sed 's/^/    /'; echo
+ip -d -o link show dev "$IFACE" | grep -o ' mtu [0-9]*' | sed 's/^ //' | tr '\n' ' ' | sed 's/^/    /'; echo
 ip -o addr show dev "$IFACE" | awk '{ print "    address: " $4 }'
 ip -o addr show dev "$IFACE" | grep -q 'inet .*/32 .*noprefixroute' && ok "an address with no prefix route" || bad "unexpected addresses on $IFACE"
 OVPN_PID=$(gate_openvpns | head -1)
@@ -160,7 +161,12 @@ if [[ -n $OVPN_PID ]]; then
   for opt in "--route-nopull" "--ifconfig-noexec" "--dns-updown disable" "--script-security 0" "--mark 1197604864"; do
     grep -qF -- "$opt" <<<"$CMD" && ok "openvpn runs with $opt" || bad "openvpn runs without $opt"
   done
-  ss -unp 2>/dev/null | grep -q "pid=$OVPN_PID" || ss -tnp 2>/dev/null | grep -q "pid=$OVPN_PID" && ok "openvpn has its connection to the server" || info "couldn't see openvpn's socket in ss"
+  # -a: openvpn's UDP socket (nobind) isn't a connected one.
+  if ss -uanp 2>/dev/null | grep -q "pid=$OVPN_PID" || ss -tanp 2>/dev/null | grep -q "pid=$OVPN_PID"; then
+    ok "openvpn has its socket to the server"
+  else
+    info "couldn't see openvpn's socket in ss"
+  fi
 else
   bad "no openvpn process found"
 fi
