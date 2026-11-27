@@ -23,6 +23,8 @@ export interface ConfigSummary {
   dns: string[];
   peers: number;
   notes: string[];
+  /** Set for one of Proton's configs (7.6): its server (NL-FREE#79) and the options baked into it. */
+  proton: { server: string | null; options: string[] } | null;
 }
 
 export interface Route {

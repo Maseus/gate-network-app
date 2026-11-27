@@ -29,6 +29,9 @@ export function AddRouteDialog({ onCancel, onAdd }: Props) {
   const ovpn = kind === 'ovpn';
   const ready = !imports || (picked !== null && 'summary' in picked);
   const stem = picked && 'config' in picked ? picked.config.fileName.replace(/\.(conf|ovpn)$/i, '') : '';
+  const summary = picked && 'summary' in picked ? picked.summary : null;
+  // gated names a Proton route after its server (7.6); the placeholder says so.
+  const placeholder = kind === 'proton' && summary?.proton?.server ? `Proton ${summary.proton.server}` : stem || t.label;
 
   const choose = (k: RouteType) => {
     setKind(k);
@@ -84,7 +87,7 @@ export function AddRouteDialog({ onCancel, onAdd }: Props) {
         </div>
         <label className="field" style={{ gap: 8 }}>
           <span className="label">Name</span>
-          <input className="text-input" autoFocus value={name} placeholder={stem || t.label} onChange={e => setName(e.target.value)} />
+          <input className="text-input" autoFocus value={name} placeholder={placeholder} onChange={e => setName(e.target.value)} />
         </label>
         {t.config && (
           <div className="field" style={{ gap: 8 }}>
@@ -102,10 +105,24 @@ export function AddRouteDialog({ onCancel, onAdd }: Props) {
             {imports && picked && 'summary' in picked && (
               <div className="config-summary" aria-live="polite">
                 <div className="mono">
+                  {picked.summary.proton?.server && `${picked.summary.proton.server} · `}
                   {picked.summary.server}
                   {picked.summary.dns.length > 0 && ` · DNS ${picked.summary.dns.join(', ')}`}
                   {picked.summary.peers > 1 && ` · ${picked.summary.peers} peers`}
                 </div>
+                {picked.summary.proton && picked.summary.proton.options.length > 0 && (
+                  <div className="config-note">{picked.summary.proton.options.join(' · ')}</div>
+                )}
+                {kind === 'wg' && picked.summary.proton && (
+                  <div className="config-note">
+                    This is one of Proton's configs.{' '}
+                    <button type="button" className="link-btn" onClick={() => setKind('proton')}>Use the Proton type</button>
+                    {' '}to name the route after its server and use Proton's DNS defaults.
+                  </div>
+                )}
+                {kind === 'proton' && !picked.summary.proton && (
+                  <div className="config-note">This doesn't look like one of Proton's configs (it has no Proton server name). It still works, as a WireGuard tunnel.</div>
+                )}
                 {picked.summary.notes.map(n => <div key={n} className="config-note">{n}</div>)}
               </div>
             )}

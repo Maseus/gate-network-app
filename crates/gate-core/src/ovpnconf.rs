@@ -505,7 +505,7 @@ impl Profile {
             notes.push("Needs a username and password: Gate asks for them when it first connects.".into());
         }
         notes.extend(self.notes.iter().cloned());
-        Summary { server: self.server(), addresses: vec![], dns: vec![], peers: 1, notes }
+        Summary { server: self.server(), addresses: vec![], dns: vec![], peers: 1, notes, proton: None }
     }
 }
 

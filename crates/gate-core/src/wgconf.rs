@@ -154,6 +154,102 @@ pub struct WgConfig {
     /// What the user should know: ignored keys, AllowedIPs that don't
     /// cover everything. The config still works.
     pub notes: Vec<String>,
+    /// What Proton wrote in its comments, if this is one of its configs (7.6).
+    pub proton: Option<ProtonInfo>,
+}
+
+/// A Proton config's comments, as Proton writes them (seen in a real
+/// free-tier download, 2026-11-27):
+///
+/// ```text
+/// [Interface]
+/// # Key for <the name given to the key>
+/// # Bouncing = 2
+/// # NAT-PMP (Port Forwarding) = off
+/// # VPN Accelerator = on
+/// [Peer]
+/// # NL-FREE#79
+/// ```
+///
+/// Paid plans add `# NetShield = 0|1|2` and `# Moderate NAT = on|off`.
+/// Only these lines are read, into these fields: no other comment text is
+/// kept (a commented-out key must never reach a preview or a log).
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct ProtonInfo {
+    /// `NL-FREE#79`: the server, from the comment under `[Peer]`.
+    pub server: Option<String>,
+    /// The name given to the key on Proton's site.
+    pub key_name: Option<String>,
+    /// Options baked into the config, as (name, value): `VPN Accelerator`, `on`.
+    pub options: Vec<(String, String)>,
+}
+
+/// Proton's server names: a country code, more codes or tags joined by
+/// `-` (`NL-FREE`, `US-NY`, Secure Core's `IS-DE`), `#`, a number.
+fn proton_server(s: &str) -> bool {
+    let Some((name, num)) = s.split_once('#') else { return false };
+    let mut parts = name.split('-');
+    let country = parts.next().unwrap_or("");
+    country.len() == 2
+        && country.bytes().all(|b| b.is_ascii_uppercase())
+        && parts.all(|p| (2..=8).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
+        && (1..=5).contains(&num.len())
+        && num.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The options Proton writes, with the values they take.
+const PROTON_OPTIONS: &[&str] = &["Bouncing", "NetShield", "Moderate NAT", "NAT-PMP (Port Forwarding)", "VPN Accelerator"];
+
+impl ProtonInfo {
+    /// Takes in one whole-line comment (without the `#`) of `section`.
+    fn read(&mut self, in_peer: bool, comment: &str) {
+        let c = comment.trim();
+        if in_peer {
+            if self.server.is_none() && proton_server(c) {
+                self.server = Some(c.to_string());
+            }
+            return;
+        }
+        if let Some(name) = c.strip_prefix("Key for ") {
+            let name = name.trim();
+            if !name.is_empty() && name.len() <= 64 && !name.chars().any(char::is_control) {
+                self.key_name = Some(name.to_string());
+            }
+        } else if let Some((k, v)) = c.split_once(" = ") {
+            let v = v.trim();
+            let plain = !v.is_empty() && v.len() <= 8 && v.bytes().all(|b| b.is_ascii_alphanumeric());
+            if PROTON_OPTIONS.contains(&k.trim()) && plain && !self.options.iter().any(|(o, _)| o == k.trim()) {
+                self.options.push((k.trim().to_string(), v.to_string()));
+            }
+        }
+    }
+
+    /// Whether what was read makes this a Proton config: its server name,
+    /// or its key line together with its options.
+    fn found(&self) -> bool {
+        self.server.is_some() || (self.key_name.is_some() && !self.options.is_empty())
+    }
+
+    pub fn option(&self, name: &str) -> Option<&str> {
+        self.options.iter().find(|(o, _)| o == name).map(|(_, v)| v.as_str())
+    }
+
+    /// The options a user cares about, as the add-route dialog shows them.
+    pub fn described(&self) -> Vec<String> {
+        let mut out = vec![];
+        match self.option("NetShield") {
+            Some("0") => out.push("NetShield off".to_string()),
+            Some("1") => out.push("NetShield blocks malware".to_string()),
+            Some("2") => out.push("NetShield blocks malware, ads and trackers".to_string()),
+            _ => {}
+        }
+        for (name, label) in [("VPN Accelerator", "VPN Accelerator"), ("Moderate NAT", "Moderate NAT"), ("NAT-PMP (Port Forwarding)", "Port forwarding")] {
+            if let Some(v) = self.option(name) {
+                out.push(format!("{label} {v}"));
+            }
+        }
+        out
+    }
 }
 
 impl WgConfig {
@@ -170,6 +266,7 @@ impl WgConfig {
             dns: self.interface.dns.iter().map(|d| d.to_string()).collect(),
             peers: self.peers.len(),
             notes: self.notes.clone(),
+            proton: self.proton.as_ref().map(|p| ProtonSummary { server: p.server.clone(), options: p.described() }),
         }
     }
 }
@@ -183,6 +280,16 @@ pub struct Summary {
     pub dns: Vec<String>,
     pub peers: usize,
     pub notes: Vec<String>,
+    /// Set for a Proton config (7.6): its server and options. No key name:
+    /// the dialog has no use for it.
+    pub proton: Option<ProtonSummary>,
+}
+
+#[derive(serde::Serialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ProtonSummary {
+    pub server: Option<String>,
+    pub options: Vec<String>,
 }
 
 /// Why a config was refused; `line` is 1-based, `None` for the file as a whole.
@@ -252,10 +359,19 @@ pub fn parse(text: &str) -> Result<WgConfig, ParseError> {
     let mut peers: Vec<RawPeer> = vec![];
     let mut notes: Vec<String> = vec![];
     let mut section = Section::None;
+    let mut proton = ProtonInfo::default();
 
     for (i, raw) in text.lines().enumerate() {
         let n = i + 1;
         let at = |msg: String| ParseError { line: Some(n), msg };
+        if let Some(comment) = raw.trim_start().strip_prefix('#') {
+            match section {
+                Section::Interface => proton.read(false, comment),
+                Section::Peer => proton.read(true, comment),
+                Section::None => {}
+            }
+            continue;
+        }
         let line = raw.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
             continue;
@@ -369,11 +485,16 @@ pub fn parse(text: &str) -> Result<WgConfig, ParseError> {
     if iface.dns.is_empty() {
         notes.push("No DNS server: name lookups on this route fail until you set one (route details → DNS).".into());
     }
+    let proton = proton.found().then_some(proton);
+    if proton.as_ref().and_then(|p| p.option("NAT-PMP (Port Forwarding)")) == Some("on") {
+        notes.push("Port forwarding is on in this config, but Gate doesn't open ports yet (NAT-PMP): the tunnel works, without a forwarded port.".into());
+    }
     notes.dedup();
     Ok(WgConfig {
         interface: Interface { private_key, addresses: iface.addresses, dns: iface.dns, dns_search: iface.dns_search, listen_port: iface.listen_port, mtu: iface.mtu },
         peers: out,
         notes,
+        proton,
     })
 }
 
@@ -410,6 +531,71 @@ mod tests {
         assert_eq!(c.server().to_string(), "185.159.157.1:51820");
         assert!(p.allowed_ips.iter().all(Cidr::is_default));
         assert!(c.notes.is_empty(), "{:?}", c.notes);
+    }
+
+    /// The shape of a real Proton free-tier download (2026-11-27): comments
+    /// and keys as Proton writes them, the wg(8) example keys instead of its.
+    fn proton_free() -> String {
+        format!(
+            "[Interface]\n# Key for test-gated-proton\n# Bouncing = 2\n# NAT-PMP (Port Forwarding) = off\n# VPN Accelerator = on\n\
+             PrivateKey = {K1}\nAddress = 10.2.0.2/32\nDNS = 10.2.0.1\n\n[Peer]\n# NL-FREE#79\nPublicKey = {K2}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = 192.0.2.79:51820\n\
+             # Uncomment the following line (delete the # symbol) to connect to Proton VPN using IPv6.\n# Endpoint = [2001:db8::10]:51820\nPersistentKeepalive = 25\n"
+        )
+    }
+
+    #[test]
+    fn proton_comments_are_read() {
+        let c = parse(&proton_free()).unwrap();
+        let p = c.proton.as_ref().expect("a Proton config");
+        assert_eq!(p.server.as_deref(), Some("NL-FREE#79"));
+        assert_eq!(p.key_name.as_deref(), Some("test-gated-proton"));
+        assert_eq!(p.option("VPN Accelerator"), Some("on"));
+        assert_eq!(p.option("NAT-PMP (Port Forwarding)"), Some("off"));
+        assert_eq!(p.described(), ["VPN Accelerator on", "Port forwarding off"], "Bouncing is Proton's business");
+        assert_eq!(c.peers[0].endpoint, Some(Endpoint { host: "192.0.2.79".into(), port: 51820 }), "the commented IPv6 endpoint stays commented");
+        assert!(c.notes.is_empty(), "{:?}", c.notes);
+        let s = c.summary();
+        assert_eq!(s.proton, Some(ProtonSummary { server: Some("NL-FREE#79".into()), options: vec!["VPN Accelerator on".into(), "Port forwarding off".into()] }));
+
+        // Paid plans' extra lines; port forwarding on gets a note.
+        let paid = proton_free()
+            .replace("# Bouncing = 2\n", "# Bouncing = 2\n# NetShield = 2\n# Moderate NAT = off\n")
+            .replace("(Port Forwarding) = off", "(Port Forwarding) = on")
+            .replace("NL-FREE#79", "IS-DE#1");
+        let c = parse(&paid).unwrap();
+        let p = c.proton.as_ref().unwrap();
+        assert_eq!(p.server.as_deref(), Some("IS-DE#1"), "Secure Core names");
+        assert_eq!(p.described(), ["NetShield blocks malware, ads and trackers", "VPN Accelerator on", "Moderate NAT off", "Port forwarding on"]);
+        assert!(c.notes.iter().any(|n| n.starts_with("Port forwarding is on")), "{:?}", c.notes);
+    }
+
+    #[test]
+    fn other_configs_arent_proton() {
+        assert_eq!(parse(&provider().replace("# CH#12\n", "").replace("# Key for gate-test\n", "")).unwrap().proton, None);
+        // A lone key line isn't enough; nor is a comment that merely contains a #.
+        let c = parse(&provider().replace("# CH#12\n", "# see wiki#3\n").replace("# Bouncing = 1\n", "")).unwrap();
+        assert_eq!(c.proton, None);
+        for name in ["CH#12", "NL-FREE#79", "US-NY#123", "IS-DE#1", "JP-FREE#5"] {
+            assert!(proton_server(name), "{name}");
+        }
+        for name in ["ch#12", "CH12", "CH#", "CH#123456", "NL-free#7", "C#1", "CH#1 extra", "NL-#2", "CH-TOOLONGTAG#1"] {
+            assert!(!proton_server(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn comments_never_carry_text_out() {
+        // A commented-out key (someone's edit) is never kept, previewed or logged.
+        let text = proton_free().replace("# Bouncing = 2\n", &format!("# PrivateKey = {K3}\n# Bouncing = {K3}\n# Key for \u{7}bell\n"));
+        let c = parse(&text).unwrap();
+        let dbg = format!("{c:?}");
+        assert!(!dbg.contains(&K3[..20]), "{dbg}");
+        let json = serde_json::to_string(&c.summary()).unwrap();
+        assert!(!json.contains(&K3[..20]) && !json.contains("test-gated-proton"), "no key name in the summary either: {json}");
+        assert_eq!(c.proton.unwrap().key_name.as_deref(), Some("test-gated-proton"), "a name with a control character is ignored");
+        // Only Proton's own option names, never another `Name = value` comment.
+        let c = parse(&proton_free().replace("# Bouncing = 2\n", "# Token = abc123\n# Bouncing = 2\n")).unwrap();
+        assert!(c.proton.unwrap().options.iter().all(|(k, _)| k != "Token"));
     }
 
     #[test]

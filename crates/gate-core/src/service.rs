@@ -257,9 +257,13 @@ impl Service {
         }
         let parsed = wgconf::parse(&config.text).map_err(|e| format!("can't use this config: {e}"))?;
         let file = file_label(&config.file_name);
-        let name = match name.trim() {
-            "" => file.strip_suffix(".conf").unwrap_or(&file).to_string(),
-            n => n.to_string(),
+        // A Proton route from one of Proton's configs is named after its
+        // server (7.6): "Proton NL-FREE#79" on a card that says NL-FREE#79.
+        let proton_server = (kind == RouteType::Proton).then(|| parsed.proton.as_ref()?.server.clone()).flatten();
+        let name = match (name.trim(), &proton_server) {
+            ("", Some(s)) => format!("Proton {s}"),
+            ("", None) => file.strip_suffix(".conf").unwrap_or(&file).to_string(),
+            (n, _) => n.to_string(),
         };
         let dns = parsed.interface.dns.first().map(|d| d.to_string()).or_else(|| (kind == RouteType::Proton).then(|| PROTON_DNS.into()));
         self.mutate(|e| {
@@ -269,7 +273,11 @@ impl Service {
                 return Err(format!("couldn't store the config: {err}"));
             }
             let r = e.route_mut(&id).expect("just added");
-            r.server = if file.is_empty() { parsed.server().to_string() } else { file };
+            r.server = match proton_server {
+                Some(s) => s,
+                None if file.is_empty() => parsed.server().to_string(),
+                None => file,
+            };
             r.tunnel_dns = dns;
             Ok(ReplyData::Id(id))
         })
@@ -695,6 +703,22 @@ mod tests {
         s.handle(Command::DeleteRoute { id: r.id.clone() }).unwrap();
         assert_eq!(store.configs().load_credentials(&r.id).unwrap(), None);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn proton_routes_are_named_after_their_server() {
+        let s = service();
+        let proton = CONF.replace("DNS = 10.2.0.1\n", "DNS = 10.2.0.1\n# not a comment Proton writes\n").replace("[Peer]\n", "[Peer]\n# NL-FREE#79\n");
+        let r = added(&s, import(RouteType::Proton, "", "test-gated-proton-NL-FREE-79.conf", &proton));
+        assert_eq!((r.name.as_str(), r.server.as_str()), ("Proton NL-FREE#79", "NL-FREE#79"));
+        let r = added(&s, import(RouteType::Proton, "Work", "x.conf", &proton));
+        assert_eq!((r.name.as_str(), r.server.as_str()), ("Work", "NL-FREE#79"), "a typed name wins; the card still shows the server");
+        // As a plain WireGuard route, a Proton file is just a file.
+        let r = added(&s, import(RouteType::Wg, "", "nl-79.conf", &proton));
+        assert_eq!((r.name.as_str(), r.server.as_str()), ("nl-79", "nl-79.conf"));
+        // A Proton route from a file without Proton's comments: as before.
+        let r = added(&s, import(RouteType::Proton, "", "mine.conf", CONF));
+        assert_eq!((r.name.as_str(), r.server.as_str()), ("mine", "mine.conf"));
     }
 
     #[test]

@@ -385,6 +385,8 @@ function TunnelDnsField({ snap, route: r, call }: { snap: Snapshot; route: Route
       : 'No server set, so lookups from this route\'s apps are blocked.';
   } else {
     hint = `Lookups go to ${target?.kind === 'server' ? target.server : 'this server'} through the tunnel, with the app. .local names work only through avahi.`;
+    // NetShield is Proton's DNS filtering: it lives in Proton's resolver (7.6).
+    if (r.type === 'proton' && mode === 'custom') hint += ' NetShield and Proton\'s own DNS protection work through Proton\'s resolver, so they don\'t apply with a custom server.';
   }
 
   return (
