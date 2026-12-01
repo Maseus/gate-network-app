@@ -33,6 +33,9 @@ pub struct Engine {
     /// Whether lookups can bypass Gate through systemd-resolved (decision
     /// 16). The machine's, not the user's: gated sets it, it isn't saved.
     pub system_dns: SystemDns,
+    /// The user has seen the welcome card (decision 18); false only for a
+    /// user starting fresh, until they skip or finish it.
+    pub welcomed: bool,
     /// Routes that went Down since they were last Up: their next success settles first.
     recovering: HashSet<String>,
     next_id: u64,
@@ -119,6 +122,7 @@ impl Engine {
             flash: false,
             today_day: crate::now() / 86_400,
             system_dns: SystemDns::default(),
+            welcomed: true,
             recovering: HashSet::new(),
             next_id: 1,
         }
@@ -668,6 +672,7 @@ impl Engine {
             today: self.today.clone(),
             flash: self.flash,
             system_dns: self.system_dns,
+            welcomed: self.welcomed,
             now,
         }
     }

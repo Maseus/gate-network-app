@@ -282,6 +282,10 @@ pub struct Snapshot {
     /// Lookups bypassing Gate through systemd-resolved (decision 16).
     #[serde(default)]
     pub system_dns: crate::sysdns::SystemDns,
+    /// False until a new user has skipped or finished the welcome card
+    /// (decision 18).
+    #[serde(default = "crate::model::yes")]
+    pub welcomed: bool,
     /// Server clock in Unix seconds, so countdowns are computed consistently.
     pub now: u64,
 }
@@ -298,4 +302,8 @@ pub struct Point {
 pub struct Layout {
     pub pos: HashMap<String, Point>,
     pub snap: bool,
+}
+
+pub(crate) fn yes() -> bool {
+    true
 }

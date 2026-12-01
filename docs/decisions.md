@@ -301,6 +301,8 @@ The panel says which rule applied, e.g. "via group Browsers". Moving a single ap
 - **A new route is tested before apps go onto it:** after adding a route from the first run, Gate connects it once and shows whether it came up (and the error if not). Fail closed is unchanged: apps on a route that's down stay blocked.
 - **Verified on a temporary user:** a sudo check script creates a throwaway account, the user logs into it and goes through the first run, and the script removes the account and its Gate state afterwards; the user's own settings are never touched.
 
+**Consequences (found while building):** a new user of a real gated no longer starts from the design prototype's sample: its routes had no configs, and its Browsers group sent a new user's browser to a ProtonVPN route that could never connect, so the browser was blocked at once. They start with one Direct route and the sample's groups on no route, so nothing can block them until they choose; the mock and fake tunnels keep the sample. Users with saved state keep theirs (routes from the sample included) and don't see the card unless they open it ("Getting started"). The new command bumps the protocol to 2.
+
 **Rejected:** a full-window wizard (more to build, hides the map that already shows most of it); hints only (Block never explained up front); a plain confirm or an auto-reverting Block (no way to keep the running apps online, or no deliberate Block while away); Direct as every new route's fallback (leaks by default); checking on the user's own account with their state moved aside.
 
 ---

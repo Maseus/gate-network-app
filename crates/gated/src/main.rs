@@ -36,7 +36,7 @@ use gated::fake::{self, FakeDriver};
 use gated::tunnel::{self, TunnelDriver};
 use gated::netlink::Netlink;
 use gated::stats::Stats;
-use gated::{load_service, saved_users, state_dir, Server};
+use gated::{load_service, saved_users, state_dir, NewUser, Server};
 use nix::sys::signal::{SigSet, Signal};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -231,7 +231,9 @@ fn main() {
             }
             None => Arc::new(MockDriver),
         };
-        let service = load_service(&state_for_users, uid, driver, enforcing, enforcing);
+        // Fake tunnels are for tests, which use the sample's routes.
+        let new_user = if enforcing && !fake_tunnels { NewUser::FirstRun } else { NewUser::Sample };
+        let service = load_service(&state_for_users, uid, driver, enforcing, enforcing, new_user);
         let w = wake.clone();
         service.subscribe(Box::new(move |_| !matches!(w.try_send(()), Err(mpsc::TrySendError::Disconnected(_)))));
         service.set_system_dns(gated::sysdns::current(&gated::sysdns::Paths::system()));

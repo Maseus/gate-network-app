@@ -1,7 +1,7 @@
 // Pure helpers for the route map: geometry, formatting, and the fallback rules
 // (the Rust engine is authoritative; these mirror it for display).
 
-import type { Point, Route, RouteType, Size } from './types';
+import type { App, Point, Route, RouteType, Size, Snapshot } from './types';
 
 export const GRID = 22;
 export const VISIBLE_APPS = 3;
@@ -244,4 +244,74 @@ export function segment(a: Point, b: Point) {
     left: a.x, top: a.y, width: Math.hypot(dx, dy),
     transform: `rotate(${(Math.atan2(dy, dx) * 180) / Math.PI}deg)`,
   };
+}
+
+/**
+ * The running apps that would lose the network if unrouted apps were blocked
+ * (decision 18): the ones going out directly now because they have no route.
+ * Named apps first, then background ones, each by name.
+ */
+export function wouldLoseNetwork(snap: Snapshot): App[] {
+  return snap.apps
+    .filter(a => {
+      const e = snap.effective[a.id];
+      return a.running && !!e && e.routeId === '' && e.dest.kind === 'direct';
+    })
+    .sort((a, b) => Number(a.background) - Number(b.background) || a.name.localeCompare(b.name));
+}
+
+/** The route apps are moved to to keep them online: the first Direct route, if any. */
+export function directRoute(snap: Snapshot): Route | undefined {
+  return snap.routes.find(r => r.type === 'direct');
+}
+
+/** What the welcome card says about a route it's testing (decision 18). */
+export function routeTest(r: Route | undefined): { state: 'gone' | 'connecting' | 'up' | 'failed' | 'idle'; text: string } {
+  if (!r) return { state: 'gone', text: 'This route was deleted.' };
+  switch (r.status) {
+    case 'connecting':
+      return { state: 'connecting', text: 'Connecting…' };
+    case 'up':
+      return { state: 'up', text: `Connected${r.latency !== null ? ` · ${r.latency} ms` : ''}. Apps you move onto it use it.` };
+    case 'failed': {
+      const why = r.error ?? 'it did not come up';
+      const next = r.errorKind === 'auth' ? ' Check its username and password in the route\'s panel.'
+        : r.errorKind === 'config' ? ' Check the file, or import another one.'
+        : ' Apps on it stay blocked until it connects, never sent around it.';
+      return { state: 'failed', text: `Couldn't connect: ${why}.${next}` };
+    }
+    default:
+      return { state: 'idle', text: 'Not connected.' };
+  }
+}
+
+/** The calls keepOnlineThenBlock makes (the app's api, or a test's fake). */
+export interface KeepOnlineApi {
+  addRoute: (kind: 'direct', name: string, config: null) => Promise<string>;
+  connect: (id: string) => Promise<void>;
+  moveApp: (appId: string, routeId: string) => Promise<void>;
+  setPolicy: (policy: 'block') => Promise<void>;
+}
+
+/**
+ * "Keep these online" (decision 18): moves the apps that would lose the
+ * network to a Direct route (adding one if there's none, connecting it if
+ * it's off), then blocks unrouted apps. Any failure rejects before Block,
+ * so it never blocks apps it meant to keep. Resolves to a new route's id.
+ */
+export async function keepOnlineThenBlock(snap: Snapshot, api: KeepOnlineApi): Promise<string | null> {
+  const keep = wouldLoseNetwork(snap);
+  const d = directRoute(snap);
+  let added: string | null = null;
+  let id: string;
+  if (d) {
+    id = d.id;
+    if (d.userOff || d.status === 'idle') await api.connect(id);
+  } else {
+    id = added = await api.addRoute('direct', 'Direct', null);
+    await api.connect(id);
+  }
+  for (const a of keep) await api.moveApp(a.id, id);
+  await api.setPolicy('block');
+  return added;
 }

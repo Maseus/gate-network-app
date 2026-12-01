@@ -300,6 +300,31 @@ select option { background: var(--panel); color: var(--text); }
 .btn { height: 36px; padding: 0 16px; border-radius: 6px; border: 1px solid var(--border-strong); background: transparent; font-size: 14px; }
 .btn.primary { border: none; background: var(--accent); color: var(--on-accent); font-weight: 600; }
 
+/* ---- First run (decision 18) ------------------------------------------ */
+.welcome-dialog { width: 560px; max-height: calc(100% - 48px); overflow: auto; gap: 16px; }
+.welcome-lead { margin: 0; font-size: 14px; line-height: 1.5; color: var(--text-soft); text-wrap: pretty; }
+.welcome-step { display: flex; gap: 12px; }
+.welcome-num { flex-shrink: 0; width: 24px; height: 24px; border-radius: 50%; border: 1px solid var(--border-strong); display: flex; align-items: center; justify-content: center; font: 12px var(--mono); color: var(--muted-2); }
+.welcome-body { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.welcome-body h3 { margin: 2px 0 0; font-size: 14px; font-weight: 600; }
+.welcome-body p { margin: 0; font-size: 13px; line-height: 1.5; color: var(--muted-2); text-wrap: pretty; }
+.welcome-body strong { color: var(--text-soft); font-weight: 600; }
+.route-test { display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px; border-radius: 7px; border: 1px solid var(--border); background: var(--well); font-size: 13px; line-height: 1.45; }
+.route-test .status-dot { margin-top: 5px; background: var(--off); }
+.route-test.connecting .status-dot { background: var(--warn); }
+.route-test.up { border-color: color-mix(in oklch, var(--accent) 45%, transparent); }
+.route-test.up .status-dot { background: var(--accent); }
+.route-test.failed { border-color: color-mix(in oklch, var(--danger) 55%, transparent); }
+.route-test.failed .status-dot { background: var(--danger); }
+.route-test-text { flex: 1; min-width: 0; color: var(--text-soft); }
+.route-test .link-btn { flex-shrink: 0; margin: -3px -4px -3px 0; }
+.block-desc { display: flex; flex-direction: column; gap: 8px; font-size: 13px; line-height: 1.5; }
+.block-desc p { margin: 0; }
+.block-desc .hint { font-size: 13px; }
+.block-desc strong { font-weight: 600; color: var(--text-soft); }
+.block-list { margin: 0; padding: 8px 10px 8px 28px; border-radius: 7px; background: var(--well); border: 1px solid var(--border); max-height: 260px; overflow: auto; }
+.block-list .muted { color: var(--muted-2); list-style: none; margin-left: -14px; }
+
 .groups-dialog { width: 560px; max-height: calc(100% - 48px); }
 .group-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; overflow: auto; min-height: 0; }
 .group-item { border-radius: 8px; background: var(--well); border: 1px solid oklch(0.27 0.008 150); padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; }

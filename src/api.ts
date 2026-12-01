@@ -13,6 +13,8 @@ export const api = {
 
   setOn: (on: boolean) => invoke<void>('set_on', { on }),
   setPolicy: (policy: Policy) => invoke<void>('set_policy', { policy }),
+  /** The welcome card was skipped or finished (decision 18). */
+  setWelcomed: (welcomed: boolean) => invoke<void>('set_welcomed', { welcomed }),
 
   connect: (id: string) => invoke<void>('connect_route', { id }),
   disconnect: (id: string) => invoke<void>('disconnect_route', { id }),

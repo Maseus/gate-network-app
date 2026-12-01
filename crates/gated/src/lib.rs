@@ -69,20 +69,40 @@ pub fn saved_users(state_dir: &Path) -> Vec<u32> {
 /// as after a restart (routes Idle, apps not running) instead of with the
 /// mock's statuses, since no tunnel is up yet. With `real_apps` (the app
 /// list comes from the cgroup tree), it starts without the sample's apps.
-pub fn load_service(state_dir: &Path, uid: u32, driver: Arc<dyn Driver>, real_tunnels: bool, real_apps: bool) -> Arc<Service> {
+/// What a user gated has never seen (or whose state file is damaged)
+/// starts with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NewUser {
+    /// The prototype's sample routes and groups: the mock and fake tunnels,
+    /// for development and tests.
+    Sample,
+    /// A real gated (decision 18): only a Direct route, groups on no route,
+    /// nothing that can block ([`gate_core::sample::first_run_engine`]).
+    FirstRun,
+}
+
+pub fn load_service(state_dir: &Path, uid: u32, driver: Arc<dyn Driver>, real_tunnels: bool, real_apps: bool, new_user: NewUser) -> Arc<Service> {
     let store = Store::for_user(state_dir, uid);
     let today = gate_core::now() / 86_400;
     let sample = || {
-        let mut e = gate_core::sample::sample_engine();
-        if real_apps {
-            e.apps.clear();
-        }
+        let mut e = match new_user {
+            NewUser::FirstRun => gate_core::sample::first_run_engine(),
+            NewUser::Sample => {
+                let mut e = gate_core::sample::sample_engine();
+                if real_apps {
+                    e.apps.clear();
+                }
+                e
+            }
+        };
         // On, but Allow direct (8.0a): nothing is blocked until the user
         // chooses Block. The sample's Block would block a new user's whole
         // session the moment their app first connects to an enforcing
         // gated, and a damaged state file would do the same to a user who
         // had chosen Allow direct.
         e.policy = gate_core::model::Policy::Direct;
+        // Not seen the welcome card yet (decision 18).
+        e.welcomed = false;
         if real_tunnels {
             gate_core::state::SavedState::capture(&e).restore(today)
         } else {

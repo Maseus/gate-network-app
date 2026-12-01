@@ -123,6 +123,8 @@ export interface Snapshot {
   flash: boolean;
   /** Lookups bypassing Gate through systemd-resolved (decision 16). */
   systemDns: SystemDns;
+  /** False until a new user has skipped or finished the welcome card (decision 18). */
+  welcomed: boolean;
   now: number;
 }
 

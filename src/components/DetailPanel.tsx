@@ -13,6 +13,8 @@ interface Props {
   onClose: () => void;
   call: (p: Promise<unknown>) => void;
   onDelete: (id: string) => void;
+  /** Choosing a policy; Block may ask first (decision 18). */
+  onChoosePolicy: (policy: Policy) => void;
 }
 
 const KIND_LABEL: Record<AppKind, string> = { desktop: '', flatpak: 'Flatpak', service: 'Service', cli: 'CLI' };
@@ -23,7 +25,7 @@ const CONNECT_HINT: Record<ConnectMode, string> = {
   manual: 'Connects only when you press Connect.',
 };
 
-export function DetailPanel({ snap, selected, onClose, call, onDelete }: Props) {
+export function DetailPanel({ snap, selected, onClose, call, onDelete, onChoosePolicy }: Props) {
   const ref = useRef<HTMLElement>(null);
   const route = selected ? snap.routes.find(r => r.id === selected) ?? null : null;
   const [draftName, setDraftName] = useState(route?.name ?? '');
@@ -100,7 +102,7 @@ export function DetailPanel({ snap, selected, onClose, call, onDelete }: Props) 
         <div className="mono" style={{ fontSize: 12, color: metaColor ?? 'var(--muted)' }}>{meta}</div>
       </div>
 
-      {route ? <RouteSection snap={snap} routeId={route.id} call={call} /> : <PolicySection policy={snap.policy} call={call} />}
+      {route ? <RouteSection snap={snap} routeId={route.id} call={call} /> : <PolicySection policy={snap.policy} onChoose={onChoosePolicy} />}
 
       {groups.length > 0 && (
         <>
@@ -487,14 +489,14 @@ function LanField({ route: r, call }: { route: Route; call: Props['call'] }) {
   );
 }
 
-function PolicySection({ policy, call }: { policy: Policy; call: Props['call'] }) {
+function PolicySection({ policy, onChoose }: { policy: Policy; onChoose: (p: Policy) => void }) {
   const choices: [Policy, string][] = [['block', 'Block'], ['direct', 'Allow direct']];
   return (
     <div className="panel-section" style={{ gap: 8 }}>
       <span className="label">Apps without a route</span>
       <div className="choice-grid">
         {choices.map(([k, label]) => (
-          <button key={k} type="button" className="choice" aria-pressed={policy === k} onClick={() => call(api.setPolicy(k))}>
+          <button key={k} type="button" className="choice" aria-pressed={policy === k} onClick={() => { if (policy !== k) onChoose(k); }}>
             {label}
           </button>
         ))}

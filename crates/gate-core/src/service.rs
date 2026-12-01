@@ -192,6 +192,10 @@ impl Service {
                 e.policy = policy;
                 Ok(())
             })),
+            SetWelcomed { welcomed } => none(self.mutate(|e| {
+                e.welcomed = welcomed;
+                Ok(())
+            })),
             Connect { id } => {
                 if let Some(route) = self.mutate(|e| e.user_connect(&id))? {
                     self.spawn_connect(route);

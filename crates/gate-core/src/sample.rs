@@ -1,5 +1,6 @@
-//! Sample data from the design prototype, extended by the decisions. Used by the
-//! mock backend and, later, only for gated's first run (roadmap 2.6).
+//! Sample data from the design prototype, extended by the decisions, for the
+//! mock backend; and what a new user of a real gated starts with
+//! ([`first_run_engine`], decision 18).
 
 use crate::engine::{new_route, Engine};
 use crate::model::*;
@@ -116,4 +117,21 @@ pub fn sample_engine() -> Engine {
         ("r5".into(), 4.2e4),
     ]);
     Engine::new(routes, apps, groups, today)
+}
+
+/// A new user's routes and groups on a real gated (decision 18): nothing
+/// that can block them (gated then starts them on Allow direct, with the
+/// welcome card to see: `gated::load_service`). The sample's
+/// routes are the prototype's and have no config behind them (its "Browsers"
+/// group sent a new user's browser to a ProtonVPN route that could never
+/// connect, so it was blocked): the only route is Direct, which always
+/// works; the sample's groups are kept, sorting apps, but on no route.
+pub fn first_run_engine() -> Engine {
+    let mut direct = new_route("r1".into(), "Direct".into(), RouteType::Direct, RouteType::Direct.default_server().into());
+    direct.connect = ConnectMode::Always;
+    let mut groups = sample_engine().groups;
+    for g in &mut groups {
+        g.route_id.clear();
+    }
+    Engine::new(vec![direct], vec![], groups, HashMap::new())
 }

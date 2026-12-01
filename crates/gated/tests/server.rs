@@ -123,7 +123,7 @@ fn start_with_state(dir: &Path) -> PathBuf {
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).unwrap();
     let dir = dir.to_path_buf();
-    let server = Server::new(move |uid| gated::load_service(&dir, uid, Arc::new(MockDriver), false, false));
+    let server = Server::new(move |uid| gated::load_service(&dir, uid, Arc::new(MockDriver), false, false, gated::NewUser::Sample));
     thread::spawn(move || server.serve(listener));
     path
 }
@@ -193,7 +193,8 @@ fn client_notices_when_the_connection_ends() {
 /// Roadmap 8.0a: a user gated has never seen, or whose state file is
 /// damaged, starts on and Allow direct: nothing of theirs is blocked until
 /// they choose Block. (The sample's Block blocked a new user's session the
-/// moment their app connected to an enforcing gated.)
+/// moment their app connected to an enforcing gated.) Either start shows the
+/// welcome card (decision 18).
 #[test]
 fn a_new_user_starts_on_allow_direct() {
     for damaged in [false, true] {
@@ -205,19 +206,23 @@ fn a_new_user_starts_on_allow_direct() {
             std::fs::write(dir.join(format!("{uid}/state.json")), "{\"version\":1,\"on\":tr").unwrap();
         }
         for (real_tunnels, real_apps) in [(false, false), (true, true)] {
-            let _ = std::fs::remove_file(dir.join(format!("{uid}/state.json")));
-            if damaged {
-                std::fs::write(dir.join(format!("{uid}/state.json")), "{\"version\":1,\"on\":tr").unwrap();
+            for new_user in [gated::NewUser::Sample, gated::NewUser::FirstRun] {
+                let _ = std::fs::remove_file(dir.join(format!("{uid}/state.json")));
+                if damaged {
+                    std::fs::write(dir.join(format!("{uid}/state.json")), "{\"version\":1,\"on\":tr").unwrap();
+                }
+                let s = gated::load_service(&dir, uid, Arc::new(MockDriver), real_tunnels, real_apps, new_user);
+                let snap = s.snapshot();
+                let case = format!("damaged: {damaged}, enforcing: {real_apps}, {new_user:?}");
+                assert!(snap.on, "on ({case})");
+                assert_eq!(snap.policy, Policy::Direct, "Allow direct ({case})");
+                assert!(!snap.welcomed, "the welcome card is shown ({case})");
+                // And that's what's saved: a restart keeps it.
+                let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join(format!("{uid}/state.json"))).unwrap()).unwrap();
+                assert_eq!((saved["on"].as_bool(), saved["policy"].as_str()), (Some(true), Some("direct")), "saved as such");
+                // No catch-all for the session under Allow direct (6.1).
+                assert_eq!(s.with_engine(|e| gated::enforce::session_catch_all(e, uid)), None);
             }
-            let s = gated::load_service(&dir, uid, Arc::new(MockDriver), real_tunnels, real_apps);
-            let snap = s.snapshot();
-            assert!(snap.on, "on (damaged: {damaged}, enforcing: {real_apps})");
-            assert_eq!(snap.policy, Policy::Direct, "Allow direct (damaged: {damaged}, enforcing: {real_apps})");
-            // And that's what's saved: a restart keeps it.
-            let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join(format!("{uid}/state.json"))).unwrap()).unwrap();
-            assert_eq!((saved["on"].as_bool(), saved["policy"].as_str()), (Some(true), Some("direct")), "saved as such");
-            // No catch-all for the session under Allow direct (6.1).
-            assert_eq!(s.with_engine(|e| gated::enforce::session_catch_all(e, uid)), None);
         }
         if damaged {
             // The damaged file is kept aside, not overwritten.
@@ -226,4 +231,64 @@ fn a_new_user_starts_on_allow_direct() {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// Decision 18: a new user of a real gated starts with nothing that can
+/// block them: the only route is Direct (the prototype's routes have no
+/// config and could never connect), no group sends apps anywhere, and every
+/// app they open goes out directly. They haven't seen the welcome card;
+/// once they skip or finish it, that's saved. The mock keeps the sample.
+#[test]
+fn a_new_user_of_a_real_gated_starts_with_nothing_that_can_block() {
+    use gate_core::engine::SeenApp;
+    use gate_core::model::{AppKind, Dest, RouteType};
+    let dir = std::env::temp_dir().join(format!("gated-firstrun-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let uid = nix::unistd::getuid().as_raw();
+
+    let s = gated::load_service(&dir, uid, Arc::new(MockDriver), true, true, gated::NewUser::FirstRun);
+    let snap = s.snapshot();
+    assert!(!snap.welcomed, "a new user sees the welcome card");
+    let kinds: Vec<RouteType> = snap.routes.iter().map(|r| r.kind).collect();
+    assert_eq!(kinds, [RouteType::Direct], "only Direct: {:?}", snap.routes.iter().map(|r| &r.name).collect::<Vec<_>>());
+    assert!(!snap.groups.is_empty(), "the groups are kept, to sort apps");
+    assert!(snap.groups.iter().all(|g| g.route_id.is_empty()), "but on no route");
+
+    // Apps of every category the sample's groups know, as detection reports them.
+    let seen = |app_id: &str, cats: &str| SeenApp {
+        app_id: app_id.into(),
+        name: app_id.into(),
+        kind: AppKind::Desktop,
+        categories: cats.split_whitespace().map(Into::into).collect(),
+        background: false,
+        transient: false,
+        icon: None,
+    };
+    s.apps_running(&[
+        seen("firefox", "Network WebBrowser"),
+        seen("com.valvesoftware.Steam", "Game"),
+        seen("org.signal.Signal", "Network InstantMessaging Chat"),
+        seen("com.spotify.Client", "Audio AudioVideo"),
+        seen("org.kde.kate", "Development"),
+        seen("org.qbittorrent.qBittorrent", "Network FileTransfer P2P"),
+        seen("cli:curl", ""),
+    ]);
+    let snap = s.snapshot();
+    assert_eq!(snap.apps.len(), 7);
+    for a in &snap.apps {
+        assert_eq!(snap.effective[&a.id].dest, Dest::Direct, "{} goes out directly", a.app_id);
+    }
+
+    // Skipping or finishing the card is saved.
+    s.handle(Command::SetWelcomed { welcomed: true }).unwrap();
+    drop(s);
+    let again = gated::load_service(&dir, uid, Arc::new(MockDriver), true, true, gated::NewUser::FirstRun);
+    assert!(again.snapshot().welcomed, "welcomed survives a restart");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // The mock and fake tunnels still get the prototype's sample, welcome card included.
+    let mock = gated::load_service(&dir, uid, Arc::new(MockDriver), true, true, gated::NewUser::Sample);
+    assert!(mock.snapshot().routes.len() > 1);
+    assert!(!mock.snapshot().welcomed);
+    let _ = std::fs::remove_dir_all(&dir);
 }

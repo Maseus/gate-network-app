@@ -22,7 +22,7 @@ use std::io::{self, Read, Write};
 
 /// Bumped on any incompatible change. The app and gated ship together, so for
 /// now both sides must match exactly.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Largest frame either side accepts. A snapshot is a few tens of KB.
 pub const MAX_FRAME: u32 = 1 << 20;
@@ -83,6 +83,9 @@ pub enum Command {
     GetSnapshot,
     SetOn { on: bool },
     SetPolicy { policy: Policy },
+    /// The welcome card was skipped or finished (decision 18); `false`
+    /// shows it again at the next start.
+    SetWelcomed { welcomed: bool },
 
     Connect { id: String },
     Disconnect { id: String },
@@ -220,6 +223,7 @@ mod tests {
             GetSnapshot,
             SetOn { on: false },
             SetPolicy { policy: Policy::Direct },
+            SetWelcomed { welcomed: true },
             Connect { id: id() },
             Disconnect { id: id() },
             SetConnectMode { id: id(), mode: ConnectMode::Manual },

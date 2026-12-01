@@ -37,6 +37,10 @@ pub struct SavedState {
     pub apps: Vec<AppConfig>,
     #[serde(default)]
     pub today: Today,
+    /// Whether the welcome card was skipped or finished (decision 18). A
+    /// file from before it belongs to a user who isn't new: true.
+    #[serde(default = "yes")]
+    pub welcomed: bool,
 }
 
 fn yes() -> bool {
@@ -138,6 +142,7 @@ impl SavedState {
                 })
                 .collect(),
             today: Today { day: e.today_day, kb: e.today.clone() },
+            welcomed: e.welcomed,
         }
     }
 
@@ -181,6 +186,7 @@ impl SavedState {
         let mut e = Engine::new(routes, apps, self.groups, today);
         e.on = self.on;
         e.policy = self.policy;
+        e.welcomed = self.welcomed;
         e.today_day = today_day;
         e
     }
@@ -416,7 +422,9 @@ mod tests {
         e.user_disconnect("r2").unwrap();
         e.move_app("a3", Some("r3"), 1).unwrap();
         e.on = false;
+        e.welcomed = false;
         let r = SavedState::capture(&e).restore(e.today_day);
+        assert!(!r.welcomed, "not welcomed yet survives a restart");
         assert!(r.routes.iter().all(|r| r.status == RouteStatus::Idle && r.latency.is_none() && r.error.is_none()));
         assert!(r.route("r2").unwrap().user_off, "a deliberate disconnect stays sticky");
         assert_eq!(r.apps.iter().find(|a| a.id == "a3").unwrap().route_id.as_deref(), Some("r3"));
@@ -441,6 +449,7 @@ mod tests {
         assert!(s.on);
         assert_eq!(s.policy, Policy::Block);
         assert_eq!(s.routes[0].fallback, "");
+        assert!(s.welcomed, "a file from before decision 18 isn't a new user's");
     }
 
     #[test]

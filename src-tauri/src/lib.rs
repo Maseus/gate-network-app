@@ -64,6 +64,12 @@ async fn set_policy(policy: Policy, gate: GateState<'_>) -> Result<(), String> {
     run(&gate, Command::SetPolicy { policy }).await
 }
 
+/// The welcome card was skipped or finished (decision 18).
+#[tauri::command]
+async fn set_welcomed(welcomed: bool, gate: GateState<'_>) -> Result<(), String> {
+    run(&gate, Command::SetWelcomed { welcomed }).await
+}
+
 #[tauri::command]
 async fn connect_route(id: String, gate: GateState<'_>) -> Result<(), String> {
     run(&gate, Command::Connect { id }).await
@@ -297,6 +303,7 @@ pub fn run_app() {
             get_service_status,
             set_on,
             set_policy,
+            set_welcomed,
             connect_route,
             disconnect_route,
             set_connect_mode,

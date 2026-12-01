@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api';
-import type { ImportedConfig, Point, RouteType, ServiceStatus, Size, Snapshot } from './types';
-import { defaultPositions, fmtRate, freeSpot, plural, tidyPositions } from './logic';
+import type { ImportedConfig, Point, Policy, RouteType, ServiceStatus, Size, Snapshot } from './types';
+import { defaultPositions, directRoute, fmtRate, freeSpot, keepOnlineThenBlock, plural, tidyPositions, wouldLoseNetwork } from './logic';
 import { RouteMap } from './components/RouteMap';
 import { DetailPanel } from './components/DetailPanel';
 import { AddRouteDialog } from './components/AddRouteDialog';
 import { GroupsDialog } from './components/GroupsDialog';
 import { ServiceDown, SYSTEM_SOCKET, REMOVE_RULES } from './components/ServiceDown';
+import { WelcomeDialog } from './components/WelcomeDialog';
+import { BlockDialog } from './components/BlockDialog';
 
 export function App() {
   const [snap, setSnap] = useState<Snapshot | null>(null);
@@ -18,6 +20,12 @@ export function App() {
   const [selected, setSelected] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
   const [groupsOpen, setGroupsOpen] = useState(false);
+  // First run (decision 18): the welcome card, reopened from the toolbar, the
+  // route added from it (being tested), and the Block question.
+  const [welcomeAgain, setWelcomeAgain] = useState(false);
+  const [testing, setTesting] = useState<string | null>(null);
+  const [welcomeDone, setWelcomeDone] = useState(false);
+  const [blockAsk, setBlockAsk] = useState(false);
   const [fitSignal, setFitSignal] = useState(0);
   const [query, setQuery] = useState('');
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
@@ -93,18 +101,30 @@ export function App() {
     return out;
   }, [pos, snap, snapGrid]);
 
+  // The welcome card: for a new user until they skip or finish it (saved by
+  // gated), or when reopened. Hidden while the add-route dialog is over it.
+  const welcomeOpen = !!snap && ((!snap.welcomed && !welcomeDone) || welcomeAgain);
+  const closeWelcome = useCallback(() => {
+    setWelcomeAgain(false);
+    setWelcomeDone(true);
+    setTesting(null);
+    if (snap && !snap.welcomed) api.setWelcomed(true).catch(fail);
+  }, [snap, fail]);
+
   // Esc closes a dialog first, then the panel, then clears the search.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       if (adding) setAdding(false);
+      else if (blockAsk) setBlockAsk(false);
+      else if (welcomeOpen) closeWelcome();
       else if (groupsOpen) setGroupsOpen(false);
       else if (selected !== null) setSelected(null);
       else if (query) setQuery('');
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [adding, groupsOpen, selected, query]);
+  }, [adding, blockAsk, welcomeOpen, closeWelcome, groupsOpen, selected, query]);
 
   // A selected route that disappears (deleted) closes the panel.
   useEffect(() => {
@@ -167,16 +187,51 @@ export function App() {
     setFitSignal(n => n + 1);
   };
 
+  const placeNew = (id: string) => {
+    if (!pos) return;
+    const next = { ...pos, [id]: freeSpot(pos.main, routes.length, snapGrid) };
+    setPos(next);
+    persist(next, snapGrid);
+  };
+
   const addRoute = async (kind: RouteType, name: string, config: ImportedConfig | null) => {
     try {
       const id = await api.addRoute(kind, name, config);
       setAdding(false);
-      setSelected(id);
-      if (pos) {
-        const next = { ...pos, [id]: freeSpot(pos.main, routes.length, snapGrid) };
-        setPos(next);
-        persist(next, snapGrid);
+      placeNew(id);
+      if (welcomeOpen) {
+        // From the welcome card: connect it once, so the card shows whether
+        // it works before any app goes onto it (decision 18).
+        setTesting(id);
+        call(api.connect(id));
+      } else {
+        setSelected(id);
       }
+    } catch (e) {
+      fail(e);
+    }
+  };
+
+  // Block asks first when running apps would lose the network (decision 18).
+  const losing = wouldLoseNetwork(snap);
+  const choosePolicy = (p: Policy) => {
+    if (p === 'block' && snap.policy === 'direct' && losing.length) setBlockAsk(true);
+    else call(api.setPolicy(p));
+  };
+  const blockAll = async () => {
+    try {
+      await api.setPolicy('block');
+      setBlockAsk(false);
+    } catch (e) {
+      fail(e);
+    }
+  };
+  // Moves them to a Direct route first, then blocks (logic.ts).
+  const keepOnline = async () => {
+    try {
+      const added = await keepOnlineThenBlock(snap, api);
+      if (added) placeNew(added);
+      setBlockAsk(false);
     } catch (e) {
       fail(e);
     }
@@ -235,6 +290,7 @@ export function App() {
         <button type="button" className="tool tool-ghost" onClick={resetLayout}>Reset</button>
         <div className="tool-sep" aria-hidden="true" />
         <button type="button" className="tool" onClick={() => setGroupsOpen(true)}>Groups</button>
+        <button type="button" className="tool" onClick={() => setWelcomeAgain(true)}>Getting started</button>
         {snap.apps.some(a => a.background) && (
           <button
             type="button"
@@ -317,10 +373,29 @@ export function App() {
             onClose={() => setSelected(null)}
             call={call}
             onDelete={deleteRoute}
+            onChoosePolicy={choosePolicy}
           />
         )}
       </div>
 
+      {welcomeOpen && !adding && (
+        <WelcomeDialog
+          snap={snap}
+          testing={testing}
+          onAddRoute={() => setAdding(true)}
+          onRetry={id => call(api.connect(id))}
+          onClose={closeWelcome}
+        />
+      )}
+      {blockAsk && (
+        <BlockDialog
+          apps={losing}
+          directName={directRoute(snap)?.name ?? null}
+          onKeepOnline={keepOnline}
+          onBlockAll={blockAll}
+          onCancel={() => setBlockAsk(false)}
+        />
+      )}
       {adding && <AddRouteDialog onCancel={() => setAdding(false)} onAdd={addRoute} />}
       {groupsOpen && <GroupsDialog snap={snap} call={call} onClose={() => setGroupsOpen(false)} />}
       {error && <div className="error-toast" role="alert">{error}</div>}
