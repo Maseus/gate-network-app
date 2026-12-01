@@ -218,9 +218,73 @@ pub fn nft(script: &str) -> io::Result<()> {
     if out.status.success() {
         Ok(())
     } else {
-        Err(io::Error::other(format!("nft refused the ruleset: {}", String::from_utf8_lossy(&out.stderr).trim())))
+        Err(io::Error::other(explain_refusal(&String::from_utf8_lossy(&out.stderr), modules_state())))
     }
 }
+
+/// Expressions that are kernel modules of their own (`nft_fib`, `nft_ct`,
+/// ...), not part of `nf_tables`: the ones that can be missing.
+const MODULE_EXPRESSIONS: &[&str] = &[
+    "fib", "ct", "socket", "limit", "log", "reject", "quota", "numgen", "hash", "redirect", "dnat", "snat", "masquerade", "tproxy", "synproxy", "osf", "xfrm",
+];
+
+/// Whether the running kernel's modules are on disk: `Some(false)` when
+/// other kernels' are but not this one's (the kernel was updated and the
+/// machine not rebooted), `None` when that can't be seen (gated.service's
+/// `ProtectKernelModules=` hides the directory).
+fn modules_state() -> Option<bool> {
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").ok()?;
+    let dir = std::path::Path::new("/usr/lib/modules");
+    let others = std::fs::read_dir(dir).ok()?.count();
+    if dir.join(release.trim()).is_dir() {
+        Some(true)
+    } else if others > 0 {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// What to say when nft refused a ruleset. Usually nft's own words. But
+/// when the kernel couldn't provide some of the expressions (nft says "No
+/// such file or directory" at each, a few hundred lines for gated's
+/// ruleset), one line naming them and the likely way out, plus nft's first
+/// error (8.1's first real run: a kernel updated under the running one).
+fn explain_refusal(stderr: &str, modules_on_disk: Option<bool>) -> String {
+    let stderr = stderr.trim();
+    let lines: Vec<&str> = stderr.lines().collect();
+    let mut missing: Vec<&str> = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        if !line.contains("Could not process rule: No such file or directory") {
+            continue;
+        }
+        // Then the rule, then carets under the part refused.
+        let (Some(rule), Some(carets)) = (lines.get(i + 1), lines.get(i + 2)) else { continue };
+        let Some(start) = carets.find('^') else { continue };
+        let word = rule.get(start..).unwrap_or("").split_whitespace().next().unwrap_or("");
+        if MODULE_EXPRESSIONS.contains(&word) && !missing.contains(&word) {
+            missing.push(word);
+        }
+    }
+    if missing.is_empty() {
+        let mut msg = format!("nft refused the ruleset: {stderr}");
+        if modules_on_disk == Some(false) {
+            msg.push_str(&format!(" ({})", REBOOT_NOTE));
+        }
+        return msg;
+    }
+    let why = match modules_on_disk {
+        Some(false) => REBOOT_NOTE.to_string(),
+        _ => "most often because the kernel was updated and the machine hasn't been rebooted since: reboot".to_string(),
+    };
+    let first = lines.iter().take_while(|l| !l.is_empty()).take(3).map(|l| l.trim()).collect::<Vec<_>>().join(" | ");
+    format!(
+        "the kernel can't load the nftables modules Gate's rules need ({}), {why}. nft's first error: {first}",
+        missing.join(", ")
+    )
+}
+
+const REBOOT_NOTE: &str = "the running kernel's modules are gone from /usr/lib/modules, so the kernel was updated since this boot: reboot";
 
 // ---- Enforcer --------------------------------------------------------------
 
@@ -545,7 +609,13 @@ impl Enforcer {
 }
 
 /// Removes everything Gate put in the kernel (uninstall).
-pub fn remove_all() -> io::Result<()> {
+///
+/// Returns notes on what was left but needn't fail the removal: connections
+/// pinned by Gate when the kernel can't be asked to forget them. Nothing
+/// routes by their marks once the rest is gone, and gated forgets them when
+/// it next numbers routes afresh; a reboot ends them anyway.
+pub fn remove_all() -> io::Result<Vec<String>> {
+    let notes = std::cell::RefCell::new(Vec::new());
     let netlink = std::cell::RefCell::new(None::<Netlink>);
     let with_nl = |f: &dyn Fn(&mut Netlink) -> io::Result<()>| -> io::Result<()> {
         let mut nl = netlink.borrow_mut();
@@ -565,8 +635,15 @@ pub fn remove_all() -> io::Result<()> {
         ("the tunnel interfaces", &|| with_nl(&|nl| crate::tunnel::remove_stale(nl).map(drop))),
         // Connections pinned with Gate's marks: nothing will read those marks
         // again, and a later install would reuse them for other routes (6.4).
-        ("connections pinned by Gate", &|| crate::conntrack::forget_gate_marks()),
-    ])
+        ("connections pinned by Gate", &|| match crate::conntrack::forget_gate_marks() {
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                notes.borrow_mut().push(format!("connections pinned by Gate were left as they are: {e}; they end on their own, or at the next reboot"));
+                Ok(())
+            }
+            other => other,
+        }),
+    ])?;
+    Ok(notes.into_inner())
 }
 
 /// Runs every step even when one fails (8.0d): removing Gate is the way
@@ -587,6 +664,44 @@ mod tests {
 
     fn live(items: &[(u32, &str)]) -> BTreeSet<(u32, String)> {
         items.iter().map(|(u, r)| (*u, r.to_string())).collect()
+    }
+
+    /// nft's words from the dev machine's 8.1 run (kernel 7.3.6-arch1-1
+    /// running, only 7.3.6-arch1-2's modules on disk), shortened.
+    const MISSING_MODULES: &str = "/dev/stdin:75:3-16: Error: Could not process rule: No such file or directory
+\t\tfib daddr type local return
+\t\t^^^^^^^^^^^^^^
+/dev/stdin:76:3-11: Error: Could not process rule: No such file or directory
+\t\tct status & confirmed == confirmed socket cgroupv2 level 5 @app_l5 counter name moved drop
+\t\t^^^^^^^^^
+/dev/stdin:72:55-77: Error: Could not process rule: No such file or directory
+\t\tmeta l4proto { tcp, udp } th dport 53 meta mark set socket cgroupv2 level 5 map @app_l5 ct mark set meta mark return
+\t\t                                                    ^^^^^^^^^^^^^^^^^^^^^^^
+/dev/stdin:88:8-14: Error: Could not process rule: No such file or directory
+\tchain dns_out {
+\t      ^^^^^^^
+/dev/stdin:134:3-9: Error: Could not process rule: No such file or directory
+\t\tct mark 0x47610001 counter name rx_0001
+\t\t^^^^^^^
+";
+
+    #[test]
+    fn missing_modules_are_named_in_one_line() {
+        let msg = explain_refusal(MISSING_MODULES, Some(false));
+        assert!(msg.starts_with("the kernel can't load the nftables modules Gate's rules need (fib, ct, socket), "), "{msg}");
+        assert!(msg.contains("updated since this boot: reboot"), "{msg}");
+        assert!(msg.contains("nft's first error: /dev/stdin:75:3-16"), "{msg}");
+        assert!(!msg.contains("rx_0001") && !msg.contains('\n'), "one line, not the whole list: {msg}");
+        // Can't see /usr/lib/modules (the service's sandbox): still says what to try.
+        let msg = explain_refusal(MISSING_MODULES, None);
+        assert!(msg.contains("(fib, ct, socket), most often because the kernel was updated") && msg.contains("reboot"), "{msg}");
+    }
+
+    #[test]
+    fn other_refusals_are_nfts_own_words() {
+        let err = "/dev/stdin:3:1-5: Error: syntax error, unexpected junk\njunk\n^^^^\n";
+        assert_eq!(explain_refusal(err, Some(true)), "nft refused the ruleset: /dev/stdin:3:1-5: Error: syntax error, unexpected junk\njunk\n^^^^");
+        assert!(explain_refusal(err, Some(false)).ends_with("updated since this boot: reboot)"));
     }
 
     #[test]

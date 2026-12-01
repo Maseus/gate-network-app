@@ -26,6 +26,14 @@
 # Nothing printed contains a key or a password.
 set -uo pipefail
 [[ $EUID -eq 0 ]] || { echo "run with sudo" >&2; exit 1; }
+# A kernel updated since this boot has no modules on disk any more, so the
+# ones Gate needs can't load: every check would fail for that reason alone
+# (the first run, 2026-12-01).
+[[ -d /usr/lib/modules/$(uname -r) ]] || {
+  echo "The running kernel ($(uname -r)) was updated since this boot: its modules are gone from /usr/lib/modules," >&2
+  echo "so the ones Gate's rules need can't load. Reboot first, then run this again." >&2
+  exit 1
+}
 USER_NAME=${SUDO_USER:?run via sudo from your normal user}
 USER_ID=${SUDO_UID:?}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -211,6 +219,12 @@ EOT
     run "$GATED" --remove-rules
     run systemctl restart gate-lock
     locked && ok "the boot lock is in" || bad "the boot lock isn't in"
+    # It must load even when no module can (bootlock.rs): fib, ct, socket are modules.
+    if locked; then
+      grep -qwE 'fib|ct|socket' <<<"$(nft list chain inet gate boot_lock)" \
+        && bad "the lock uses an expression that needs a module of its own" \
+        || ok "the lock uses only what's built into nf_tables"
+    fi
     user_online && bad "your session got out under the lock" || ok "your session is blocked under the lock"
     root_online && ok "the machine itself is online (root isn't blocked)" || bad "root can't get out either: the check can't tell"
     local t1; t1=$(date +%s)

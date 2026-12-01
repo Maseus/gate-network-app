@@ -125,8 +125,11 @@ fn main() {
                 return;
             }
             "--remove-rules" => {
-                enforce::remove_all().unwrap_or_else(|e| die(&format!("can't remove Gate's rules: {e}")));
+                let notes = enforce::remove_all().unwrap_or_else(|e| die(&format!("can't remove Gate's rules: {e}")));
                 eprintln!("gated: removed Gate's nftables table, routing and tunnels");
+                for note in notes {
+                    eprintln!("gated: note: {note}");
+                }
                 return;
             }
             "--socket" => path = args.next().map(PathBuf::from).unwrap_or_else(|| die("--socket needs a path")),
@@ -257,14 +260,16 @@ fn main() {
         if boot_lock {
             eprintln!("gated: the boot lock is in ({} packets held so far); replacing it with Gate's rules", gated::bootlock::held().unwrap_or(0));
         }
+        // A failure is said once, here, and again only when it changes.
+        let mut last_error = None;
         if let Err(e) = enforcer.sync(&server.users()) {
             eprintln!("gated: couldn't apply the rules yet{}: {e}", if boot_lock { " (the boot lock stays until they are)" } else { "" });
+            last_error = Some(e.to_string());
         }
         // Said once the lock is gone (the first sync, or a later retry).
         let mut waiting_lock = boot_lock;
         let users = Arc::clone(&server);
         thread::spawn(move || {
-            let mut last_error = None;
             loop {
                 if waiting_lock && !gated::bootlock::is_locked() {
                     eprintln!("gated: Gate's rules are in; the boot lock is gone");

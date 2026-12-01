@@ -25,8 +25,8 @@ RemainAfterExit=yes
 ExecStart=/usr/local/bin/gated --boot-lock
 
 CapabilityBoundingSet=CAP_NET_ADMIN
-# No ProtectKernelModules=: this early, nf_tables and the modules the lock
-# uses (fib) may not be loaded yet, and loading the lock loads them.
+# No ProtectKernelModules=: this early, nf_tables may not be loaded yet, and
+# loading the lock loads it. (The lock needs nothing else: bootlock.rs.)
 NoNewPrivileges=yes
 RestrictAddressFamilies=AF_UNIX AF_NETLINK
 PrivateDevices=yes

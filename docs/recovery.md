@@ -20,6 +20,13 @@ either.
   stay in the kernel on purpose. systemd restarts it, at first within
   seconds, then once a minute, for as long as it takes. The Gate window
   says "Gate service isn't running" meanwhile.
+- **A kernel updated since this boot.** Some distributions (Arch among
+  them) delete the running kernel's modules when they install a new
+  kernel. Until you reboot, the kernel can't load the parts Gate's rules
+  need, so a `gated` (re)started in between can't load its rules: it logs
+  "the kernel can't load the nftables modules Gate's rules need … reboot".
+  Rules already in keep working. Rebooting fixes it; until then, step 1
+  below gets your network back.
 - **Your own settings.** Under the Block policy, every app without a
   working route is blocked, and so is a route whose tunnel is down.
   In this case Gate is working as intended: change the settings in the

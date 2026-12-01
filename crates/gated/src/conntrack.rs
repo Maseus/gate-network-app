@@ -71,6 +71,10 @@ pub fn forget(mark: u32, mask: u32) -> io::Result<()> {
                     0 => Ok(()),
                     // Nothing matched.
                     c if -c == nix::libc::ENOENT => Ok(()),
+                    // No ctnetlink subsystem: nf_conntrack_netlink isn't
+                    // loaded and couldn't be (a kernel updated under the
+                    // running one, 8.1's first real run).
+                    c if -c == nix::libc::EINVAL => Err(io::Error::new(io::ErrorKind::Unsupported, UNAVAILABLE)),
                     c => Err(io::Error::from_raw_os_error(-c)),
                 };
             }
@@ -78,6 +82,9 @@ pub fn forget(mark: u32, mask: u32) -> io::Result<()> {
         }
     }
 }
+
+/// The error when the kernel has no conntrack netlink to ask.
+pub const UNAVAILABLE: &str = "the kernel's conntrack netlink (nf_conntrack_netlink) isn't loaded and can't be (often: the kernel was updated since this boot)";
 
 /// Forgets every connection pinned with one of Gate's marks.
 pub fn forget_gate_marks() -> io::Result<()> {
