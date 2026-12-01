@@ -75,9 +75,14 @@ impl Driver for MockDriver {
         }
         let (ms, _) = Self::profile(route.kind);
         let latency = (ms as f64 * rng.gen_range(0.85..1.25)).round() as u32;
-        // OpenVPN servers push their DNS server on connect.
-        let dns = (route.kind == RouteType::Ovpn).then(|| "10.8.0.1".to_string());
-        Ok(Connected { latency, dns, ..Default::default() })
+        // OpenVPN servers push their DNS server on connect; tor's DNSPort is
+        // learned on connect too, as gated does (without it the mock's Tor
+        // showed "no DNS server" once it came up, 8.2's check).
+        Ok(match route.kind {
+            RouteType::Ovpn => Connected { latency, dns: Some("10.8.0.1".into()), ..Default::default() },
+            RouteType::Tor => Connected { latency, dns: Some("127.0.0.1:9053".into()), trans_port: Some(9040) },
+            _ => Connected { latency, ..Default::default() },
+        })
     }
 
     fn disconnect(&self, _route: &Route) {}
@@ -123,5 +128,20 @@ impl Driver for MockDriver {
             .filter(|_| rng.gen_bool(0.008))
             .map(|r| (r.id.clone(), ErrorKind::Network, "Connection lost".to_string()))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sample::sample_engine;
+
+    #[test]
+    fn mock_tor_learns_its_dns_on_connect_like_gated() {
+        let snap = sample_engine().snapshot(0);
+        let tor = snap.routes.iter().find(|r| r.kind == RouteType::Tor).unwrap();
+        let c = MockDriver.connect(tor).unwrap();
+        assert_eq!(c.dns.as_deref(), Some("127.0.0.1:9053"));
+        assert_eq!(c.trans_port, Some(9040));
     }
 }

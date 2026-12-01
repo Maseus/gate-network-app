@@ -224,9 +224,17 @@ ask "Is Gate's icon GREY now, and does the window say \"Gate is paused\"?" "the 
 click "Gate on"
 check "on again" wait_until 10 title_is "Gate is on"
 check "Gate on is checked again" checked_is 1
-# Turned back on, the mock brings every route up.
-check "every route up: the icon is green" wait_until 20 look_is normal
-ask "Is the icon GREEN now? Hover it: does the tooltip say \"Gate is on\" and \"$(tooltip)\"?" "the normal look and the tooltip"
+# Turned back on, the mock brings its routes up; its sample work VPN fails
+# 60% of tries on purpose and retries with backoff, so give it a minute.
+info "waiting for the mock's routes to come up (up to a minute; its work VPN is flaky on purpose)"
+if wait_until 120 look_is normal; then
+  ok "every route up: the icon is green"
+  ask "Is the icon GREEN now? Hover it: does the tooltip say \"Gate is on\" and \"$(tooltip)\"?" "the normal look and the tooltip"
+else
+  info "not every route came up: \"$(tooltip)\""
+  check "then the icon is amber, matching the tooltip" look_is warn
+  ask "The mock didn't get all routes up, so no green this time. Is the icon AMBER, and does hovering it say \"$(tooltip)\"?" "the tooltip matches the icon"
+fi
 quit_app
 
 say "2. The service down"
