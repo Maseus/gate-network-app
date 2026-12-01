@@ -290,6 +290,19 @@ The panel says which rule applied, e.g. "via group Browsers". Moving a single ap
 
 **Rejected:** asking on the first close (more clicks for the same outcome); routes in the tray menu (more to build and test; the window does it); one icon with only a tooltip (state not visible at a glance).
 
+## 18. First-run experience: welcome, the Block switch, a first route (2026-12-01)
+
+**Problem:** a new user lands on an empty route map on Allow direct (8.0a) with nothing saying what Gate does, and two ways to cut their own network: switching unrouted apps to Block (the browser, the desktop and the terminal included), and moving apps onto a route whose tunnel is down (blocked by design, decision 2).
+
+**Decision (the user accepted the four recommended options):**
+
+- **A welcome card** over the map the first time the window opens: what Gate does, "Add your first route" (opens the existing add-route dialog), and what Block and Allow direct mean (it stays on Allow direct; Block is a choice). Skip or Done, shown once per user (remembered in gated's per-user state), and reopenable from the toolbar.
+- **Choosing Block warns first:** a dialog lists what would lose the network right now (the running apps that would be blocked), with "Move these to Direct, then Block" (only apps seen later are blocked), "Block them all", and Cancel. The window itself never needs the network (it talks to gated over a local socket), so switching back always works.
+- **A new route is tested before apps go onto it:** after adding a route from the first run, Gate connects it once and shows whether it came up (and the error if not). Fail closed is unchanged: apps on a route that's down stay blocked.
+- **Verified on a temporary user:** a sudo check script creates a throwaway account, the user logs into it and goes through the first run, and the script removes the account and its Gate state afterwards; the user's own settings are never touched.
+
+**Rejected:** a full-window wizard (more to build, hides the map that already shows most of it); hints only (Block never explained up front); a plain confirm or an auto-reverting Block (no way to keep the running apps online, or no deliberate Block while away); Direct as every new route's fallback (leaks by default); checking on the user's own account with their state moved aside.
+
 ---
 
 **Validated (2026-11-20):** `spikes/netroute/` exercised decisions 1–3 on the dev machine (15/15 passed): cgroup-based per-app routing, fail closed when a tunnel dies, and pinning of running connections on a route change. Implementation rules are in `spikes/netroute/FINDINGS.md`. The two issues it left open were decided as 9 (DNS) and 10 (LAN).
