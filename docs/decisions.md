@@ -274,6 +274,22 @@ The panel says which rule applied, e.g. "via group Browsers". Moving a single ap
 
 **Addendum to decisions 12 and 15 (6.1, 2026-11-26):** under Block the whole session is blocked except what's routed, so the desktop's own services in `session.slice` and `background.slice` (plasmashell, kwin, pipewire, portals, powerdevil, …) are watched and listed too, as background apps, and stay routable. The login session's scope (`session-N.scope`) and `systemd --user` itself aren't apps and can't be routed: under Block they're blocked.
 
+## 17. Background mode: the tray, the close button, start at login (2026-12-01)
+
+**Problem:** gated enforces whether or not the app runs, but with the window closed nothing shows Gate's state, and closing the window looked like turning Gate off.
+
+**Decision (the user accepted the four recommended options):**
+
+- **The close button hides the window** to the tray. The first time, a desktop notification says Gate is still in the tray (once per user: a marker in the app's config folder). Quit is in the tray menu, labelled "Quit the app (the service keeps running)". Without a tray host on the session bus (GNOME without its AppIndicator extension), the close button quits as before, since a hidden window would be unreachable.
+- **Start at login, hidden in the tray**, behind a "Start at login" switch in the toolbar. It's an XDG autostart entry (`app.gate.desktop`, `Exec=… --hidden`), not a setting of gated's. The user's entry overrides a system one of the same name, so packaging (8.5) can ship `/etc/xdg/autostart/app.gate.desktop` to make it on by default, and the switch writes `Hidden=true` to turn that off. Until then it's off until switched on.
+- **The tray menu:** a status line (as the window's: "Gate is on" / "Proton is down"), a Gate on check item (the window's switch; disabled while the service can't be reached), Open Gate, Quit. Left-click shows or hides the window. Routes and apps stay in the window.
+- **Three icon looks:** the app icon's ring and dot green (on, nothing wrong), grey (paused, a `gate.off` boot, or the app's first moments while it connects), amber (the service can't be reached, or a route is down or has no DNS server). The tooltip says which.
+- **One app at a time:** a second launch brings up the running app's window (a login start with `--hidden` does nothing), so there's never a second icon.
+
+**Consequences:** the tray speaks StatusNotifierItem over D-Bus itself (tray-icon's `ksni` backend), so it needs no libayatana-appindicator; KDE and most other desktops host it, GNOME only with the extension. The window starts hidden (`visible: false`) and is shown unless `--hidden`, so a login start never flashes it.
+
+**Rejected:** asking on the first close (more clicks for the same outcome); routes in the tray menu (more to build and test; the window does it); one icon with only a tooltip (state not visible at a glance).
+
 ---
 
 **Validated (2026-11-20):** `spikes/netroute/` exercised decisions 1–3 on the dev machine (15/15 passed): cgroup-based per-app routing, fail closed when a tunnel dies, and pinning of running connections on a route change. Implementation rules are in `spikes/netroute/FINDINGS.md`. The two issues it left open were decided as 9 (DNS) and 10 (LAN).

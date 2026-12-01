@@ -12,7 +12,13 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+# The tray talks to the desktop over D-Bus (StatusNotifierItem) itself, so
+# no libayatana-appindicator is needed (8.2).
+tray-icon = { version = "0.25", default-features = false, features = ["ksni"] }
+tauri-plugin-single-instance = "2"
+# Notifications and the tray-host check; the same zbus the tray uses.
+zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 gate-core = { path = "../crates/gate-core" }

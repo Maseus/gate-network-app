@@ -27,6 +27,7 @@ GATE_MOCK=1 npm run tauri dev   # app on its built-in mock, no gated needed
 npm run typecheck        # frontend types
 cargo test --workspace   # engine, protocol and gated tests
 npm run tauri build      # .deb / .rpm / AppImage
+npx tauri build --no-bundle      # just target/release/gate-app (frontend built in)
 ```
 
 The app is a client of `gated`, the privileged helper, which serves a mocked
@@ -121,6 +122,8 @@ thing on this machine for one test scope, and cleans up after.
 | `crates/gated/src/fake.rs` | Fake tunnels for tests (`--fake-tunnels`): far ends in their own network namespaces |
 | `src-tauri/src/lib.rs` | Tauri commands (each becomes a protocol command, sent off the UI thread), layout file |
 | `src-tauri/src/backend.rs` | Where commands go: gated over its socket (reconnects on its own), or the in-process mock (`GATE_MOCK=1`) |
+| `src-tauri/src/tray.rs` | Tray icon (decision 17): state and icon look from the snapshot, menu with Gate on, hide on close, one-time notice |
+| `src-tauri/src/autostart.rs` | Start at login: the XDG autostart entry (`--hidden`), the user's over a system one |
 | `src/components/ServiceDown.tsx` | Shown until the app has heard from gated |
 | `src/App.tsx` | Status bar, toolbar, UI state, layout persistence |
 | `src/components/RouteMap.tsx` | The map: zoom/pan view, nodes, lines, pills, dragging, app and group drag and drop |

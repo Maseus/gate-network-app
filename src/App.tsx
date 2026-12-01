@@ -39,6 +39,14 @@ export function App() {
   }, []);
   const call = useCallback((p: Promise<unknown>) => { p.catch(fail); }, [fail]);
 
+  // Start at login, hidden in the tray (decision 17): an autostart entry, not a setting of gated's.
+  const [autostart, setAutostart] = useState<boolean | null>(null);
+  useEffect(() => { api.autostart().then(setAutostart, () => setAutostart(null)); }, []);
+  const toggleAutostart = () => {
+    if (autostart === null) return;
+    api.setAutostart(!autostart).then(() => setAutostart(!autostart), fail);
+  };
+
   // Backend state: initial snapshot, then a push on every change and every tick.
   // Plus whether the Gate service is reachable at all.
   useEffect(() => {
@@ -239,6 +247,17 @@ export function App() {
             Background apps ({snap.apps.filter(a => a.background).length})
           </button>
         )}
+        <div className="tool-sep" aria-hidden="true" />
+        <button
+          type="button"
+          className="tool"
+          aria-pressed={autostart === true}
+          disabled={autostart === null}
+          title="Start Gate hidden in the tray when you log in. The Gate service protects you either way."
+          onClick={toggleAutostart}
+        >
+          <span className="tool-check" aria-hidden="true" />Start at login
+        </button>
         <div className="saved" aria-live="polite" style={{ opacity: savedShown ? 1 : 0 }}>
           {savedShown ? 'Layout saved' : ''}
         </div>

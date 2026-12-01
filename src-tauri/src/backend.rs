@@ -96,6 +96,8 @@ const RETRY: Duration = Duration::from_secs(1);
 /// After gated refused us (e.g. a version mismatch), retrying fast won't help.
 const RETRY_REFUSED: Duration = Duration::from_secs(5);
 const NOT_RUNNING: &str = "The Gate service isn't running";
+/// The status before the first try has finished.
+pub const CONNECTING: &str = "Connecting…";
 
 pub struct Remote {
     path: PathBuf,
@@ -115,7 +117,7 @@ impl Remote {
             status: Mutex::new(ServiceStatus {
                 mode: "gated",
                 connected: false,
-                detail: Some("Connecting…".into()),
+                detail: Some(CONNECTING.into()),
                 socket: Some(path.display().to_string()),
                 boot_off: boot_off(&std::fs::read_to_string("/proc/cmdline").unwrap_or_default()),
             }),

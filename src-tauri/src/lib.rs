@@ -2,8 +2,10 @@
 //! 2.5); `GATE_MOCK=1` runs the mock in-process instead, for UI work without
 //! gated. Every UI action becomes a protocol `Command` either way.
 
+mod autostart;
 mod backend;
 mod icons;
+mod tray;
 
 use backend::{Backend, Local, Remote, ServiceStatus, SNAPSHOT_EVENT};
 use gate_core::client::socket_path;
@@ -18,7 +20,7 @@ use gate_core::service::Service;
 use std::sync::Arc;
 use std::time::Duration;
 use std::{fs, thread};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 
 type GateState<'a> = State<'a, Arc<dyn Backend>>;
 
@@ -218,6 +220,19 @@ async fn app_icon(name: String, scale: u32) -> Option<String> {
     tauri::async_runtime::spawn_blocking(move || icons::icon_url(&name, scale)).await.ok().flatten()
 }
 
+/// Whether Gate starts at login, hidden in the tray (decision 17).
+#[tauri::command]
+fn get_autostart() -> bool {
+    autostart::user_dir().is_some_and(|u| autostart::enabled(&u, &autostart::system_dirs()))
+}
+
+#[tauri::command]
+fn set_autostart(on: bool) -> Result<(), String> {
+    let user = autostart::user_dir().ok_or("Can't tell where your autostart folder is (no HOME)")?;
+    let exe = std::env::current_exe().map_err(|e| format!("Can't tell where Gate is installed: {e}"))?;
+    autostart::set(&user, &autostart::system_dirs(), on, &exe).map_err(|e| e.to_string())
+}
+
 /// `GATE_MOCK=1` (or `true`) runs the built-in mock instead of connecting to gated.
 fn mock_mode() -> bool {
     std::env::var("GATE_MOCK").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -226,6 +241,21 @@ fn mock_mode() -> bool {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run_app() {
     tauri::Builder::default()
+        // First, so a second launch only brings the running app's window up
+        // (or does nothing, if it's the login one with --hidden).
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if !args.iter().any(|a| a == autostart::HIDDEN_ARG) {
+                tray::show_window(app);
+            }
+        }))
+        .on_window_event(|window, event| {
+            // The close button hides to the tray (decision 17).
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if tray::hide_on_close(window.app_handle()) {
+                    api.prevent_close();
+                }
+            }
+        })
         .setup(|app| {
             let handle = app.handle().clone();
             let backend: Arc<dyn Backend> = if mock_mode() {
@@ -247,7 +277,19 @@ pub fn run_app() {
             } else {
                 Remote::start(socket_path(), handle)
             };
-            app.manage(backend);
+            app.manage(Arc::clone(&backend));
+            match tray::Tray::start(app.handle(), backend) {
+                Ok(tray) => {
+                    app.manage(tray);
+                }
+                // No tray: the app still works as a plain window.
+                Err(e) => eprintln!("gate: no tray icon: {e}"),
+            }
+            // The window starts hidden (tauri.conf.json) so a login start
+            // never flashes it.
+            if !std::env::args().any(|a| a == autostart::HIDDEN_ARG) {
+                tray::show_window(app.handle());
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -280,6 +322,8 @@ pub fn run_app() {
             check_ovpn_profile,
             set_credentials,
             fix_system_dns,
+            get_autostart,
+            set_autostart,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Gate");

@@ -12,7 +12,9 @@
   "app": {
     "windows": [
       {
+        "label": "main",
         "title": "gate",
+        "visible": false,
         "width": 1080,
         "height": 800,
         "minWidth": 900,
