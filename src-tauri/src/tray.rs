@@ -200,7 +200,7 @@ impl Tray {
             .menu(&menu)
             .show_menu_on_left_click(false)
             .on_menu_event(|app, event| match event.id().as_ref() {
-                "show" => show_window(app),
+                "show" => show_window(app, "Open Gate in the tray menu"),
                 "quit" => app.exit(0),
                 "on" => {
                     if let Some(tray) = app.try_state::<Arc<Tray>>() {
@@ -275,7 +275,10 @@ fn detail_text(v: &TrayView) -> String {
 
 // ---- The window -----------------------------------------------------------
 
-pub fn show_window(app: &AppHandle) {
+/// `why` goes to stderr: what showed the window, should it ever show
+/// when it shouldn't (8.2's first check saw one after `--hidden`).
+pub fn show_window(app: &AppHandle, why: &str) {
+    eprintln!("gate: showing the window: {why}");
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
         let _ = w.show();
@@ -288,7 +291,7 @@ fn toggle_window(app: &AppHandle) {
         if w.is_visible().unwrap_or(false) {
             let _ = w.hide();
         } else {
-            show_window(app);
+            show_window(app, "a left-click on the tray icon");
         }
     }
 }

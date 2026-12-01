@@ -245,7 +245,7 @@ pub fn run_app() {
         // (or does nothing, if it's the login one with --hidden).
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             if !args.iter().any(|a| a == autostart::HIDDEN_ARG) {
-                tray::show_window(app);
+                tray::show_window(app, "a second launch");
             }
         }))
         .on_window_event(|window, event| {
@@ -288,7 +288,7 @@ pub fn run_app() {
             // The window starts hidden (tauri.conf.json) so a login start
             // never flashes it.
             if !std::env::args().any(|a| a == autostart::HIDDEN_ARG) {
-                tray::show_window(app.handle());
+                tray::show_window(app.handle(), "started without --hidden");
             }
             Ok(())
         })

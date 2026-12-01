@@ -95,6 +95,27 @@ title_is() { [[ $(title) == "$1" ]]; }
 look_is() { [[ $(look) == "$1" ]]; }
 checked_is() { [[ $(menu_field "Gate on" 4) == "$1" ]]; }
 
+# The app's windows on screen, asked of KWin (Wayland has no other way): a
+# KWin script prints them to the journal. Empty if none; "?" if KWin can't
+# be asked (then only your eyes count).
+windows() {
+  command -v qdbus6 >/dev/null || { echo "?"; return; }
+  local since id
+  [[ -f $TMP/kwin-windows.js ]] || cat >"$TMP/kwin-windows.js" <<'JS'
+workspace.windowList().forEach(function (w) { print("GATECHECK-WIN " + w.pid + " " + w.caption); });
+JS
+  since=$(date '+%Y-%m-%d %H:%M:%S')
+  id=$(qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.loadScript "$TMP/kwin-windows.js" "gate-tray-check-$RANDOM") || { echo "?"; return; }
+  qdbus6 org.kde.KWin "/Scripting/Script$id" org.kde.kwin.Script.run >/dev/null 2>&1
+  sleep 0.5
+  qdbus6 org.kde.KWin "/Scripting/Script$id" org.kde.kwin.Script.stop >/dev/null 2>&1
+  grep "^GATECHECK-WIN $APP_PID " <<<"$(journalctl --user --since "$since" -q --no-pager -o cat)" | cut -d' ' -f3-
+}
+window_shown() { local w; w=$(windows); [[ -n $w && $w != "?" ]]; }
+window_hidden() { [[ -z $(windows) ]]; }
+# What the app says showed its window (it logs a reason each time).
+why_shown() { grep 'gate: showing the window' "$TMP/app.log" | sed 's/^/    app log: /'; }
+
 # ---- Running the app ----------------------------------------------------------
 # A zombie (exited, not yet reaped) counts as gone.
 alive() { [[ -n $APP_PID && -e /proc/$APP_PID ]] && [[ $(awk '{print $3}' /proc/"$APP_PID"/stat 2>/dev/null) != Z ]]; }
@@ -103,7 +124,7 @@ gone() { ! alive; }
 start_app() {
   local args=()
   [[ ${1:-} == --hidden ]] && { args=(--hidden); shift; }
-  env "$@" setsid "$APP" "${args[@]}" >>"$TMP/app.log" 2>&1 &
+  env "$@" setsid "$APP" "${args[@]}" >"$TMP/app.log" 2>&1 &
   APP_PID=$!
   # setsid execs in place here (a background job isn't a group leader), so
   # $! is the app; check rather than assume.
@@ -194,15 +215,19 @@ ask "Look at Gate's icon in your panel: is its ring and dot AMBER (yellow-orange
 ask "Did the Gate window open, showing the mock's sample routes?" "a normal start shows the window"
 
 say "The close button"
+check "the window is on screen (KWin)" window_shown
 do_this "Close the Gate window with its X (title bar)."
+check "the window is gone from the screen (KWin)" wait_until 10 window_hidden
 check "the app keeps running" alive
 check "and stays in the tray" registered
 have_marker() { [[ -f $MARKER ]]; }
 check "the one-time notice was sent" wait_until 10 have_marker
 ask "Did a notification say \"Gate is still in the tray\"?" "the first close says where Gate went"
 do_this "Left-click Gate's tray icon."
+check "the window is back (KWin)" wait_until 10 window_shown
 ask "Did the window come back?" "left-click opens the window"
 do_this "Left-click the icon again."
+check "the window is gone again (KWin)" wait_until 10 window_hidden
 ask "Did the window hide?" "left-click again hides it"
 do_this "Open the window once more (left-click) and close it with its X again."
 ask "No notification this time?" "the notice comes only once"
@@ -246,6 +271,15 @@ check "and says why" wait_until 10 not_running
 info "it says: $(tooltip)"
 check "the icon is amber" look_is warn
 check "Gate on can't be used" is "$(menu_field "Gate on" 3)" False
+sleep 2 # give a stray window time to appear
+if [[ $(windows) == "?" ]]; then
+  info "can't ask KWin about windows (no qdbus6): only your answer counts"
+elif window_hidden; then
+  ok "no window on screen (KWin)"
+else
+  bad "a Gate window is on screen (KWin): $(windows)"
+  info "what the app says showed it:"; why_shown; [[ -n $(why_shown) ]] || info "    nothing: not the app's own show_window"
+fi
 ask "Started with --hidden: did NO Gate window appear this time?" "--hidden stays in the tray"
 quit_app
 
