@@ -109,6 +109,15 @@ impl Client {
     }
 }
 
+/// Dropping a client closes its connection: otherwise the reader thread's
+/// copy of the socket keeps it open, holding one of the few connections
+/// gated allows each user (8.4).
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 /// The socket path: `$GATE_SOCKET` if set (dev), else the system path.
 pub fn socket_path() -> std::path::PathBuf {
     std::env::var_os("GATE_SOCKET").map(Into::into).unwrap_or_else(|| crate::protocol::SOCKET_PATH.into())

@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { api } from '../api';
 import type { App, Group, Snapshot } from '../types';
-import { plural } from '../logic';
+import { MAX_NAME, plural } from '../logic';
 import { useFocusTrap } from '../useFocusTrap';
 
 interface Props {
@@ -123,6 +123,7 @@ function GroupName({ group, call }: { group: Group; call: Props['call'] }) {
   return (
     <input
       className="group-name-input"
+      maxLength={MAX_NAME}
       aria-label="Group name"
       value={draft}
       onChange={e => setDraft(e.target.value)}

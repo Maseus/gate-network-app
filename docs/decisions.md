@@ -197,7 +197,7 @@ The panel says which rule applied, e.g. "via group Browsers". Moving a single ap
 
 ## 11. Who may talk to gated (2026-11-24)
 
-**Decision: any local user, scoped to themselves.** The socket (`/run/gate/gated.sock`) is open to local users. gated identifies each caller by `SO_PEERCRED` (uid), and every user has their own routes, groups, app assignments and keys. Nothing a user can send affects another user's traffic.
+**Decision: any local user, scoped to themselves.** *(Narrowed by decision 19: login users and root, with per-user limits.)* The socket (`/run/gate/gated.sock`) is open to local users. gated identifies each caller by `SO_PEERCRED` (uid), and every user has their own routes, groups, app assignments and keys. Nothing a user can send affects another user's traffic.
 
 - **No paths over the socket.** Importing a config sends the file's *contents*; root never opens a file on a user's behalf.
 - **Keys** live under `/var/lib/gate/<uid>/`, readable by root only. The UI never reads them back.
@@ -304,6 +304,18 @@ The panel says which rule applied, e.g. "via group Browsers". Moving a single ap
 **Consequences (found while building):** a new user of a real gated no longer starts from the design prototype's sample: its routes had no configs, and its Browsers group sent a new user's browser to a ProtonVPN route that could never connect, so the browser was blocked at once. They start with one Direct route and the sample's groups on no route, so nothing can block them until they choose; the mock and fake tunnels keep the sample. Users with saved state keep theirs (routes from the sample included) and don't see the card unless they open it ("Getting started"). The new command bumps the protocol to 2.
 
 **Rejected:** a full-window wizard (more to build, hides the map that already shows most of it); hints only (Block never explained up front); a plain confirm or an auto-reverting Block (no way to keep the running apps online, or no deliberate Block while away); Direct as every new route's fallback (leaks by default); checking on the user's own account with their state moved aside.
+
+## 19. Sharing gated fairly between users (2026-12-03)
+
+**Problem (found in the 8.4 review, docs/security.md):** gated is one root process shared by every local user, and decision 11 let any local user use it unlimited. One user could hold all 64 connections (no one else's app could reach gated), take all 65,534 route slots (no one else could add a route), freeze every user's rule updates with one oddly named cgroup, or grow their state without end; and system accounts (a web server, a daemon) could start tunnels as root.
+
+**Decision (made in the review, open to the user's review with the 8.4 commit):**
+
+- **Login users and root only.** gated serves uid 0 and the uids the boot lock holds (1000–60000); anyone else is refused with "gated serves login users only". This narrows decision 11 ("any local user").
+- **Per user:** 8 connections at once, 32 routes, 64 groups, names of 64 characters, 512 apps per group, 1000 running units listed. Far above a hand-made setup; state saved before is still loaded, only adding more is refused.
+- **A cgroup the ruleset can't hold is left out**, logged once, never failing the other users' sync.
+
+**Rejected:** one shared allowance for all users (one user could still use it all up); a `gate` group (decision 11's reasons).
 
 ---
 

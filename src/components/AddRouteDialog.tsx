@@ -1,7 +1,7 @@
 import { useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import type { ConfigSummary, ImportedConfig, RouteType } from '../types';
 import { api } from '../api';
-import { TYPES, TYPE_ORDER } from '../logic';
+import { MAX_NAME, TYPES, TYPE_ORDER } from '../logic';
 import { useFocusTrap } from '../useFocusTrap';
 
 interface Props {
@@ -87,7 +87,7 @@ export function AddRouteDialog({ onCancel, onAdd }: Props) {
         </div>
         <label className="field" style={{ gap: 8 }}>
           <span className="label">Name</span>
-          <input className="text-input" autoFocus value={name} placeholder={placeholder} onChange={e => setName(e.target.value)} />
+          <input className="text-input" autoFocus maxLength={MAX_NAME} value={name} placeholder={placeholder} onChange={e => setName(e.target.value)} />
         </label>
         {t.config && (
           <div className="field" style={{ gap: 8 }}>

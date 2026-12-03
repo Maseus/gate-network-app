@@ -24,6 +24,11 @@ use std::path::{Path, PathBuf};
 
 pub const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
+/// Running units listed per user (8.4). A desktop session has a few dozen;
+/// a user making cgroups by the thousand would otherwise grow everyone's
+/// ruleset and gated's work each second. Beyond it, units are left out.
+pub const MAX_UNITS_PER_USER: usize = 1000;
+
 /// A running unit that is (part of) an app.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Seen {
@@ -81,6 +86,9 @@ pub struct Tree {
     resolve: Resolver,
     /// Cgroup path (relative to the root) → what runs there.
     units: BTreeMap<String, Seen>,
+    /// Cgroups left out because the ruleset can't hold their names (8.4),
+    /// as of the last scan: each is logged once, when it first appears.
+    refused: BTreeSet<String>,
 }
 
 /// What [`Tree::scan`] found since the previous scan.
@@ -101,7 +109,7 @@ fn subdirs(dir: &Path) -> Vec<String> {
 
 impl Tree {
     pub fn new(root: impl Into<PathBuf>, resolve: Resolver) -> Tree {
-        Tree { root: root.into(), resolve, units: BTreeMap::new() }
+        Tree { root: root.into(), resolve, units: BTreeMap::new(), refused: BTreeSet::new() }
     }
 
     pub fn kernel() -> Tree {
@@ -154,15 +162,37 @@ impl Tree {
     /// be found yet is left out, and tried again on the next scan.
     pub fn scan(&mut self) -> Changes {
         let mut now = BTreeMap::new();
+        let mut refused = BTreeSet::new();
         for uid in self.uids() {
+            let mut listed = 0;
             for slice in listed_slices(uid) {
                 for unit in subdirs(&self.root.join(&slice)) {
+                    if listed == MAX_UNITS_PER_USER {
+                        let path = format!("{slice}/{unit}");
+                        if !self.refused.contains(&path) {
+                            eprintln!("gated: uid {uid}: more than {MAX_UNITS_PER_USER} units; leaving out {path:?}");
+                        }
+                        refused.insert(path);
+                        continue;
+                    }
                     let path = format!("{slice}/{unit}");
+                    // A name systemd would never make (8.4): the user made
+                    // it by hand, and the ruleset can't hold it. Listing it
+                    // would fail every user's sync.
+                    if crate::ruleset::cgroup_level(&path).is_none() {
+                        if !self.refused.contains(&path) {
+                            eprintln!("gated: uid {uid}: ignoring the cgroup {path:?}: not a name systemd gives a unit");
+                        }
+                        refused.insert(path);
+                        continue;
+                    }
                     // A unit doesn't change what it is while it runs.
                     if let Some(seen) = self.units.get(&path) {
                         now.insert(path, seen.clone());
+                        listed += 1;
                     } else if let Some((app_id, kind)) = self.identify(uid, &slice, &unit) {
                         now.insert(path, Seen { uid, unit, app_id, kind });
+                        listed += 1;
                     }
                 }
             }
@@ -179,6 +209,7 @@ impl Tree {
             }
         }
         self.units = now;
+        self.refused = refused;
         changes
     }
 
@@ -304,6 +335,41 @@ mod tests {
             "services listed; a terminal scope only means something in app.slice"
         );
         assert!(c.started.iter().all(|(_, s)| s.kind == AppKind::Service));
+    }
+
+    /// 8.4: a user may create cgroups with any name in their own tree
+    /// (decision 12; checked on the dev machine: `mkdir 'x"y;z.mount'` in
+    /// app.slice works). systemd never names a unit that way, and the
+    /// ruleset refuses such a path, which used to fail the sync of *every*
+    /// user. So the watcher never lists one.
+    #[test]
+    fn skips_units_the_ruleset_would_refuse() {
+        let t = tmp("oddnames");
+        let mut tree = Tree::new(&t.0, fake_resolver());
+        unit(&t, 1000, "app-firefox@1c2d.service");
+        for odd in ["x\" : 0x47610001 } ; flush ruleset ; add element inet gate app_l5 { \"y.scope", "a b.service", "caf\u{e9}.scope"] {
+            unit(&t, 1000, odd);
+        }
+        let c = tree.scan();
+        let ids: Vec<&str> = c.started.iter().map(|(_, s)| s.app_id.as_str()).collect();
+        assert_eq!(ids, ["firefox"]);
+        assert!(tree.units().keys().all(|p| crate::ruleset::cgroup_level(p).is_some()));
+    }
+
+    #[test]
+    fn lists_at_most_so_many_units_per_user() {
+        let t = tmp("many");
+        let mut tree = Tree::new(&t.0, fake_resolver());
+        for i in 0..MAX_UNITS_PER_USER + 5 {
+            unit(&t, 1000, &format!("run-u{i}.scope"));
+        }
+        unit(&t, 1000, "dbus.socket"); // not a unit gated lists: doesn't count
+        unit(&t, 1001, "app-firefox@1.service");
+        for _ in 0..2 {
+            tree.scan(); // the second: units seen before count too
+            assert_eq!(tree.units().values().filter(|s| s.uid == 1000).count(), MAX_UNITS_PER_USER);
+        }
+        assert_eq!(tree.paths(1001, "firefox").len(), 1, "another user is unaffected");
     }
 
     #[test]

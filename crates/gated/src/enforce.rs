@@ -202,6 +202,19 @@ impl SlotTable {
     }
 }
 
+/// Leaves out rules for cgroup paths the ruleset refuses. The watcher never
+/// lists such a path (8.4); should one get here anyway, it costs that app
+/// its rule, not every user their sync.
+fn drop_unholdable(apps: &mut Vec<ruleset::AppRules>) {
+    apps.retain(|a| {
+        let ok = ruleset::cgroup_level(&a.cgroup).is_some();
+        if !ok {
+            eprintln!("gated: leaving out {:?}: not a cgroup path the ruleset can hold", a.cgroup);
+        }
+        ok
+    });
+}
+
 // ---- nft -------------------------------------------------------------------
 
 /// Runs one nft script as one transaction.
@@ -516,6 +529,7 @@ impl Enforcer {
             });
         }
         one_rule_per_cgroup(&mut rules.apps);
+        drop_unholdable(&mut rules.apps);
         rules.tor_uid = self.tor_uid;
         Ok((rules, tables))
     }
@@ -661,6 +675,19 @@ fn run_all(steps: Vec<(&str, &dyn Fn() -> io::Result<()>)>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 8.4: one bad path costs only its own rule, so the ruleset still loads.
+    #[test]
+    fn a_path_the_ruleset_refuses_costs_only_its_own_rule() {
+        let rule = |cg: &str| ruleset::AppRules { cgroup: cg.into(), target: ruleset::Target::Block };
+        let user = "user.slice/user-1000.slice/user@1000.service/app.slice";
+        let good = rule(&format!("{user}/app-firefox@1.service"));
+        let mut apps = vec![rule(&format!("{user}/x\" ; flush ruleset ; \"y.scope")), good.clone()];
+        drop_unholdable(&mut apps);
+        assert_eq!(apps, vec![good.clone()]);
+        let rules = ruleset::Rules { routes: vec![], apps, tor_uid: None };
+        assert!(ruleset::ruleset(&rules).is_ok() && ruleset::elements(&rules).is_ok());
+    }
 
     fn live(items: &[(u32, &str)]) -> BTreeSet<(u32, String)> {
         items.iter().map(|(u, r)| (*u, r.to_string())).collect()

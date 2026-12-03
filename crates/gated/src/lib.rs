@@ -5,8 +5,12 @@
 //! - Everything sent to a client goes through a small per-connection queue and
 //!   a writer thread, so a client that stops reading stalls only itself. A
 //!   subscriber that falls behind skips snapshots instead of growing the queue.
-//! - Handshake deadline, frame size limit (see `protocol`) and a connection cap
-//!   keep one misbehaving local user from exhausting gated.
+//! - Handshake deadline, frame size limit (see `protocol`) and connection caps
+//!   (in all, and per user) keep one misbehaving local user from exhausting
+//!   gated or holding every connection, which would lock the others out (8.4).
+//! - Only login users (and root) are served, the uids the boot lock holds:
+//!   a system account (a web server, a daemon) has no session to route, and
+//!   no business starting tunnels as root (8.4).
 
 pub mod apps;
 pub mod bootlock;
@@ -36,12 +40,62 @@ use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
 use std::collections::HashMap;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 pub const MAX_CONNECTIONS: usize = 64;
+/// Connections one uid may hold at once: the app, its tray, a few `gatectl`
+/// and `gate run` calls.
+pub const MAX_CONNECTIONS_PER_USER: usize = 8;
+
+/// Whether gated serves `uid`: root, and the login users the boot lock holds.
+pub fn served_uid(uid: u32) -> bool {
+    uid == 0 || (bootlock::FIRST_UID..=bootlock::LAST_UID).contains(&uid)
+}
+
+/// Who may hold a connection now (8.4): the caps, in all and per uid.
+#[derive(Default)]
+pub struct Admission {
+    open: Mutex<HashMap<u32, usize>>,
+}
+
+/// A connection's place; gives it back when dropped.
+pub struct Admitted {
+    admission: Arc<Admission>,
+    uid: u32,
+}
+
+impl Admission {
+    pub fn admit(self: &Arc<Self>, uid: u32) -> Result<Admitted, &'static str> {
+        if !served_uid(uid) {
+            return Err("gated serves login users only");
+        }
+        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        if open.values().sum::<usize>() >= MAX_CONNECTIONS {
+            return Err("too many connections");
+        }
+        let mine = open.entry(uid).or_default();
+        if *mine >= MAX_CONNECTIONS_PER_USER {
+            return Err("too many connections from you: close some Gate windows or gatectl calls");
+        }
+        *mine += 1;
+        Ok(Admitted { admission: Arc::clone(self), uid })
+    }
+}
+
+impl Drop for Admitted {
+    fn drop(&mut self) {
+        let mut open = self.admission.open.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = open.get_mut(&self.uid) {
+            *n -= 1;
+            if *n == 0 {
+                open.remove(&self.uid);
+            }
+        }
+    }
+}
 
 /// Where gated keeps each user's settings in production (decision 11).
 pub const STATE_DIR: &str = "/var/lib/gate";
@@ -137,13 +191,13 @@ type MakeService = Box<dyn Fn(u32) -> Arc<Service> + Send + Sync>;
 pub struct Server {
     users: Mutex<HashMap<u32, Arc<Service>>>,
     make: MakeService,
-    connections: AtomicUsize,
+    admission: Arc<Admission>,
 }
 
 impl Server {
     /// `make` builds a user's service the first time that uid connects.
     pub fn new(make: impl Fn(u32) -> Arc<Service> + Send + Sync + 'static) -> Arc<Self> {
-        Arc::new(Server { users: Mutex::default(), make: Box::new(make), connections: AtomicUsize::new(0) })
+        Arc::new(Server { users: Mutex::default(), make: Box::new(make), admission: Arc::default() })
     }
 
     pub fn service_for(&self, uid: u32) -> Arc<Service> {
@@ -180,22 +234,26 @@ impl Server {
     pub fn serve(self: Arc<Self>, listener: UnixListener) {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
-            if self.connections.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
-                self.connections.fetch_sub(1, Ordering::SeqCst);
-                let _ = write_frame(&mut stream, &ServerMsg::Refused { reason: "too many connections".into() });
-                continue;
-            }
+            let Ok(cred) = getsockopt(&stream, PeerCredentials) else { continue };
+            let uid = cred.uid();
+            let place = match self.admission.admit(uid) {
+                Ok(place) => place,
+                Err(reason) => {
+                    // A fresh socket's buffer takes this small frame at once.
+                    let _ = stream.set_nonblocking(true);
+                    let _ = write_frame(&mut stream, &ServerMsg::Refused { reason: reason.into() });
+                    continue;
+                }
+            };
             let me = Arc::clone(&self);
             thread::spawn(move || {
-                me.handle(stream);
-                me.connections.fetch_sub(1, Ordering::SeqCst);
+                me.handle(stream, uid);
+                drop(place);
             });
         }
     }
 
-    fn handle(&self, mut stream: UnixStream) {
-        let Ok(cred) = getsockopt(&stream, PeerCredentials) else { return };
-        let uid = cred.uid();
+    fn handle(&self, mut stream: UnixStream, uid: u32) {
 
         // Handshake, with a deadline so a silent client can't hold a slot.
         if stream.set_read_timeout(Some(HELLO_TIMEOUT)).is_err() {
@@ -268,4 +326,37 @@ impl Server {
 
 fn snapshot_msg(s: Snapshot) -> ServerMsg {
     ServerMsg::Snapshot { snapshot: Box::new(s) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn served_uids_are_root_and_login_users() {
+        for uid in [0, 1000, 1001, 60000] {
+            assert!(served_uid(uid), "{uid}");
+        }
+        // System accounts (http 33, a daemon), nobody, systemd's dynamic users.
+        for uid in [1, 33, 999, 60001, 61184, 65534] {
+            assert!(!served_uid(uid), "{uid}");
+        }
+    }
+
+    #[test]
+    fn admission_caps_each_user_and_all() {
+        let a = Arc::new(Admission::default());
+        assert!(a.admit(33).is_err(), "a system account");
+        let mut mine: Vec<Admitted> = (0..MAX_CONNECTIONS_PER_USER).map(|_| a.admit(1000).unwrap()).collect();
+        assert!(a.admit(1000).err().unwrap().contains("from you"));
+        assert!(a.admit(1001).is_ok(), "another user still gets in");
+        mine.pop();
+        assert!(a.admit(1000).is_ok(), "a closed connection gives its place back");
+        drop(mine);
+
+        let all: Vec<Admitted> = (0..MAX_CONNECTIONS).map(|i| a.admit(1000 + (i / MAX_CONNECTIONS_PER_USER) as u32).unwrap()).collect();
+        assert_eq!(a.admit(5000).err(), Some("too many connections"));
+        drop(all);
+        assert!(a.open.lock().unwrap().is_empty(), "every place given back");
+    }
 }

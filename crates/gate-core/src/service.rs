@@ -50,6 +50,35 @@ fn file_label(name: &str) -> String {
     base.chars().filter(|c| !c.is_control()).take(64).collect::<String>().trim().to_string()
 }
 
+// ---- Limits (8.4) ---------------------------------------------------------------
+//
+// gated is shared: one user's routes take route slots, routing tables and
+// tunnel processes from a pool every user draws on, and every user's state
+// is held and rewritten by the same root process. These are far above what
+// anyone sets up by hand, and keep one user from exhausting the rest.
+
+/// Routes one user may have.
+pub const MAX_ROUTES: usize = 32;
+/// Groups one user may have, built-in ones included.
+pub const MAX_GROUPS: usize = 64;
+/// A route's or group's name, in characters.
+pub const MAX_NAME: usize = 64;
+/// Apps one group may list, and an app id's length in bytes.
+pub const MAX_GROUP_APPS: usize = 512;
+pub const MAX_APP_ID: usize = 256;
+
+fn check_name(name: &str) -> Result<(), String> {
+    if name.trim().chars().count() > MAX_NAME {
+        return Err(format!("a name can be at most {MAX_NAME} characters"));
+    }
+    Ok(())
+}
+
+/// The locale a client says it uses, if it looks like one (`de_DE.UTF-8@euro`).
+fn plausible_locale(l: &str) -> bool {
+    !l.is_empty() && l.len() <= 64 && l.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.@-".contains(&b))
+}
+
 /// The ticking counters ("data today") are saved this often, in ticks (seconds).
 const SAVE_EVERY_TICKS: u64 = 60;
 
@@ -124,6 +153,10 @@ impl Service {
 
     /// The locale the user's app reported when it connected.
     pub fn set_locale(&self, locale: Option<String>) {
+        if let Some(l) = locale.as_deref().filter(|l| !plausible_locale(l)) {
+            eprintln!("gate: ignoring the locale {:?}", l.chars().take(80).collect::<String>());
+            return;
+        }
         if locale.is_some() {
             *self.locale.lock().unwrap_or_else(|e| e.into_inner()) = locale;
         }
@@ -175,8 +208,34 @@ impl Service {
         out
     }
 
+    /// The limits above, checked before anything changes.
+    fn check_limits(&self, cmd: &Command) -> Result<(), String> {
+        use Command::*;
+        match cmd {
+            AddRoute { name, .. } => {
+                check_name(name)?;
+                if self.engine().routes.len() >= MAX_ROUTES {
+                    return Err(format!("Gate holds at most {MAX_ROUTES} routes per user: delete one first"));
+                }
+            }
+            AddGroup { name } => {
+                check_name(name)?;
+                if self.engine().groups.len() >= MAX_GROUPS {
+                    return Err(format!("Gate holds at most {MAX_GROUPS} groups per user: delete one first"));
+                }
+            }
+            RenameRoute { name, .. } | RenameGroup { name, .. } => check_name(name)?,
+            SetGroupApps { app_ids, .. } if app_ids.len() > MAX_GROUP_APPS || app_ids.iter().any(|a| a.len() > MAX_APP_ID) => {
+                return Err(format!("a group can list at most {MAX_GROUP_APPS} apps"));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn apply(self: &Arc<Self>, cmd: Command) -> Result<ReplyData, String> {
         use Command::*;
+        self.check_limits(&cmd)?;
         let none = |r: Result<(), String>| r.map(|()| ReplyData::None);
         match cmd {
             GetSnapshot => Ok(ReplyData::Snapshot(Box::new(self.snapshot()))),
@@ -476,6 +535,48 @@ mod tests {
 
     fn service() -> Arc<Service> {
         Service::new(crate::sample::sample_engine(), Arc::new(InstantDriver))
+    }
+
+    /// 8.4: one user can't take every route slot, or grow their state without end.
+    #[test]
+    fn limits_per_user() {
+        let s = service();
+        let add = |name: &str| s.handle(Command::AddRoute { kind: RouteType::Direct, name: name.into(), config: None });
+        assert!(add(&"x".repeat(MAX_NAME + 1)).unwrap_err().contains("at most 64 characters"));
+        let have = s.engine().routes.len();
+        for i in have..MAX_ROUTES {
+            add(&format!("r{i}")).unwrap();
+        }
+        assert!(add("one more").unwrap_err().contains("at most 32 routes"));
+        assert_eq!(s.engine().routes.len(), MAX_ROUTES);
+
+        let long = "x".repeat(MAX_NAME + 1);
+        let group = |name: &str| s.handle(Command::AddGroup { name: name.into() });
+        assert!(group(&long).unwrap_err().contains("at most 64 characters"));
+        assert!(group(&"é".repeat(MAX_NAME)).is_ok(), "characters, not bytes");
+        let id = s.engine().routes[0].id.clone();
+        assert!(s.handle(Command::RenameRoute { id, name: long.clone() }).is_err());
+        let gid = s.engine().groups[0].id.clone();
+        assert!(s.handle(Command::RenameGroup { id: gid, name: long }).is_err());
+        while s.engine().groups.len() < MAX_GROUPS {
+            group("g").unwrap();
+        }
+        assert!(group("one more").unwrap_err().contains("at most 64 groups"));
+
+        let custom = s.engine().groups.iter().find(|g| g.name == "g").unwrap().id.clone();
+        let apps = |n: usize, len: usize| Command::SetGroupApps { id: custom.clone(), app_ids: vec!["a".repeat(len); n] };
+        assert!(s.handle(apps(MAX_GROUP_APPS + 1, 5)).is_err());
+        assert!(s.handle(apps(1, MAX_APP_ID + 1)).is_err());
+        assert!(s.handle(apps(2, 5)).is_ok());
+    }
+
+    #[test]
+    fn only_plausible_locales_are_kept() {
+        let s = service();
+        s.set_locale(Some("de_DE.UTF-8@euro".into()));
+        s.set_locale(Some("x".repeat(65)));
+        s.set_locale(Some("de\n]".into()));
+        assert_eq!(s.locale().as_deref(), Some("de_DE.UTF-8@euro"));
     }
 
     /// Reports a fresh latency for every Up route.

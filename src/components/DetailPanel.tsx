@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import type { App, AppKind, ConnectMode, LanMode, Policy, Route, Snapshot } from '../types';
-import { C, TYPES, fmtBytes, fmtRate, hasLatency, metaOf, mix, plural, reaches, resolve, statusOf, toneColor } from '../logic';
+import { C, MAX_NAME, TYPES, fmtBytes, fmtRate, hasLatency, metaOf, mix, plural, reaches, resolve, statusOf, toneColor } from '../logic';
 import { inGroup } from './GroupsDialog';
 import { LockIcon } from './RouteMap';
 import { AppIcon } from './AppIcon';
@@ -90,6 +90,7 @@ export function DetailPanel({ snap, selected, onClose, call, onDelete, onChooseP
             <span className="label">Name</span>
             <input
               className="name-input"
+              maxLength={MAX_NAME}
               value={draftName}
               onChange={e => setDraftName(e.target.value)}
               onBlur={commitName}

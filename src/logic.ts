@@ -11,6 +11,8 @@ export const PAD = 6;
 export const MAIN_HALF_W = 120;
 export const MAIN_HALF_H = 32;
 export const SETTLE_SECS = 10;
+/** Longest route or group name gated accepts (service.rs MAX_NAME, 8.4). */
+export const MAX_NAME = 64;
 
 export const TYPES: Record<RouteType, { tag: string; label: string; note: string; config: [string, string] | null }> = {
   direct: { tag: 'DIRECT', label: 'Direct', note: 'No tunnel. Traffic leaves through your normal connection — use it to explicitly allow an app.', config: null },

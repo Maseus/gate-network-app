@@ -292,3 +292,25 @@ fn a_new_user_of_a_real_gated_starts_with_nothing_that_can_block() {
     assert!(!mock.snapshot().welcomed);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 8.4: one user can't hold every connection. (The tests run as one uid;
+/// that other users still get in is `Admission`'s unit test.)
+#[test]
+fn one_user_can_hold_only_a_few_connections() {
+    let path = start();
+    let mut held: Vec<Client> = (0..gated::MAX_CONNECTIONS_PER_USER).map(|_| client(&path)).collect();
+    let mut s = UnixStream::connect(&path).unwrap();
+    write_frame(&mut s, &ClientMsg::Hello { protocol: gate_core::protocol::PROTOCOL_VERSION, client: "one more".into(), locale: None }).unwrap();
+    match read_frame::<ServerMsg>(&mut s).unwrap() {
+        Some(ServerMsg::Refused { reason }) => assert!(reason.contains("from you"), "{reason}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    // Closing one gives its place back.
+    held.pop();
+    let back = (0..50).find_map(|_| Client::connect(&path, "test", |_| {}, || {}).ok().or_else(|| {
+        thread::sleep(Duration::from_millis(20));
+        None
+    }));
+    assert!(back.is_some(), "a place came free");
+    assert_eq!(snapshot(&held[0]).apps.len(), 19, "the others carry on");
+}
