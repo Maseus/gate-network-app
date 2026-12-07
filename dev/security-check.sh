@@ -51,7 +51,10 @@ ok "the installed gated is this build, running as pid $PID"
 
 say "1. Files (docs/security.md, table in section 4)"
 check "$STATE is 0700 root" is_perm "$STATE" "700 root"
-check "$TORDATA is 0711 root" is_perm "$TORDATA" "711 root"
+# systemd makes it 0700 at each start; gated opens it to 0711 (pass through,
+# not list) when a Tor route connects, so tor reaches its own directory.
+tor_dir_ok() { [[ $(perm "$TORDATA") == "700 root" || $(perm "$TORDATA") == "711 root" ]]; }
+check "$TORDATA is 0700 root, or 0711 once a Tor route has connected ($(perm "$TORDATA"))" tor_dir_ok
 check "/run/gate is 0755 root" is_perm /run/gate "755 root"
 check "the socket is 0666 root (any local user, decision 11)" is_perm /run/gate/gated.sock "666 root"
 [[ -e $STATE/slots.json ]] && check "slots.json is 0600" is_perm "$STATE/slots.json" "600 root"

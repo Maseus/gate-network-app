@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::io;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -26,6 +26,9 @@ pub struct Client {
     writer: Mutex<UnixStream>,
     next_id: AtomicU64,
     pending: Pending,
+    /// Set when the client is dropped: closing then is its owner's doing,
+    /// not news, so `on_close` doesn't run.
+    dropped: Arc<AtomicBool>,
     /// The server's name and version, from the handshake.
     pub server: String,
 }
@@ -33,7 +36,8 @@ pub struct Client {
 impl Client {
     /// Connects and does the handshake. `on_snapshot` runs on the reader thread
     /// for every pushed snapshot (after [`Client::subscribe`]); `on_close` runs
-    /// once when the connection ends, for whatever reason.
+    /// once when the connection ends, for any reason but the client being
+    /// dropped.
     pub fn connect(
         path: &Path,
         name: &str,
@@ -54,6 +58,8 @@ impl Client {
         let pending: Pending = Arc::default();
         let mut reader = stream.try_clone()?;
         let waiting = Arc::clone(&pending);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let was_dropped = Arc::clone(&dropped);
         thread::spawn(move || {
             while let Ok(Some(msg)) = read_frame::<ServerMsg>(&mut reader) {
                 match msg {
@@ -68,10 +74,12 @@ impl Client {
             }
             // Dropping the senders wakes every waiting request with an error.
             waiting.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            on_close();
+            if !was_dropped.load(Ordering::SeqCst) {
+                on_close();
+            }
         });
 
-        Ok(Client { writer: Mutex::new(stream), next_id: AtomicU64::new(1), pending, server })
+        Ok(Client { writer: Mutex::new(stream), next_id: AtomicU64::new(1), pending, dropped, server })
     }
 
     fn send(&self, msg: &ClientMsg) -> io::Result<()> {
@@ -114,6 +122,7 @@ impl Client {
 /// gated allows each user (8.4).
 impl Drop for Client {
     fn drop(&mut self) {
+        self.dropped.store(true, Ordering::SeqCst);
         self.close();
     }
 }

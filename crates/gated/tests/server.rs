@@ -314,3 +314,24 @@ fn one_user_can_hold_only_a_few_connections() {
     assert!(back.is_some(), "a place came free");
     assert_eq!(snapshot(&held[0]).apps.len(), 19, "the others carry on");
 }
+
+/// Dropping a client closes it quietly: its owner knows. (8.4's first
+/// version ran `on_close` then, so `gatectl status` printed "connection
+/// closed" and exited 1 after a good answer, depending on a race.)
+#[test]
+fn dropping_a_client_is_not_a_lost_connection() {
+    let path = start();
+    let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let l = Arc::clone(&lost);
+    let c = Client::connect(&path, "test", |_| {}, move || l.store(true, Ordering::SeqCst)).unwrap();
+    snapshot(&c);
+    drop(c);
+    thread::sleep(Duration::from_millis(200));
+    assert!(!lost.load(Ordering::SeqCst), "on_close ran for a dropped client");
+
+    // And gatectl, whose on_close exits 1.
+    for _ in 0..20 {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_gatectl")).arg("status").env("GATE_SOCKET", &path).output().unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "gatectl status: {:?} {}", out.status, String::from_utf8_lossy(&out.stderr));
+    }
+}

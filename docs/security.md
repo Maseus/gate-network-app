@@ -141,7 +141,7 @@ user, and several things it reads as root are written by users.
 | `/var/lib/gate/<uid>/wg/` | 0700 | imported configs (`.conf`, `.ovpn`), private keys |
 | `/var/lib/gate/<uid>/wg/<id>.auth` | 0600 | OpenVPN username/password |
 | `/var/lib/gate/slots.json` | 0600 | route slot numbers |
-| `/var/lib/gate-tor` | 0711 root | tor's data, one 0700 directory per route, owned by `tor` |
+| `/var/lib/gate-tor` | 0700 root; 0711 once a Tor route connects (tor may pass through, not list) | tor's data, one 0700 directory per route, owned by `tor` |
 | `/run/gate` | 0755 root | the socket; openvpn's management sockets |
 | `/run/gate/gated.sock` | 0666 | any local user may connect (decision 11) |
 
