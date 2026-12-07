@@ -17,8 +17,10 @@
 #
 # gated enforces for real: before starting it, the settings saved for each
 # user are shown, and if any of them would block a session (Block policy,
-# or routes from an older install), you're asked whether to keep them or
-# start fresh (they're moved aside, not deleted).
+# or routes from an older install), you're asked whether to keep them
+# (Enter) or start fresh (they're moved aside, not deleted). Keeping is the
+# default since the installed gated enforces for real (8.4): fresh was the
+# default while settings could still come from the 2.7 mock.
 #
 # Uninstalling removes everything of Gate's from the system, not just the
 # files: its firewall table, routing rules and tunnels (`gated
@@ -148,8 +150,8 @@ check_saved_settings() {
   if [[ -z $a ]]; then
     # Only an answer typed on a terminal counts: no terminal (it can be
     # there and still not open) or end of input decides nothing.
-    if { exec 3</dev/tty; } 2>/dev/null && read -r -u 3 -p "  Keep them (k), or move them aside and start fresh (f)? [f] " a; then
-      a=${a:-f}
+    if { exec 3</dev/tty; } 2>/dev/null && read -r -u 3 -p "  Keep them (k), or move them aside and start fresh (f)? [k] " a; then
+      a=${a:-k}
     else
       warn "No answer (no terminal to ask on): set GATE_SAVED=keep or GATE_SAVED=fresh."
       exit 1
