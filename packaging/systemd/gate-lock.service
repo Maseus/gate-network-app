@@ -11,7 +11,7 @@
 
 [Unit]
 Description=Gate boot lock (blocks login users until gated is up)
-Documentation=file:///usr/local/share/doc/gate/recovery.md
+Documentation=file:///usr/share/doc/gate/recovery.md
 DefaultDependencies=no
 After=local-fs.target
 Before=network-pre.target gated.service shutdown.target
@@ -22,7 +22,7 @@ ConditionKernelCommandLine=!gate.off
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/local/bin/gated --boot-lock
+ExecStart=/usr/bin/gated --boot-lock
 
 CapabilityBoundingSet=CAP_NET_ADMIN
 # No ProtectKernelModules=: this early, nf_tables may not be loaded yet, and

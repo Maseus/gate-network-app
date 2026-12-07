@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!--
+  Gate's one privileged action from the app (decision 16): gated's DNS fix,
+  run through pkexec, which stops lookups from bypassing Gate through
+  systemd-resolved (or puts that back). pkexec picks this action by the
+  program's path, whatever its arguments, so the password is asked every
+  time (auth_admin, not auth_admin_keep).
+  Packages install it as /usr/share/polkit-1/actions/app.gate.policy;
+  dev-install.sh rewrites the path to /usr/local/bin/gated.
+-->
+<policyconfig>
+  <vendor>Gate</vendor>
+  <action id="app.gate.dns-fix">
+    <description>Change how this computer looks up names, for Gate</description>
+    <message>Gate wants to change how name lookups are made (/etc/nsswitch.conf), so that apps it routes can't look names up around their route.</message>
+    <icon_name>app.gate.desktop</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/gated</annotate>
+  </action>
+</policyconfig>

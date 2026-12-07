@@ -1,0 +1,59 @@
+#!/bin/sh
+# What Gate's packages do when installed, upgraded or removed (decision 21),
+# the same on every distribution: each package's own script calls this.
+#
+#   package-hook installed   first install: nothing is started (decision 21)
+#   package-hook upgraded    a new version: a running gated is restarted, so
+#                            it and the app speak the same protocol
+#   package-hook removing    before the files go: Gate out of the system
+#                            (units stopped and disabled, its rules and
+#                            tunnels removed, decision 16's DNS change
+#                            undone), or a non-zero exit saying what's left
+#
+# Installed as /usr/lib/gate/package-hook.
+set -u
+GATED=${GATE_GATED:-/usr/bin/gated}
+
+case "${1:-}" in
+installed)
+  systemctl daemon-reload 2>/dev/null || true
+  cat <<'MSG'
+
+Gate is installed, not turned on: nothing is routed or blocked yet.
+Turn it on (now, and at every boot with the boot lock):
+
+    sudo systemctl enable --now gated gate-lock
+
+Then open Gate from your applications. If it ever blocks too much:
+/usr/share/doc/gate/recovery.md
+
+MSG
+  ;;
+upgraded)
+  systemctl daemon-reload 2>/dev/null || true
+  # Only if it runs: an upgrade never turns Gate on.
+  systemctl try-restart gated.service 2>/dev/null || true
+  ;;
+removing)
+  failed=0
+  for unit in gated.service gate-lock.service; do
+    systemctl disable --now "$unit" 2>/dev/null || true
+  done
+  if [ -x "$GATED" ]; then
+    # Stopping gated leaves its rules in on purpose (decision 2): without
+    # this, the machine would stay blocked with nothing to unblock it.
+    "$GATED" --remove-rules || failed=1
+    "$GATED" --dns-fix undo || failed=1
+  fi
+  systemctl daemon-reload 2>/dev/null || true
+  if [ "$failed" -ne 0 ]; then
+    echo "gate: couldn't take all of Gate out of the system (see above)." >&2
+    echo "gate: before removing the package, run: sudo $GATED --remove-rules; sudo $GATED --dns-fix undo" >&2
+    exit 1
+  fi
+  ;;
+*)
+  echo "usage: package-hook installed|upgraded|removing" >&2
+  exit 2
+  ;;
+esac

@@ -368,7 +368,7 @@ mod tests {
     use gate_core::sample::sample_engine;
 
     fn connected() -> ServiceStatus {
-        ServiceStatus { mode: "gated", connected: true, detail: Some("gated 0.1.0".into()), socket: None, boot_off: false }
+        ServiceStatus { mode: "gated", connected: true, detail: Some("gated 0.1.0".into()), socket: None, boot_off: false, unit: None, recovery_doc: String::new() }
     }
 
     fn snap() -> Snapshot {

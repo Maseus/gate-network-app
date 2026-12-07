@@ -29,6 +29,37 @@ pub struct ServiceStatus {
     /// This boot was started with `gate.off` (roadmap 8.1): gated and the
     /// boot lock didn't run, on purpose.
     pub boot_off: bool,
+    /// While not connected to the system's gated: what `systemctl
+    /// is-enabled gated` says (`enabled`, `disabled`, `not-found`, ...). A
+    /// package installs it disabled (decision 21), so `disabled` means "not
+    /// turned on yet", not "down".
+    pub unit: Option<String>,
+    /// The installed recovery notes (docs/recovery.md).
+    pub recovery_doc: String,
+}
+
+/// Where a package puts things, then where `dev-install.sh` does (decision 21).
+pub const GATED_PATHS: [&str; 2] = ["/usr/bin/gated", "/usr/local/bin/gated"];
+pub const RECOVERY_DOCS: [&str; 2] = ["/usr/share/doc/gate/recovery.md", "/usr/local/share/doc/gate/recovery.md"];
+
+/// The first of `paths` that exists, else the first.
+pub fn installed(paths: &[&str]) -> String {
+    paths.iter().find(|p| std::path::Path::new(p).exists()).unwrap_or(&paths[0]).to_string()
+}
+
+/// `systemctl is-enabled`'s answer: its word, or `not-found` when it only
+/// complained (older systemd prints nothing for a missing unit).
+pub fn unit_state(stdout: &str, stderr: &str) -> Option<String> {
+    match stdout.trim() {
+        "" if stderr.contains("No such file") || stderr.contains("not-found") => Some("not-found".into()),
+        "" => None,
+        word => Some(word.to_string()),
+    }
+}
+
+fn gated_unit_state() -> Option<String> {
+    let out = std::process::Command::new("systemctl").args(["is-enabled", "gated.service"]).stdin(std::process::Stdio::null()).output().ok()?;
+    unit_state(&String::from_utf8_lossy(&out.stdout), &String::from_utf8_lossy(&out.stderr))
 }
 
 /// Whether the kernel command line has `gate.off` (systemd's
@@ -48,7 +79,7 @@ pub trait Backend: Send + Sync {
     /// pkexec, so the desktop asks for the password. Blocks; call it off the UI thread.
     fn fix_system_dns(&self, undo: bool) -> Result<String, String> {
         // The installed gated; GATE_GATED_BIN points a dev build elsewhere.
-        let gated = std::env::var("GATE_GATED_BIN").unwrap_or_else(|_| "/usr/local/bin/gated".into());
+        let gated = std::env::var("GATE_GATED_BIN").unwrap_or_else(|_| installed(&GATED_PATHS));
         if !gated.starts_with('/') {
             return Err(format!("GATE_GATED_BIN must be an absolute path, not {gated}"));
         }
@@ -79,7 +110,7 @@ impl Backend for Local {
         Some(self.0.snapshot())
     }
     fn status(&self) -> ServiceStatus {
-        ServiceStatus { mode: "mock", connected: true, detail: Some("built-in mock".into()), socket: None, boot_off: false }
+        ServiceStatus { mode: "mock", connected: true, detail: Some("built-in mock".into()), socket: None, boot_off: false, unit: None, recovery_doc: installed(&RECOVERY_DOCS) }
     }
 
     /// The mock only pretends (GATE_MOCK_RESOLVED=1 shows the warning).
@@ -120,6 +151,8 @@ impl Remote {
                 detail: Some(CONNECTING.into()),
                 socket: Some(path.display().to_string()),
                 boot_off: boot_off(&std::fs::read_to_string("/proc/cmdline").unwrap_or_default()),
+                unit: None,
+                recovery_doc: installed(&RECOVERY_DOCS),
             }),
             path,
             client: Mutex::new(None),
@@ -131,7 +164,10 @@ impl Remote {
     }
 
     fn set_status(&self, app: &AppHandle, connected: bool, detail: String) {
-        let next = ServiceStatus { connected, detail: Some(detail), ..lock(&self.status).clone() };
+        // Only the system's gated has a unit; asked only while it's not there.
+        let system = self.path == std::path::Path::new(gate_core::protocol::SOCKET_PATH);
+        let unit = if connected || !system { None } else { gated_unit_state() };
+        let next = ServiceStatus { connected, detail: Some(detail), unit, ..lock(&self.status).clone() };
         let mut cur = lock(&self.status);
         if *cur != next {
             *cur = next.clone();
@@ -201,7 +237,23 @@ impl Backend for Remote {
 
 #[cfg(test)]
 mod tests {
-    use super::boot_off;
+    use super::{boot_off, installed, unit_state};
+
+    /// systemctl 262's answers on the dev machine, and an older systemd's.
+    #[test]
+    fn reads_systemctls_answer() {
+        assert_eq!(unit_state("enabled\n", "").as_deref(), Some("enabled"));
+        assert_eq!(unit_state("disabled\n", "").as_deref(), Some("disabled"));
+        assert_eq!(unit_state("not-found\n", "").as_deref(), Some("not-found"));
+        assert_eq!(unit_state("", "Failed to get unit file state for gated.service: No such file or directory\n").as_deref(), Some("not-found"));
+        assert_eq!(unit_state("", "Failed to connect to bus\n"), None, "no answer isn't a state");
+    }
+
+    #[test]
+    fn installed_paths_prefer_what_exists() {
+        assert_eq!(installed(&["/nonexistent/gated", "/proc/self"]), "/proc/self");
+        assert_eq!(installed(&["/nonexistent/a", "/nonexistent/b"]), "/nonexistent/a", "neither: the package's");
+    }
 
     #[test]
     fn gate_off_only_as_its_own_word() {

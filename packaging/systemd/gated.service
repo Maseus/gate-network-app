@@ -11,7 +11,7 @@
 
 [Unit]
 Description=Gate per-app traffic router (helper service)
-Documentation=file:///usr/local/share/doc/gate/recovery.md
+Documentation=file:///usr/share/doc/gate/recovery.md
 After=local-fs.target gate-lock.service
 Wants=gate-lock.service
 # The way out at boot (8.1).
@@ -23,7 +23,7 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/gated --enforce
+ExecStart=/usr/bin/gated --enforce
 # /run/gate: the socket, tor's and openvpn's runtime files.
 # /var/lib/gate: per-user settings and configs (root-only, decision 11).
 # /var/lib/gate-tor: tor's data directories. gated keeps it 0711 and hands

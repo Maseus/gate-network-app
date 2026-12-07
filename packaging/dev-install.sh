@@ -12,6 +12,8 @@
 #   /etc/systemd/system/gated.service      gated, enforcing (roadmap 8.1)
 #   /etc/systemd/system/gate-lock.service  the boot lock (enabled with --enable)
 #   /usr/local/share/doc/gate/recovery.md  the way out if Gate blocks too much
+#   /usr/share/polkit-1/actions/app.gate.policy  the app's password prompt
+#                                          for decision 16's DNS fix
 # systemd then creates /run/gate (socket), /var/lib/gate (settings) and
 # /var/lib/gate-tor (Tor routes' data).
 #
@@ -40,6 +42,8 @@ BIN=${GATE_BIN:-/usr/local/bin}
 UNIT=${GATE_UNIT:-/etc/systemd/system/gated.service}
 LOCK_UNIT=${GATE_LOCK_UNIT:-/etc/systemd/system/gate-lock.service}
 DOC=${GATE_DOC:-/usr/local/share/doc/gate}
+# polkit reads actions only from /usr/share (decision 21: the app's DNS fix).
+POLKIT=${GATE_POLKIT:-/usr/share/polkit-1/actions/app.gate.policy}
 STATE=${GATE_STATE:-/var/lib/gate}
 TOR_STATE=${GATE_TOR_STATE:-/var/lib/gate-tor}
 NSS_BACKUP=${GATE_NSS_BACKUP:-/etc/nsswitch.conf.gate-backup}
@@ -47,6 +51,16 @@ NSS_BACKUP=${GATE_NSS_BACKUP:-/etc/nsswitch.conf.gate-backup}
 run() { printf '  \033[2m$ %s\033[0m\n' "$*"; "$@"; }
 say() { printf '\033[1m%s\033[0m\n' "$*"; }
 warn() { printf '\033[33m%s\033[0m\n' "$*" >&2; }
+
+# Installs a unit (or the polkit policy) with the package's paths rewritten
+# to this install's.
+install_unit() {
+  printf '  \033[2m$ %s\033[0m\n' "sed (paths: $BIN, $DOC) $1 > $2"
+  mkdir -p "$(dirname "$2")"
+  sed -e "s|/usr/bin/gated|$BIN/gated|g" -e "s|/usr/share/doc/gate|$DOC|g" "$1" >"$2.tmp"
+  chmod 644 "$2.tmp"
+  mv "$2.tmp" "$2"
+}
 
 install_gated() {
   local enable=$1
@@ -61,7 +75,7 @@ install_gated() {
     exit 1
   }
   say "Checking the unit files"
-  # Warnings about /usr/local/bin/gated not existing yet are expected on a first install.
+  # Warnings about /usr/bin/gated not existing are expected: a dev install puts it in $BIN.
   systemd-analyze verify "$ROOT/packaging/systemd/gated.service" "$ROOT/packaging/systemd/gate-lock.service" || true
 
   say "Checking saved settings"
@@ -75,9 +89,12 @@ install_gated() {
   say "Installing"
   run install -Dm755 "$ROOT/target/release/gated" "$BIN/gated"
   run install -Dm755 "$ROOT/target/release/gatectl" "$BIN/gatectl"
-  run install -Dm644 "$ROOT/packaging/systemd/gated.service" "$UNIT"
-  run install -Dm644 "$ROOT/packaging/systemd/gate-lock.service" "$LOCK_UNIT"
+  # The units name the package's paths (/usr/bin, /usr/share/doc, decision
+  # 21); a dev install puts them under $BIN and $DOC instead.
+  install_unit "$ROOT/packaging/systemd/gated.service" "$UNIT"
+  install_unit "$ROOT/packaging/systemd/gate-lock.service" "$LOCK_UNIT"
   run install -Dm644 "$ROOT/docs/recovery.md" "$DOC/recovery.md"
+  install_unit "$ROOT/packaging/polkit/app.gate.policy" "$POLKIT"
   run systemctl daemon-reload
 
   say "Starting"
@@ -229,7 +246,7 @@ uninstall_gated() {
   fi
   # Before the binary goes: it's what removes Gate's rules.
   remove_from_system || removal=1
-  run rm -f "$UNIT" "$LOCK_UNIT" "$BIN/gated" "$BIN/gatectl"
+  run rm -f "$UNIT" "$LOCK_UNIT" "$BIN/gated" "$BIN/gatectl" "$POLKIT"
   run rm -rf "$DOC"
   run systemctl daemon-reload
   if [[ $purge == yes ]]; then

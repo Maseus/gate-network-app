@@ -5,3 +5,9 @@ src-tauri/gen/
 /target/
 # Left by a failing golden-file test (crates/gated/tests/ruleset.rs)
 *.nft.new
+
+# makepkg (packaging/arch): sources, build trees, packages
+/packaging/arch/src/
+/packaging/arch/pkg/
+/packaging/arch/gate/
+/packaging/arch/*.pkg.tar.*

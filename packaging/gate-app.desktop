@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Gate
+GenericName=Per-app traffic router
+Comment=Choose, per app, which way its traffic leaves this computer
+Exec=gate-app
+Icon=gate-app
+Terminal=false
+Categories=Network;
+Keywords=VPN;WireGuard;OpenVPN;Tor;Proton;firewall;route;
+StartupWMClass=gate-app

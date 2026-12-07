@@ -329,6 +329,18 @@ The panel says which rule applied, e.g. "via group Browsers". Moving a single ap
 
 **Rejected:** openvpn's own `--user` (drops `CAP_NET_ADMIN` after setup, so reconnects fail without `persist-tun`, which Gate leaves out); keeping uid 0 with fewer capabilities (root still owns `/var/lib/gate`, so it could read every user's keys).
 
+## 21. Packaging (2026-12-07)
+
+**Decision (the user accepted the three recommendations):**
+
+- **Installing starts nothing.** The package installs gated, the boot lock and the app, but enables and starts no unit: enforcement (and the boot lock) begin only when the user runs `sudo systemctl enable --now gated gate-lock`, which the post-install message and the app's "service not running" screen say. Debian's and Fedora's packages are built not to auto-enable either.
+- **One `gate` package per distribution:** the app, `gated`, `gatectl`, `gate`, both units, the polkit policy for the app's one privileged action (decision 16's DNS fix through `pkexec`), and the docs. Arch: a `PKGBUILD` building from this repository. Debian and Fedora: Tauri's own `.deb`/`.rpm` bundler, given gated's files and the install and removal scripts, built on that distribution (binaries built on Arch need a newer glibc than they have). No AppImage: it can't carry a system service.
+- **Removing the package removes Gate from the system:** units stopped and disabled, `gated --remove-rules`, `gated --dns-fix undo`, before the binary goes (as `dev-install.sh uninstall`, 8.0e). Saved settings stay (Debian's purge deletes them).
+- **Paths:** packages install to `/usr`; the units in the repository say `/usr/bin/gated`, and `dev-install.sh` rewrites them for `/usr/local`. The app looks for either.
+- **Checked on throwaway QEMU VMs** (official Arch, Debian and Fedora cloud images, headless, over SSH): install, enable, a user's app routed, reboot with the boot lock, `ipv6.disable=1` once (8.0d's open point), remove, nothing left.
+
+**Rejected:** starting gated or the boot lock at install (enforcement nobody asked for); separate app and service packages (two packages that must share a protocol version); virt-manager by hand.
+
 ---
 
 **Validated (2026-11-20):** `spikes/netroute/` exercised decisions 1–3 on the dev machine (15/15 passed): cgroup-based per-app routing, fail closed when a tunnel dies, and pinning of running connections on a route change. Implementation rules are in `spikes/netroute/FINDINGS.md`. The two issues it left open were decided as 9 (DNS) and 10 (LAN).

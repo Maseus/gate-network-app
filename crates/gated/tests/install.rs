@@ -81,3 +81,30 @@ fn saved_settings_are_shown_and_kept_or_moved_aside() {
     assert!(!ok && text.contains("not an answer"), "{text}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 8.5: the units name the package's paths; a dev install rewrites them.
+#[test]
+fn dev_install_rewrites_the_units_paths() {
+    let dir = std::env::temp_dir().join(format!("gate-install-units-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let root = format!("{}/../..", env!("CARGO_MANIFEST_DIR"));
+    let sh = format!(
+        "set -euo pipefail\nsource {}\ninstall_unit {root}/packaging/systemd/gated.service {d}/gated.service\ninstall_unit {root}/packaging/systemd/gate-lock.service {d}/gate-lock.service",
+        script(),
+        d = dir.display()
+    );
+    let out = Command::new("bash").args(["-c", &sh]).env("GATE_BIN", "/opt/g/bin").env("GATE_DOC", "/opt/g/doc").output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    for (unit, arg) in [("gated.service", "--enforce"), ("gate-lock.service", "--boot-lock")] {
+        let text = std::fs::read_to_string(dir.join(unit)).unwrap();
+        assert!(text.contains(&format!("ExecStart=/opt/g/bin/gated {arg}\n")), "{text}");
+        assert!(text.contains("Documentation=file:///opt/g/doc/recovery.md\n"), "{text}");
+        assert!(!text.contains("/usr/bin/gated") && !text.contains("/usr/share/doc"), "{text}");
+    }
+    let sh = format!("set -euo pipefail\nsource {}\ninstall_unit {root}/packaging/polkit/app.gate.policy {d}/app.gate.policy", script(), d = dir.display());
+    let out = Command::new("bash").args(["-c", &sh]).env("GATE_BIN", "/opt/g/bin").output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let policy = std::fs::read_to_string(dir.join("app.gate.policy")).unwrap();
+    assert!(policy.contains(r#"<annotate key="org.freedesktop.policykit.exec.path">/opt/g/bin/gated</annotate>"#), "{policy}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

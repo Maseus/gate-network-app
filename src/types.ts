@@ -146,6 +146,10 @@ export interface ServiceStatus {
   socket: string | null;
   /** This boot was started with gate.off: Gate's service didn't run, on purpose. */
   bootOff: boolean;
+  /** While not connected to the system's gated: `systemctl is-enabled gated` (enabled, disabled, not-found, ...). */
+  unit: string | null;
+  /** Where the recovery notes are installed. */
+  recoveryDoc: string;
 }
 
 export interface Point {

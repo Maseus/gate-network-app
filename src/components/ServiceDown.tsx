@@ -5,7 +5,8 @@ export const SYSTEM_SOCKET = '/run/gate/gated.sock';
 /** The way out when the service is down and its rules still hold (roadmap 8.1). */
 export const REMOVE_RULES = 'sudo gated --remove-rules';
 const DISABLE = 'sudo systemctl disable --now gated gate-lock';
-const RECOVERY_DOC = '/usr/local/share/doc/gate/recovery.md';
+/** Turns Gate's service on: now, and at every boot with the boot lock (decision 21). */
+export const ENABLE = 'sudo systemctl enable --now gated gate-lock';
 
 /** Shown instead of the map until the app has heard from the Gate service. */
 export function ServiceDown({ status }: { status: ServiceStatus }) {
@@ -28,6 +29,40 @@ export function ServiceDown({ status }: { status: ServiceStatus }) {
     );
   }
   const system = sock === SYSTEM_SOCKET;
+  // Installed, never turned on (a package starts nothing, decision 21): not a
+  // service that went down, so none of that screen's warnings apply.
+  if (system && (status.unit === 'disabled' || status.unit === 'not-found')) {
+    const missing = status.unit === 'not-found';
+    return (
+      <div className="service-down" role="alert">
+        <div className="service-down-card">
+          <div className="service-down-title">
+            <span className="status-dot" aria-hidden="true" />
+            {missing ? "Gate's service isn't installed" : "Gate's service isn't turned on yet"}
+          </div>
+          <p className="hint">
+            The window controls Gate, but the routing itself is done by a background service,{' '}
+            <span className="mono">gated</span>.{' '}
+            {missing
+              ? 'It comes with the Gate package: install that (not only this app), then turn it on.'
+              : 'It was installed without starting, so nothing is routed or blocked until you turn it on.'}
+          </p>
+          {!missing && (
+            <div className="field">
+              <span className="label">Turn it on</span>
+              <code className="service-down-cmd">{ENABLE}</code>
+              <span className="hint">
+                Starts it now and at every boot. Until Gate is up at boot, your session's traffic waits (the boot lock), so
+                nothing leaks before its rules are in. You start on Allow direct: nothing is blocked until you choose
+                to. Gate continues here as soon as the service is up. If it ever blocks too much:{' '}
+                <span className="mono">{status.recoveryDoc}</span>.
+              </span>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
   return (
     <div className="service-down" role="alert">
       <div className="service-down-card">
@@ -51,7 +86,7 @@ export function ServiceDown({ status }: { status: ServiceStatus }) {
               <code className="service-down-cmd">{REMOVE_RULES}</code>
               <span className="hint">
                 Takes all of Gate's rules out until the service starts again. To keep it from starting at
-                all: <span className="mono">{DISABLE}</span>. More in <span className="mono">{RECOVERY_DOC}</span>.
+                all: <span className="mono">{DISABLE}</span>. More in <span className="mono">{status.recoveryDoc}</span>.
               </span>
             </div>
           </>

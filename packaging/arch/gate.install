@@ -1,0 +1,14 @@
+# pacman's hooks for Gate (decision 21); the work is in package-hook.
+
+post_install() {
+  /usr/lib/gate/package-hook installed
+}
+
+post_upgrade() {
+  /usr/lib/gate/package-hook upgraded
+}
+
+pre_remove() {
+  # pacman goes on even if this fails: package-hook says what's left.
+  /usr/lib/gate/package-hook removing || true
+}

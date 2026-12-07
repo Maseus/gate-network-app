@@ -26,7 +26,7 @@ fn words(text: &str, key: &str) -> Vec<String> {
 #[test]
 fn gated_enforces_and_never_gives_up() {
     let u = unit("gated.service");
-    assert_eq!(values(&u, "ExecStart"), ["/usr/local/bin/gated --enforce"]);
+    assert_eq!(values(&u, "ExecStart"), ["/usr/bin/gated --enforce"]);
     assert_eq!(values(&u, "StartLimitIntervalSec"), ["0"], "systemd's default gives up after 5 starts");
     assert_eq!(values(&u, "Restart"), ["always"]);
     assert_eq!(values(&u, "RestartMaxDelaySec"), ["60"]);
@@ -53,7 +53,7 @@ fn gated_enforces_and_never_gives_up() {
 #[test]
 fn the_lock_comes_before_the_network() {
     let u = unit("gate-lock.service");
-    assert_eq!(values(&u, "ExecStart"), ["/usr/local/bin/gated --boot-lock"]);
+    assert_eq!(values(&u, "ExecStart"), ["/usr/bin/gated --boot-lock"]);
     assert_eq!(values(&u, "DefaultDependencies"), ["no"]);
     let before = words(&u, "Before");
     assert!(before.contains(&"network-pre.target".to_string()) && before.contains(&"gated.service".to_string()), "{before:?}");
@@ -73,6 +73,6 @@ fn systemd_accepts_both() {
     };
     let err = String::from_utf8_lossy(&out.stderr);
     // A binary not installed yet is fine; anything about the units' own lines isn't.
-    let real: Vec<&str> = err.lines().filter(|l| !l.contains("/usr/local/bin/gated") && !l.trim().is_empty()).collect();
+    let real: Vec<&str> = err.lines().filter(|l| !l.contains("/usr/bin/gated") && !l.trim().is_empty()).collect();
     assert!(real.is_empty(), "{err}");
 }
