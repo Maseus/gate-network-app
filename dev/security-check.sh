@@ -22,6 +22,7 @@ UID_=$(id -u "$U")
 SLICE=/sys/fs/cgroup/user.slice/user-$UID_.slice/user@$UID_.service/app.slice
 ODD="$SLICE/gate-security-check\"x;y.scope"
 HELD=()
+ROOT_HAD_STATE=$([[ -e /var/lib/gate/0 ]] && echo 1)
 pass=0 fail=0
 
 say()  { printf '\n\033[1m== %s\033[0m\n' "$*"; }
@@ -34,6 +35,13 @@ wait_until() { local n=$1; shift; for _ in $(seq "$n"); do "$@" && return 0; sle
 cleanup() {
   for p in "${HELD[@]}"; do kill "$p" 2>/dev/null; done
   [[ -d $ODD ]] && rmdir "$ODD" 2>/dev/null
+  # The root check (section 4) makes gated keep settings for uid 0. If this
+  # run made them, remove them; gated saves every user on stop, so with it
+  # stopped (its rules stay in meanwhile).
+  if [[ -z $ROOT_HAD_STATE && -e $STATE/0 ]]; then
+    systemctl stop gated && rm -rf -- "${STATE:?}/0" && systemctl start gated
+    [[ -e $STATE/0 ]] && echo "  NOTE couldn't remove $STATE/0 (root's settings from this check)"
+  fi
 }
 trap cleanup EXIT
 
@@ -89,7 +97,9 @@ done
 say "3. Who gated serves (8.4)"
 out=$(runuser -u nobody -- "$GATECTL" status 2>&1)
 check "nobody (a system account) is refused: ${out#*gated.sock: }" grep -q "login users only" <<<"$out"
-check "you ($U) are served" runuser -u "$U" -- "$GATECTL" status >/dev/null
+# (A `>/dev/null` after `check` would swallow its PASS/FAIL line too.)
+user_served() { runuser -u "$U" -- "$GATECTL" status >/dev/null 2>&1; }
+check "you ($U) are served" user_served
 
 say "4. One user can't hold every connection (8.4)"
 for _ in $(seq 8); do
@@ -100,7 +110,8 @@ done
 sleep 1
 out=$(runuser -u "$U" -- "$GATECTL" status 2>&1)
 check "with 8 of yours open, one more is refused: ${out#*gated.sock: }" grep -q "too many connections from you" <<<"$out"
-check "root (another uid) still gets in" "$GATECTL" status >/dev/null
+root_served() { "$GATECTL" status >/dev/null 2>&1; }
+check "root (another uid) still gets in" root_served
 for p in "${HELD[@]}"; do kill "$p" 2>/dev/null; done
 HELD=()
 served() { runuser -u "$U" -- "$GATECTL" status >/dev/null 2>&1; }
@@ -114,7 +125,8 @@ if runuser -u "$U" -- mkdir "$ODD"; then
   sleep 2
   refused=$(journalctl -u gated --since "$since" --no-pager -q | grep -c "not a cgroup path" || true)
   check "and its rules still apply (no refused ruleset since)" test "$refused" = 0
-  check "Gate's table is in" nft list table inet gate >/dev/null
+  table_in() { nft list table inet gate >/dev/null 2>&1; }
+  check "Gate's table is in" table_in
   rmdir "$ODD"
 else
   bad "couldn't make the test cgroup in $SLICE"
