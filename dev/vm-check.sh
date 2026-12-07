@@ -201,6 +201,8 @@ build_package() {
     say "Building the Arch package here (makepkg, from HEAD)"
     (cd "$ROOT/packaging/arch" && makepkg -f --noconfirm --needed >"$CACHE/makepkg.log" 2>&1) \
       || { tail -30 "$CACHE/makepkg.log"; die "makepkg failed (log: $CACHE/makepkg.log)"; }
+    # makepkg writes pkgver()'s answer back into the PKGBUILD; put it back.
+    sed -i "s/^pkgver=.*/pkgver=$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)/" "$ROOT/packaging/arch/PKGBUILD"
     PACKAGE=$(ls -t "$ROOT"/packaging/arch/gate-*.pkg.tar.zst | head -1)
     ok "built $(basename "$PACKAGE")"
     return
