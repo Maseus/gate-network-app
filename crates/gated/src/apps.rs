@@ -8,7 +8,11 @@
 //!   system ones). That's checked on the open file, so a symlink to a file the
 //!   user can't read (`/etc/shadow`) is refused, however it's reached,
 //! - files are opened non-blocking (a FIFO can't stall gated) and capped at
-//!   64 KB.
+//!   64 KB,
+//! - and opened with the directory owner's file-system identity (8.4,
+//!   `setfsuid`/`setfsgid`, this thread only): the kernel then checks the
+//!   user's own permissions, and root's `CAP_DAC_OVERRIDE` plays no part,
+//!   so gated can only open what that user could open themselves.
 //!
 //! The installed unit can't see /home yet (`ProtectHome=yes`); it needs
 //! `ProtectHome=read-only` once gated uses this (4.5).
@@ -24,11 +28,13 @@ use std::path::{Path, PathBuf};
 
 const MAX_BYTES: u64 = 64 * 1024;
 
-/// A `share` directory (holding `applications/`) and who must own its files.
+/// A `share` directory (holding `applications/`), who must own its files,
+/// and whose identity they're opened with (`owner` and `group`).
 #[derive(Clone, Debug)]
 pub struct DataDir {
     pub path: PathBuf,
     pub owner: u32,
+    pub group: u32,
 }
 
 /// Where `uid`'s desktop files are, most important first (XDG base dirs,
@@ -37,18 +43,50 @@ pub fn data_dirs(uid: u32) -> Vec<DataDir> {
     let mut dirs = vec![];
     if let Ok(Some(user)) = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid)) {
         let share = user.dir.join(".local/share");
-        dirs.push(DataDir { path: share.join("flatpak/exports/share"), owner: uid });
-        dirs.push(DataDir { path: share, owner: uid });
+        let group = user.gid.as_raw();
+        dirs.push(DataDir { path: share.join("flatpak/exports/share"), owner: uid, group });
+        dirs.push(DataDir { path: share, owner: uid, group });
     }
     for system in ["/var/lib/flatpak/exports/share", "/usr/local/share", "/usr/share"] {
-        dirs.push(DataDir { path: system.into(), owner: 0 });
+        dirs.push(DataDir { path: system.into(), owner: 0, group: 0 });
     }
     dirs
 }
 
+/// While alive, this thread opens files as `uid`/`gid` (see the module
+/// notes). Where gated can't switch (not root), nothing changes.
+struct FsIdentity {
+    uid: nix::unistd::Uid,
+    gid: nix::unistd::Gid,
+}
+
+impl FsIdentity {
+    fn become_(uid: u32, gid: u32) -> FsIdentity {
+        use nix::unistd::{setfsgid, setfsuid, Gid, Uid};
+        // The group first, while the thread is still root's.
+        let gid = setfsgid(Gid::from_raw(gid));
+        let uid = setfsuid(Uid::from_raw(uid));
+        FsIdentity { uid, gid }
+    }
+}
+
+impl Drop for FsIdentity {
+    fn drop(&mut self) {
+        // Back to root first: that also gives the thread its file
+        // capabilities back, which setting the group needs.
+        nix::unistd::setfsuid(self.uid);
+        nix::unistd::setfsgid(self.gid);
+    }
+}
+
 /// Reads `path` if it exists. Errors for anything the checks refuse.
-fn read_checked(path: &Path, owner: u32) -> io::Result<Option<String>> {
-    let mut f = match OpenOptions::new().read(true).custom_flags(libc_flags()).open(path) {
+fn read_checked(path: &Path, dir: &DataDir) -> io::Result<Option<String>> {
+    let owner = dir.owner;
+    let opened = {
+        let _as = FsIdentity::become_(dir.owner, dir.group);
+        OpenOptions::new().read(true).custom_flags(libc_flags()).open(path)
+    };
+    let mut f = match opened {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -80,7 +118,7 @@ pub fn lookup(dirs: &[DataDir], id: &str, locale: Option<&str>) -> Option<Deskto
     for dir in dirs {
         for rel in desktop::candidates(id) {
             let path = dir.path.join("applications").join(&rel);
-            match read_checked(&path, dir.owner) {
+            match read_checked(&path, dir) {
                 Ok(Some(text)) => return desktop::parse(&text, locale),
                 Ok(None) => {}
                 Err(e) => eprintln!("gated: not using {}: {e}", path.display()),
@@ -152,6 +190,10 @@ mod tests {
         nix::unistd::getuid().as_raw()
     }
 
+    fn my_group() -> u32 {
+        nix::unistd::getgid().as_raw()
+    }
+
     /// A "user" and a "system" share dir, both owned by the test's user.
     fn dirs(name: &str) -> (Tmp, Vec<DataDir>) {
         let root = std::env::temp_dir().join(format!("gate-apps-{name}-{}", std::process::id()));
@@ -159,7 +201,7 @@ mod tests {
         for d in ["user/applications", "system/applications"] {
             fs::create_dir_all(root.join(d)).unwrap();
         }
-        let dirs = vec![DataDir { path: root.join("user"), owner: me() }, DataDir { path: root.join("system"), owner: me() }];
+        let dirs = vec![DataDir { path: root.join("user"), owner: me(), group: my_group() }, DataDir { path: root.join("system"), owner: me(), group: my_group() }];
         (Tmp(root), dirs)
     }
 
@@ -193,7 +235,7 @@ mod tests {
         let apps = t.0.join("user/applications");
         // A link to a root-owned file: refused on the opened file's owner.
         std::os::unix::fs::symlink("/etc/os-release", apps.join("evil.desktop")).unwrap();
-        assert!(read_checked(&apps.join("evil.desktop"), me()).is_err());
+        assert!(read_checked(&apps.join("evil.desktop"), &d[0]).is_err());
         assert_eq!(lookup(&d, "evil", None), None);
         // Files owned by someone else than the directory's owner.
         fs::write(apps.join("theirs.desktop"), entry("Theirs")).unwrap();

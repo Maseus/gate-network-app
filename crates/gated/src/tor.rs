@@ -78,11 +78,7 @@ impl TorSetup {
     /// and gated can switch to it.
     pub fn new(run_dir: PathBuf, data_dir: PathBuf) -> TorSetup {
         let binary = ["/usr/bin/tor", "/usr/sbin/tor", "/usr/local/bin/tor"].iter().map(PathBuf::from).find(|p| p.exists()).unwrap_or_else(|| PathBuf::from("/usr/bin/tor"));
-        let user = nix::unistd::User::from_name("tor")
-            .ok()
-            .flatten()
-            .map(|u| (u.uid.as_raw(), u.gid.as_raw()))
-            .filter(|(uid, gid)| can_become(*uid, *gid));
+        let user = crate::spawn::system_user("tor");
         TorSetup { binary, run_dir, data_dir, user, connect_timeout: CONNECT_TIMEOUT, down_after: Duration::from_secs(15) }
     }
 
@@ -90,21 +86,6 @@ impl TorSetup {
     pub fn uid(&self) -> Option<u32> {
         self.user.map(|(u, _)| u)
     }
-}
-
-/// Whether gated can switch to `uid`/`gid`: it's root, and both exist in
-/// its user namespace (always, outside one; `unshare -r` maps only root,
-/// a sandbox with subordinate ids maps more).
-fn can_become(uid: u32, gid: u32) -> bool {
-    let mapped = |file: &str, id: u32| {
-        std::fs::read_to_string(file).is_ok_and(|m| {
-            m.lines().any(|l| {
-                let f: Vec<u64> = l.split_whitespace().filter_map(|n| n.parse().ok()).collect();
-                f.len() == 3 && (f[0]..f[0] + f[2]).contains(&(id as u64))
-            })
-        })
-    };
-    nix::unistd::geteuid().is_root() && mapped("/proc/self/uid_map", uid) && mapped("/proc/self/gid_map", gid)
 }
 
 // ---- Files ------------------------------------------------------------------------

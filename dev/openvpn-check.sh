@@ -170,8 +170,21 @@ if [[ -n $OVPN_PID ]]; then
 else
   bad "no openvpn process found"
 fi
-grep -q '^up\|^script-security\|^route \|^redirect-gateway' "$TMP/ovpn/$IFACE.ovpn" 2>/dev/null && bad "the profile openvpn got still has scripts or routes" \
-  || ok "the profile openvpn got has no scripts, routes or DNS options"
+# (8.4: the profile moved into a directory per tunnel, openvpn's own.)
+PROFILE_GOT=$TMP/ovpn/$IFACE/profile.ovpn
+if [[ ! -f $PROFILE_GOT ]]; then
+  bad "no profile at $PROFILE_GOT to look at"
+elif grep -q '^up\|^script-security\|^route \|^redirect-gateway' "$PROFILE_GOT"; then
+  bad "the profile openvpn got still has scripts or routes"
+else
+  ok "the profile openvpn got has no scripts, routes or DNS options"
+fi
+if [[ -n ${OVPN_PID:-} ]]; then
+  want_user=$(getent passwd openvpn >/dev/null && echo openvpn || echo nobody)
+  [[ $(ps -o user= -p "$OVPN_PID") == "$want_user" ]] && ok "openvpn runs as $want_user (8.4)" || bad "openvpn runs as $(ps -o user= -p "$OVPN_PID"), not $want_user"
+  [[ $(awk '/^CapEff/{print $2}' /proc/"$OVPN_PID"/status) == 0000000000001000 ]] && ok "openvpn holds CAP_NET_ADMIN alone" \
+    || bad "openvpn's capabilities: $(capsh --decode="$(awk '/^CapEff/{print $2}' /proc/"$OVPN_PID"/status)")"
+fi
 [[ $(cat /proc/sys/net/ipv4/conf/"$IFACE"/rp_filter) == 2 && $(cat /proc/sys/net/ipv4/conf/"$IFACE"/route_localnet) == 1 ]] \
   && ok "rp_filter=2, route_localnet=1 on $IFACE" || bad "sysctls on $IFACE are wrong"
 grep -q '^default .*table' <<<"$(ip -4 route show table all dev "$IFACE")" && ok "the route's own table sends to $IFACE" || bad "no default route to $IFACE in Gate's table"

@@ -44,12 +44,27 @@ fn sandbox_openvpn() {
             return eprintln!("SKIPPED: no {tool}");
         }
     }
-    let out = Command::new("unshare")
-        .arg("-rn")
-        .arg(std::env::current_exe().unwrap())
-        .args(["--exact", "in_sandbox", "--nocapture", "--test-threads=1"])
-        .env(INNER, "1")
-        .output();
+    // With subordinate ids mapped (`--map-auto`) the `openvpn` user exists
+    // in the sandbox and gated, root there, runs openvpn as it (8.4), as a
+    // real gated does; without them, only root is mapped and openvpn runs
+    // as root.
+    let run = |args: &[&str]| {
+        Command::new("unshare")
+            .args(args)
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "in_sandbox", "--nocapture", "--test-threads=1"])
+            .env(INNER, "1")
+            .output()
+    };
+    let mut own_user = true;
+    let out = match run(&["--map-auto", "--map-root-user", "-n"]) {
+        Ok(o) if String::from_utf8_lossy(&o.stderr).contains("newuidmap") || String::from_utf8_lossy(&o.stderr).contains("subordinate") => {
+            eprintln!("NOTE: no subordinate ids; openvpn runs as root in this run");
+            own_user = false;
+            run(&["-rn"])
+        }
+        other => other,
+    };
     let out = match out {
         Ok(o) => o,
         Err(e) if !require() => return eprintln!("SKIPPED: no unshare ({e})"),
@@ -60,6 +75,9 @@ fn sandbox_openvpn() {
         return eprintln!("SKIPPED: {text}");
     }
     assert!(out.status.success() && text.contains("1 passed") && text.contains("all checks passed"), "{text}");
+    if own_user && nix::unistd::User::from_name("openvpn").ok().flatten().is_some() {
+        assert!(text.contains("openvpn runs as Some("), "with subordinate ids mapped, openvpn should run as its own user:\n{text}");
+    }
 }
 
 // ---- Helpers ---------------------------------------------------------------
@@ -315,6 +333,8 @@ fn in_sandbox() {
     let _tidy = Tidy(vec![dir.clone(), run_dir.clone()]);
     let mut setup = OvpnSetup::new(run_dir.clone());
     setup.connect_timeout = Duration::from_secs(4);
+    let own_user = setup.user;
+    println!("openvpn runs as {own_user:?}");
     let down_after = Duration::from_millis(1500);
     let driver = Arc::new(TunnelDriver::new(UID, Arc::clone(&slots), stats, Store::for_user(&state, UID).configs()).with_health(HealthConfig::quick(down_after)).with_ovpn(setup));
 
@@ -328,6 +348,20 @@ fn in_sandbox() {
     let index = iface_up(&iface).expect("the tunnel device is up");
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(gate_openvpns().len(), 1, "openvpn outlived the thread that started it");
+    // 8.4: as its own user, with CAP_NET_ADMIN alone.
+    if let Some((uid, _)) = own_user {
+        let status = std::fs::read_to_string(format!("/proc/{}/status", gate_openvpns()[0])).unwrap();
+        let field = |name: &str| status.lines().find_map(|l| l.strip_prefix(name)).unwrap().split_whitespace().map(String::from).collect::<Vec<_>>();
+        assert_eq!(field("Uid:"), vec![uid.to_string(); 4], "openvpn's uids");
+        for set in ["CapEff:", "CapPrm:", "CapAmb:"] {
+            assert_eq!(field(set), vec!["0000000000001000"], "{set} is CAP_NET_ADMIN alone");
+        }
+        assert_eq!(field("Groups:"), Vec::<String>::new(), "no supplementary groups");
+        let run_mode = std::fs::metadata(&run_dir).unwrap();
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&run_mode.permissions()) & 0o777, 0o711);
+        let dir = std::fs::metadata(run_dir.join(&iface)).unwrap();
+        assert_eq!(std::os::unix::fs::MetadataExt::uid(&dir), uid, "its directory is its own");
+    }
     let link = ip(&format!("-d -o link show dev {iface}"));
     assert!(link.contains("tun") && link.contains("mtu 1500"), "the server's last tun-mtu wins: {link}");
     let addrs = ip(&format!("-o addr show dev {iface}"));

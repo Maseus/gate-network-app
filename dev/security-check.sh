@@ -90,9 +90,14 @@ check "systemd-analyze security: ${score:-?} (3.2 when written; at most 3.5)" aw
 for p in $(pgrep -P "$PID" -x tor); do
   check "tor (pid $p) runs as the tor user" test "$(ps -o user= -p "$p")" = tor
 done
-for p in $(pgrep -P "$PID" -x openvpn); do
-  info "openvpn (pid $p) runs as $(ps -o user= -p "$p") with gated's capabilities (a recommendation in section 5)"
+ovpn_user=$(getent passwd openvpn >/dev/null && echo openvpn || echo nobody)
+ovpns=$(pgrep -P "$PID" -x openvpn)
+[[ -n $ovpns ]] || info "no OpenVPN route connected: connect one in Gate and run this again to check openvpn's privileges"
+for p in $ovpns; do
+  check "openvpn (pid $p) runs as $ovpn_user" test "$(ps -o user= -p "$p")" = "$ovpn_user"
+  check "  with CAP_NET_ADMIN alone" test "$(awk '/^CapEff/{print $2}' /proc/"$p"/status)" = 0000000000001000
 done
+check "/run/gate/ovpn (if there) is 0711 root" bash -c '[[ ! -e /run/gate/ovpn || $(stat -c "%a %U" /run/gate/ovpn) == "711 root" ]]'
 
 say "3. Who gated serves (8.4)"
 out=$(runuser -u nobody -- "$GATECTL" status 2>&1)

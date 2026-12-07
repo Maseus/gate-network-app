@@ -49,12 +49,15 @@ RestartMaxDelaySec=60
 # ---- Sandbox -----------------------------------------------------------------
 # What enforcing needs, and nothing else:
 #   CAP_NET_ADMIN    nftables, routing, WireGuard, tun devices, SO_MARK
-#   CAP_SETUID/GID   tor runs as the tor user (7.4)
-#   CAP_CHOWN        handing tor its directories
+#   CAP_SETUID/GID   tor runs as the tor user (7.4), openvpn as the openvpn
+#                    user with CAP_NET_ADMIN alone (8.4); desktop files are
+#                    opened with their user's file-system identity (8.4)
+#   CAP_CHOWN        handing tor and openvpn their directories
 #   CAP_FOWNER       re-securing them once they're tor's
-#   CAP_DAC_OVERRIDE tor's control socket and run directory are tor's (0700);
-#                    also reading users' desktop files (4.5) in 0700 homes
-#   CAP_KILL         stopping tor, which runs as another user
+#   CAP_DAC_OVERRIDE tor's and openvpn's directories and control sockets are
+#                    theirs (0700). Not for users' homes: those are read as
+#                    the user (8.4)
+#   CAP_KILL         stopping tor and openvpn, which run as other users
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_SETUID CAP_SETGID CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_KILL
 AmbientCapabilities=
 NoNewPrivileges=yes

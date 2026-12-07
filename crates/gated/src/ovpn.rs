@@ -66,9 +66,14 @@ const DEFAULT_MTU: u16 = 1500;
 #[derive(Clone, Debug)]
 pub struct OvpnSetup {
     pub binary: PathBuf,
-    /// A root-only directory for the rebuilt profiles and management
-    /// sockets. Socket paths must fit in 108 bytes.
+    /// Root's (0711), holding one directory per tunnel, the user's (0700),
+    /// with the rebuilt profile and the management socket. Socket paths must
+    /// fit in 108 bytes.
     pub run_dir: PathBuf,
+    /// Who openvpn runs as (8.4), with `CAP_NET_ADMIN` only: the `openvpn`
+    /// user, else `nobody`. `None` where gated can't switch users (a
+    /// sandbox mapping only root): then openvpn runs as gated does.
+    pub user: Option<(u32, u32)>,
     pub connect_timeout: Duration,
 }
 
@@ -80,7 +85,8 @@ impl OvpnSetup {
             .map(PathBuf::from)
             .find(|p| p.exists())
             .unwrap_or_else(|| PathBuf::from("/usr/bin/openvpn"));
-        OvpnSetup { binary, run_dir, connect_timeout: CONNECT_TIMEOUT }
+        let user = crate::spawn::system_user("openvpn").or_else(|| crate::spawn::system_user("nobody"));
+        OvpnSetup { binary, run_dir, user, connect_timeout: CONNECT_TIMEOUT }
     }
 }
 
@@ -98,9 +104,19 @@ pub fn command(setup: &OvpnSetup, profile_path: &Path, iface: &str, socket: &Pat
     c.args(["--verb", "3", "--suppress-timestamps"]);
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     c.env_clear().env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin");
-    // SAFETY: die_with_parent only calls prctl, which is async-signal-safe.
+    let user = setup.user;
+    // SAFETY: only async-signal-safe calls (prctl, setgroups, setgid,
+    // setuid, capset).
     unsafe {
-        c.pre_exec(crate::spawn::die_with_parent);
+        c.pre_exec(move || {
+            // openvpn parses what a server on the internet sends: if that
+            // ever goes wrong, it holds no more than its tun device needs.
+            if let Some((uid, gid)) = user {
+                crate::spawn::become_with_net_admin(uid, gid)?;
+            }
+            // After the change of user: the kernel clears it on one.
+            crate::spawn::die_with_parent()
+        });
     }
     c
 }
@@ -170,7 +186,8 @@ fn read_management(stream: UnixStream, tx: Sender<Event>) {
 /// goes with it).
 pub struct Session {
     child: Child,
-    files: [PathBuf; 2],
+    /// The tunnel's directory under `run_dir`.
+    dir: PathBuf,
     mgmt: UnixStream,
     pub iface: String,
     pub index: u32,
@@ -185,9 +202,7 @@ pub struct Session {
 impl Drop for Session {
     fn drop(&mut self) {
         stop(&mut self.child, Some(&mut self.mgmt));
-        for f in &self.files {
-            let _ = std::fs::remove_file(f);
-        }
+        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -217,6 +232,24 @@ fn write_private(path: &Path, text: &str) -> io::Result<()> {
     f.write_all(text.as_bytes())
 }
 
+/// A fresh directory for `iface`'s openvpn, the user's and private, under
+/// `run_dir` (root's, 0711: openvpn's user may pass through, not list).
+fn tunnel_dir(setup: &OvpnSetup, iface: &str) -> io::Result<PathBuf> {
+    std::fs::DirBuilder::new().recursive(true).mode(0o711).create(&setup.run_dir)?;
+    std::fs::set_permissions(&setup.run_dir, std::os::unix::fs::PermissionsExt::from_mode(0o711))?;
+    let dir = setup.run_dir.join(iface);
+    // Only gated writes in run_dir, so this is an earlier life's leftover.
+    match std::fs::remove_dir_all(&dir) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    if let Some((uid, gid)) = setup.user {
+        std::os::unix::fs::chown(&dir, Some(uid), Some(gid))?;
+    }
+    Ok(dir)
+}
+
 /// Starts openvpn for `profile` on `iface` and waits until it's connected,
 /// then gives the device its address. On failure nothing is left running.
 pub fn connect(setup: &OvpnSetup, profile: &Profile, creds: Option<&Credentials>, iface: &str) -> Result<Session, Fail> {
@@ -224,23 +257,18 @@ pub fn connect(setup: &OvpnSetup, profile: &Profile, creds: Option<&Credentials>
         return Err((ErrorKind::Auth, "Enter the username and password for this profile".into()));
     }
     let cfg = |e: io::Error| (ErrorKind::Config, e.to_string());
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&setup.run_dir)
-        .map_err(|e| (ErrorKind::Config, format!("can't create {}: {e}", setup.run_dir.display())))?;
-    let profile_path = setup.run_dir.join(format!("{iface}.ovpn"));
-    let socket = setup.run_dir.join(format!("{iface}.sock"));
-    let _ = std::fs::remove_file(&socket);
+    let dir = tunnel_dir(setup, iface).map_err(|e| (ErrorKind::Config, format!("can't create openvpn's directory under {}: {e}", setup.run_dir.display())))?;
+    let profile_path = dir.join("profile.ovpn");
+    let socket = dir.join("mgmt.sock");
     write_private(&profile_path, &profile.render()).map_err(cfg)?;
-    let files = [profile_path.clone(), socket.clone()];
+    if let Some((uid, gid)) = setup.user {
+        std::os::unix::fs::chown(&profile_path, Some(uid), Some(gid)).map_err(cfg)?;
+    }
     let cleanup = |child: Option<&mut Child>| {
         if let Some(c) = child {
             stop(c, None);
         }
-        for f in &files {
-            let _ = std::fs::remove_file(f);
-        }
+        let _ = std::fs::remove_dir_all(&dir);
     };
 
     let mut child = match crate::spawn::spawn(command(setup, &profile_path, iface, &socket)) {
@@ -274,7 +302,7 @@ pub fn connect(setup: &OvpnSetup, profile: &Profile, creds: Option<&Credentials>
     let failure = Arc::new(Mutex::new(None));
     let mut session = Session {
         child,
-        files: [profile_path, socket],
+        dir,
         mgmt,
         iface: iface.to_string(),
         index: 0,

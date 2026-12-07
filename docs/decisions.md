@@ -317,6 +317,18 @@ The panel says which rule applied, e.g. "via group Browsers". Moving a single ap
 
 **Rejected:** one shared allowance for all users (one user could still use it all up); a `gate` group (decision 11's reasons).
 
+## 20. What openvpn and desktop-file reading may do (2026-12-07)
+
+**Problem (the 8.4 review's two recommendations, docs/security.md section 5):** openvpn, which parses what a server on the internet sends, ran as root with all seven of gated's capabilities; and `CAP_DAC_OVERRIDE` reached into users' homes for their desktop files.
+
+**Decision (the user asked for both):**
+
+- **openvpn runs as the `openvpn` user** (Arch's and Fedora's openvpn packages create it), **else `nobody`**, with no supplementary groups and `CAP_NET_ADMIN` alone, ambient so it survives the exec and openvpn's reconnects. Its profile and management socket are in a 0700 directory of its own under `/run/gate/ovpn` (0711). Under `nobody`, other `nobody` processes could signal it (a dropped tunnel, fail closed) but not trace it (they lack its capability); packaging (8.5) may add a user of Gate's own where the distribution has none.
+- **Desktop files are opened with their user's file-system identity** (`setfsuid`/`setfsgid`, on the reading thread only, switched back at once), so the kernel applies the user's own permissions. gated has no supplementary groups, so nothing of root's is left in that check.
+- `CAP_DAC_OVERRIDE` stays, for tor's and openvpn's own 0700 directories and sockets.
+
+**Rejected:** openvpn's own `--user` (drops `CAP_NET_ADMIN` after setup, so reconnects fail without `persist-tun`, which Gate leaves out); keeping uid 0 with fewer capabilities (root still owns `/var/lib/gate`, so it could read every user's keys).
+
 ---
 
 **Validated (2026-11-20):** `spikes/netroute/` exercised decisions 1–3 on the dev machine (15/15 passed): cgroup-based per-app routing, fail closed when a tunnel dies, and pinning of running connections on a route change. Implementation rules are in `spikes/netroute/FINDINGS.md`. The two issues it left open were decided as 9 (DNS) and 10 (LAN).
