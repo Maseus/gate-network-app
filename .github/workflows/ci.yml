@@ -85,6 +85,11 @@ jobs:
       - name: What ran
         if: always()
         run: |
+          if [[ ! -f test.log ]]; then
+            echo "### Tests" >> "$GITHUB_STEP_SUMMARY"
+            echo "- the Rust tests didn't run (an earlier step failed)" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           skipped=$(grep -c '^SKIPPED' test.log || true)
           echo "Skipped tests: $skipped"
           grep '^SKIPPED' test.log | sort | uniq -c || true
