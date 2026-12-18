@@ -339,7 +339,8 @@ tor)
   who=$(ps -o user:32= -p "${P:-0}")
   check "tor runs as its own user (is: ${who:-not found})" grep -Eqx 'tor|debian-tor|toranon' <<<"$who"
   check "tor holds no capabilities" test "$(awk '/^CapEff/{print $2}' "/proc/${P:-0}/status")" = 0000000000000000
-  exempt() { sudo nft list chain inet gate mark_out | grep -Eq "meta skuid (\"?$who\"?|$(id -u "$who")) return"; }
+  # (Not `nft | grep -q`: grep leaves early, nft's pipe breaks, pipefail fails it.)
+  exempt() { grep -Eq "meta skuid (\"?$who\"?|$(id -u "$who")) return" <<<"$(sudo nft list chain inet gate mark_out)"; }
   check "Gate's rules leave tor's own connections alone" wait_until 10 exempt
   check "cli:curl moved to the route" gatectl send "{\"cmd\":\"moveApp\",\"appId\":\"$(record cli:curl)\",\"routeId\":\"$ID\"}"
   wait_until 40 in_use; sleep 1
