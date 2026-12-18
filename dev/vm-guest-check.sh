@@ -7,6 +7,8 @@
 #   sudo vm-guest-check.sh enable          turn Gate on, as its message says
 #   vm-guest-check.sh routing              as the login user: an app is seen,
 #                                          Allow direct passes, Block blocks
+#   vm-guest-check.sh openvpn              as the login user: an OpenVPN route with the
+#                                          distribution's openvpn, to a server in the VM
 #   sudo vm-guest-check.sh rebooted        after a reboot: the boot lock, then gated
 #   sudo vm-guest-check.sh set-ipv6-off    adds ipv6.disable=1 to the kernel's command line
 #   sudo vm-guest-check.sh ipv6-off        after that boot: the ruleset loaded (8.0d)
@@ -80,6 +82,204 @@ routing)
   sleep 2
   code=$(gate run curl -s -o /dev/null -m 10 -w '%{http_code}' https://example.com || true)
   check "and the app reaches the internet again ($code)" reaches "$code"
+  ;;
+openvpn)
+  # The server runs in this VM, in a network namespace of its own: no
+  # account or outside server needed. Behind it, reachable only through
+  # the tunnel, are a web server (198.51.100.7, says who asked) and a DNS
+  # server that gives that address for every name.
+  [[ $EUID -ne 0 ]] || { bad "openvpn runs as the login user, not root"; finish; }
+  D=$(mktemp -d /tmp/gate-vpn.XXXX) NS=gatevpn ID=
+  chmod 755 "$D"
+  json() { gatectl json 2>/dev/null; }
+  field() { json | python3 -I -c 'import json,sys; r=next((r for r in json.load(sys.stdin)["routes"] if r["id"] == sys.argv[1]), {}); v=r.get(sys.argv[2]); print("" if v is None else v)' "$ID" "$1"; }
+  send() { gatectl send "$1" 2>&1; }
+  settled() { [[ $(field status) =~ ^(up|failed)$ ]]; }
+  is_up() { [[ $(field status) == up ]]; }
+  not_up() { [[ $(field status) =~ ^(failed|connecting)$ ]]; }
+  auth_failed() { [[ $(field status) == failed && $(field errorKind) == auth ]]; }
+  gate_openvpn() { pgrep -f -- '--dev gate-' | head -1; }
+  vpn_start() { sudo ip netns exec $NS "$D/ovpn-server" --config "$D/server.conf" >>"$D/server.log" 2>&1 </dev/null & }
+  vpn_stop() { sudo pkill -f -- "^$D/ovpn-server"; }
+  server_up() { grep -q 'inet 10\.8\.0\.1/' <<<"$(sudo ip -n $NS -o addr show 2>/dev/null)"; }
+  system_dns() { sha256sum /etc/resolv.conf; resolvectl dns 2>/dev/null | grep -v gate; }
+  tidy() {
+    for app in cli:curl cli:python3; do send "{\"cmd\":\"moveApp\",\"appId\":\"$app\",\"routeId\":null}" >/dev/null; done
+    [[ -n $ID ]] && send "{\"cmd\":\"deleteRoute\",\"id\":\"$ID\"}" >/dev/null
+    sudo ip netns pids $NS 2>/dev/null | xargs -r sudo kill 2>/dev/null
+    sleep 1
+    sudo ip netns del $NS 2>/dev/null
+    sudo rm -rf "$D"
+  }
+  trap tidy EXIT
+
+  BIN=$(PATH=$PATH:/usr/sbin command -v openvpn) || { bad "openvpn isn't installed"; finish; }
+  info "$("$BIN" --version | sed -n '1s/^\(OpenVPN [0-9.]*\).*/\1/p') ($BIN)"
+
+  # A CA, the server's certificate, a tls-crypt key, and both ends' files.
+  make_files() (
+    set -e
+    cd "$D"
+    umask 022
+    ec="-newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes"
+    openssl req -x509 $ec -keyout ca.key -out ca.crt -days 2 -subj /CN=gate-vm-ca
+    openssl req $ec -keyout srv.key -out srv.csr -subj /CN=server
+    printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\n' >ext
+    openssl x509 -req -in srv.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out srv.crt -days 2 -extfile ext
+    "$BIN" --genkey tls-crypt tc.key
+    # A copy under another name: SELinux (Fedora) may confine the packaged
+    # one. Gate's end runs the packaged one, confined as it comes.
+    cp "$BIN" ovpn-server
+    printf '#!/bin/sh\n{ read -r u; read -r p; } <"$1"\n[ "$u" = alice ] && [ "$p" = right-password ]\n' >check-pass
+    chmod 755 check-pass ovpn-server
+    cat >server.conf <<EOF
+dev tun0
+proto udp
+port 1194
+topology subnet
+server 10.8.0.0 255.255.255.0
+ca $D/ca.crt
+cert $D/srv.crt
+key $D/srv.key
+dh none
+tls-crypt $D/tc.key
+verify-client-cert none
+script-security 2
+auth-user-pass-verify $D/check-pass via-file
+username-as-common-name
+push "dhcp-option DNS 10.8.0.1"
+push "redirect-gateway def1"
+push "route 198.51.100.0 255.255.255.0"
+keepalive 1 4
+disable-dco
+verb 3
+EOF
+    {
+      printf 'client\ndev tun\nproto udp\nremote 192.0.2.1 1194\nnobind\nremote-cert-tls server\nauth-user-pass\n'
+      echo '<ca>'; cat ca.crt; echo '</ca>'
+      echo '<tls-crypt>'; cat tc.key; echo '</tls-crypt>'
+    } >client.ovpn
+    cat >behind.py <<'EOF'
+import http.server, socket, threading
+def dns():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("0.0.0.0", 53))
+    while True:
+        q, who = s.recvfrom(512)
+        end = q.index(0, 12) + 5
+        a = q[end - 4:end - 2] == b"\0\1"
+        r = q[:2] + b"\x81\x80\0\1" + (b"\0\1" if a else b"\0\0") + b"\0\0\0\0" + q[12:end]
+        if a:
+            r += b"\xc0\x0c\0\1\0\1\0\0\0\x05\0\4" + socket.inet_aton("198.51.100.7")
+        s.sendto(r, who)
+class Who(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = ("from " + self.client_address[0]).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+threading.Thread(target=dns, daemon=True).start()
+http.server.ThreadingHTTPServer(("198.51.100.7", 80), Who).serve_forever()
+EOF
+    # What an app does with a plain DNS lookup: ask resolv.conf's server.
+    cat >lookup.py <<'EOF'
+import socket
+ns = next(l.split()[1] for l in open("/etc/resolv.conf") if l.startswith("nameserver"))
+s = socket.socket(socket.AF_INET6 if ":" in ns else socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(5)
+s.sendto(b"\x47\x61\1\0\0\1\0\0\0\0\0\0\x0agate-check\4test\0\0\1\0\1", (ns, 53))
+print(socket.inet_ntoa(s.recv(512)[-4:]))
+EOF
+  )
+  make_files >"$D/setup.log" 2>&1
+  [[ -s $D/lookup.py ]] || { bad "couldn't make the test server's files: $(tail -3 "$D/setup.log")"; finish; }
+
+  sudo ip netns add $NS
+  sudo ip link add gatevpn0 type veth peer name eth0 netns $NS
+  sudo ip addr add 192.0.2.2/24 dev gatevpn0
+  sudo ip link set gatevpn0 up
+  sudo ip -n $NS link set lo up
+  sudo ip -n $NS addr add 198.51.100.7/32 dev lo
+  sudo ip -n $NS addr add 192.0.2.1/24 dev eth0
+  sudo ip -n $NS link set eth0 up
+  vpn_start
+  sudo ip netns exec $NS python3 "$D/behind.py" >"$D/behind.log" 2>&1 </dev/null &
+  wait_until 20 server_up || { bad "the check's own VPN server didn't start: $(tail -3 "$D/server.log")"; finish; }
+
+  MAIN=$(ip -4 route show table main)
+  DNS_BEFORE=$(system_dns)
+  app() { gate run curl -s -m 6 "$@" 2>/dev/null; }
+  check "policy Allow direct" gatectl send '{"cmd":"setPolicy","policy":"direct"}'
+  # Both apps have to be known before they can be moved.
+  app -o /dev/null https://example.com
+  gate run python3 -c 'import time; time.sleep(3)' >/dev/null 2>&1
+  got=$(app http://198.51.100.7/)
+  check "without the route, what's behind the server can't be reached${got:+ ($got)}" test -z "$got"
+
+  reply=$(python3 -I -c 'import json,sys; print(json.dumps({"cmd": "addRoute", "kind": "ovpn", "name": "VM check", "config": {"fileName": "client.ovpn", "text": open(sys.argv[1]).read()}}))' "$D/client.ovpn" | gatectl send - 2>&1)
+  ID=$(sed -n 's/^ok {"kind":"id","value":"\(.*\)"}$/\1/p' <<<"$reply")
+  [[ -n $ID ]] && ok "the profile was imported" || { bad "the import was refused: $reply"; finish; }
+  creds() { send "{\"cmd\":\"setCredentials\",\"id\":\"$ID\",\"credentials\":{\"username\":\"alice\",\"password\":\"$1\"}}" >/dev/null; }
+  creds wrong-password
+  send "{\"cmd\":\"connect\",\"id\":\"$ID\"}" >/dev/null
+  sleep 1
+  wait_until 80 settled
+  auth_failed && ok "a wrong password is a sign-in error" || bad "a wrong password gave $(field status) / $(field errorKind): $(field error)"
+  creds right-password
+  send "{\"cmd\":\"connect\",\"id\":\"$ID\"}" >/dev/null
+  wait_until 80 is_up && ok "the route is up with the right one" \
+    || { bad "the route isn't up: $(field status) / $(field errorKind): $(field error)"; finish; }
+
+  P=$(gate_openvpn)
+  if [[ -n $P ]]; then
+    want=$(getent passwd openvpn >/dev/null && echo openvpn || echo nobody)
+    who=$(ps -o user= -p "$P")
+    check "openvpn runs as $want (is: $who)" test "$who" = "$want"
+    check "openvpn holds CAP_NET_ADMIN alone" test "$(awk '/^CapEff/{print $2}' "/proc/$P/status")" = 0000000000001000
+  else
+    bad "no openvpn process of Gate's found"
+  fi
+  check "the main routing table is unchanged (pushed routes ignored)" test "$(ip -4 route show table main)" = "$MAIN"
+  check "the system's DNS is unchanged" test "$(system_dns)" = "$DNS_BEFORE"
+
+  for app in cli:curl cli:python3; do
+    check "$app moved to the route" gatectl send "{\"cmd\":\"moveApp\",\"appId\":\"$app\",\"routeId\":\"$ID\"}"
+  done
+  sleep 2
+  got=$(app http://198.51.100.7/)
+  check "the app's traffic goes through the tunnel (${got:-no answer})" grep -q '^from 10\.8\.0\.' <<<"$got"
+  got=$(gate run python3 "$D/lookup.py" 2>&1 | tail -1)
+  check "its DNS lookups go to the VPN's server ($got)" test "$got" = 198.51.100.7
+  # Where names are looked up through systemd-resolved, not port 53:
+  # decision 16's fix, as the app offers it.
+  fixed=
+  if grep -Eq '^hosts:.*\bresolve\b' /etc/nsswitch.conf; then
+    check "gated --dns-fix apply (this system's lookups go through systemd-resolved)" sudo gated --dns-fix apply
+    fixed=1
+  fi
+  got=$(app http://gate-check.test/)
+  check "it opens a site by name (${got:-no answer})" grep -q '^from 10\.8\.0\.' <<<"$got"
+  [[ -z $fixed ]] || check "gated --dns-fix undo" sudo gated --dns-fix undo
+  code=$(fetch)
+  check "apps not on the route still go out directly ($code)" reaches "$code"
+  sleep 6
+  check "still up after the first health checks ($(field latency) ms)" is_up
+
+  vpn_stop
+  wait_until 60 not_up && ok "the server stopped: the route is down" || bad "the server stopped, but the route is $(field status)"
+  code=$(app -o /dev/null -w '%{http_code}' https://1.1.1.1)
+  check "the app on it has no network, rather than going out directly ($code)" test "${code:-000}" = 000
+  code=$(curl -s -o /dev/null -m 10 -w '%{http_code}' https://1.1.1.1)
+  check "an app not on it reaches the same address ($code)" reaches "$code"
+  vpn_start
+  wait_until 180 is_up && ok "the server is back: the route reconnected by itself" || bad "no reconnect: $(field status): $(field error)"
+  got=$(app http://198.51.100.7/)
+  check "the app's traffic goes through it again (${got:-no answer})" grep -q '^from 10\.8\.0\.' <<<"$got"
+
+  send "{\"cmd\":\"disconnect\",\"id\":\"$ID\"}" >/dev/null
+  gone() { [[ -z $(gate_openvpn) ]] && ! grep -q ': gate-' <<<"$(ip -o link)"; }
+  check "disconnecting leaves no openvpn and no gate- interface" wait_until 20 gone
   ;;
 rebooted)
   check "gate-lock ran this boot" bash -c '[[ $(systemctl show -P ActiveState gate-lock) == active ]]'
