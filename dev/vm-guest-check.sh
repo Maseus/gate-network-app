@@ -22,7 +22,8 @@ pass=0 fail=0
 ok()   { echo "  PASS $*"; pass=$((pass+1)); }
 bad()  { echo "  FAIL $*"; fail=$((fail+1)); }
 info() { echo "  NOTE $*"; }
-check() { local what=$1; shift; if "$@" >/dev/null 2>&1; then ok "$what"; else bad "$what"; fi; }
+# A failed check shows the last line the command printed.
+check() { local what=$1 out; shift; if out=$("$@" 2>&1); then ok "$what"; else out=$(tail -1 <<<"$out"); bad "$what${out:+: $out}"; fi; }
 wait_until() { local n=$1; shift; for _ in $(seq "$n"); do "$@" >/dev/null 2>&1 && return 0; sleep 0.5; done; return 1; }
 finish() { echo "  ($PHASE: $pass passed, $fail failed)"; [[ $fail -eq 0 ]]; exit $?; }
 
@@ -94,6 +95,9 @@ openvpn)
   json() { gatectl json 2>/dev/null; }
   field() { json | python3 -I -c 'import json,sys; r=next((r for r in json.load(sys.stdin)["routes"] if r["id"] == sys.argv[1]), {}); v=r.get(sys.argv[2]); print("" if v is None else v)' "$ID" "$1"; }
   send() { gatectl send "$1" 2>&1; }
+  # Gate's own id for an app (commands take that, not `cli:curl`).
+  record() { json | python3 -I -c 'import json,sys; print(next((a["id"] for a in json.load(sys.stdin)["apps"] if a["appId"] == sys.argv[1]), ""))' "$1"; }
+  known() { [[ -n $(record cli:curl) && -n $(record cli:python3) ]]; }
   settled() { [[ $(field status) =~ ^(up|failed)$ ]]; }
   is_up() { [[ $(field status) == up ]]; }
   not_up() { [[ $(field status) =~ ^(failed|connecting)$ ]]; }
@@ -104,7 +108,7 @@ openvpn)
   server_up() { grep -q 'inet 10\.8\.0\.1/' <<<"$(sudo ip -n $NS -o addr show 2>/dev/null)"; }
   system_dns() { sha256sum /etc/resolv.conf; resolvectl dns 2>/dev/null | grep -v gate; }
   tidy() {
-    for app in cli:curl cli:python3; do send "{\"cmd\":\"moveApp\",\"appId\":\"$app\",\"routeId\":null}" >/dev/null; done
+    for app in cli:curl cli:python3; do send "{\"cmd\":\"moveApp\",\"appId\":\"$(record "$app")\",\"routeId\":null}" >/dev/null; done
     [[ -n $ID ]] && send "{\"cmd\":\"deleteRoute\",\"id\":\"$ID\"}" >/dev/null
     sudo ip netns pids $NS 2>/dev/null | xargs -r sudo kill 2>/dev/null
     sleep 1
@@ -214,6 +218,7 @@ EOF
   # Both apps have to be known before they can be moved.
   app -o /dev/null https://example.com
   gate run python3 -c 'import time; time.sleep(3)' >/dev/null 2>&1
+  check "gated knows both apps the check uses" wait_until 10 known
   got=$(app http://198.51.100.7/)
   check "without the route, what's behind the server can't be reached${got:+ ($got)}" test -z "$got"
 
@@ -221,6 +226,9 @@ EOF
   ID=$(sed -n 's/^ok {"kind":"id","value":"\(.*\)"}$/\1/p' <<<"$reply")
   [[ -n $ID ]] && ok "the profile was imported" || { bad "the import was refused: $reply"; finish; }
   creds() { send "{\"cmd\":\"setCredentials\",\"id\":\"$ID\",\"credentials\":{\"username\":\"alice\",\"password\":\"$1\"}}" >/dev/null; }
+  # Kept up, and retried, whether or not an app on it is running (a new
+  # route connects on demand).
+  check "set to Always" gatectl send "{\"cmd\":\"setConnectMode\",\"id\":\"$ID\",\"mode\":\"always\"}"
   creds wrong-password
   send "{\"cmd\":\"connect\",\"id\":\"$ID\"}" >/dev/null
   sleep 1
@@ -244,7 +252,7 @@ EOF
   check "the system's DNS is unchanged" test "$(system_dns)" = "$DNS_BEFORE"
 
   for app in cli:curl cli:python3; do
-    check "$app moved to the route" gatectl send "{\"cmd\":\"moveApp\",\"appId\":\"$app\",\"routeId\":\"$ID\"}"
+    check "$app moved to the route" gatectl send "{\"cmd\":\"moveApp\",\"appId\":\"$(record "$app")\",\"routeId\":\"$ID\"}"
   done
   sleep 2
   got=$(app http://198.51.100.7/)
