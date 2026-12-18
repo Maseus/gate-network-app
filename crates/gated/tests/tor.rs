@@ -94,6 +94,15 @@ fn sandbox_tor_as_its_own_user() {
     assert!(out.status.success() && text.contains("1 passed") && text.contains("own user: all checks passed"), "tor uid {}:\n{text}", tor.uid);
 }
 
+/// What a real tor without a network ends in after `secs`. tor 0.4.9 says
+/// why ("Network is unreachable"); 0.4.8 (Ubuntu 24.04) says nothing, even
+/// after 20 s: then it's where it stuck.
+fn no_network(error: &str, secs: u32) -> bool {
+    error
+        .strip_prefix(&format!("Tor couldn't reach the Tor network within {secs} s: "))
+        .is_some_and(|why| why.starts_with("Network is unreachable") || why.starts_with("stuck at 0%"))
+}
+
 /// tor's own user, whatever this distribution calls it.
 fn tor_user() -> Option<nix::unistd::User> {
     gated::tor::TOR_USERS.iter().find_map(|n| nix::unistd::User::from_name(n).ok().flatten())
@@ -140,7 +149,7 @@ fn in_sandbox_own_user() {
     // directory and control socket as its own user: the directories
     // above them let it through (0711), its own are its (0700).
     assert_eq!(e.0, ErrorKind::Network, "{e:?}");
-    assert!(e.1.contains("Network is unreachable"), "{}", e.1);
+    assert!(no_network(&e.1, 6), "{}", e.1);
     let uids = seen_rx.recv_timeout(Duration::from_secs(1)).expect("saw the tor process");
     assert!(uids.iter().all(|u| *u == tor.uid.as_raw()), "real, effective, saved and fs uid are tor's: {uids:?}");
     let data = dir.join("gate-tor/1000/r1");
@@ -271,12 +280,7 @@ fn in_sandbox() {
     let t = Instant::now();
     let e = d.connect(&route("r1", RouteStatus::Connecting)).unwrap_err();
     assert_eq!(e.0, ErrorKind::Network, "{e:?}");
-    // tor 0.4.9 says why ("Network is unreachable"); 0.4.8 (Ubuntu 24.04)
-    // says nothing without a network, even after 20 s: then it's where it
-    // stuck. Either is a network error, in time.
-    let prefix = "Tor couldn't reach the Tor network within 5 s: ";
-    let why = e.1.strip_prefix(prefix).unwrap_or_else(|| panic!("{}", e.1));
-    assert!(why.starts_with("Network is unreachable") || why.starts_with("stuck at 0%"), "{}", e.1);
+    assert!(no_network(&e.1, 5), "{}", e.1);
     assert!(t.elapsed() < Duration::from_secs(9), "{:?}", t.elapsed());
     wait_for("the real tor to exit", 5, || tors(&run).is_empty());
     assert!(!run.join(format!("{:04x}", slots.get(UID, "r1").unwrap().0)).exists(), "its run directory went too");
