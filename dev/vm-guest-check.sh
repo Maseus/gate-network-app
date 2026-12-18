@@ -100,6 +100,9 @@ openvpn)
   known() { [[ -n $(record cli:curl) && -n $(record cli:python3) ]]; }
   settled() { [[ $(field status) =~ ^(up|failed)$ ]]; }
   is_up() { [[ $(field status) == up ]]; }
+  # After a failure, a route carries traffic once it has been up for 10 s
+  # (decision 3); its apps are blocked until then.
+  in_use() { [[ $(field status) == up && $(field settling) == False ]]; }
   not_up() { [[ $(field status) =~ ^(failed|connecting)$ ]]; }
   auth_failed() { [[ $(field status) == failed && $(field errorKind) == auth ]]; }
   gate_openvpn() { pgrep -f -- '--dev gate-' | head -1; }
@@ -254,7 +257,8 @@ EOF
   for app in cli:curl cli:python3; do
     check "$app moved to the route" gatectl send "{\"cmd\":\"moveApp\",\"appId\":\"$(record "$app")\",\"routeId\":\"$ID\"}"
   done
-  sleep 2
+  check "in use after its 10 stable seconds (decision 3)" wait_until 40 in_use
+  sleep 1
   got=$(app http://198.51.100.7/)
   check "the app's traffic goes through the tunnel (${got:-no answer})" grep -q '^from 10\.8\.0\.' <<<"$got"
   got=$(gate run python3 "$D/lookup.py" 2>&1 | tail -1)
@@ -282,6 +286,8 @@ EOF
   check "an app not on it reaches the same address ($code)" reaches "$code"
   vpn_start
   wait_until 180 is_up && ok "the server is back: the route reconnected by itself" || bad "no reconnect: $(field status): $(field error)"
+  check "in use again after 10 stable seconds" wait_until 40 in_use
+  sleep 1
   got=$(app http://198.51.100.7/)
   check "the app's traffic goes through it again (${got:-no answer})" grep -q '^from 10\.8\.0\.' <<<"$got"
 
