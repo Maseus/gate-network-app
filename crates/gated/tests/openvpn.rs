@@ -333,7 +333,7 @@ fn in_sandbox() {
     let _tidy = Tidy(vec![dir.clone(), run_dir.clone()]);
     let mut setup = OvpnSetup::new(run_dir.clone());
     setup.connect_timeout = Duration::from_secs(4);
-    let own_user = setup.user;
+    let own_user = setup.installed().user;
     println!("openvpn runs as {own_user:?}");
     let down_after = Duration::from_millis(1500);
     let driver = Arc::new(TunnelDriver::new(UID, Arc::clone(&slots), stats, Store::for_user(&state, UID).configs()).with_health(HealthConfig::quick(down_after)).with_ovpn(setup));

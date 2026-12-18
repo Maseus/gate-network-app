@@ -64,31 +64,45 @@ const STOP_GRACE: Duration = Duration::from_secs(3);
 /// (openvpn's default).
 const DEFAULT_MTU: u16 = 1500;
 
-/// Where openvpn is, and where its per-route files go.
+/// Where openvpn may be, and where its per-route files go.
 #[derive(Clone, Debug)]
 pub struct OvpnSetup {
-    pub binary: PathBuf,
+    /// The places to look for openvpn, in order.
+    pub places: Vec<PathBuf>,
     /// Root's (0711), holding one directory per tunnel, the user's (0700),
     /// with the rebuilt profile and the management socket. Socket paths must
     /// fit in 108 bytes.
     pub run_dir: PathBuf,
+    pub connect_timeout: Duration,
+}
+
+/// The openvpn on this system. Looked up at every connect, not when gated
+/// starts: it's an optional package, so it (and its user) often arrives
+/// while gated runs. Debian's is in /usr/sbin, so a gated that had settled
+/// on /usr/bin before it was installed didn't find it until restarted
+/// (found by the Debian VM check, 2026-12-18).
+#[derive(Clone, Debug)]
+pub struct Installed {
+    pub binary: PathBuf,
     /// Who openvpn runs as (8.4), with `CAP_NET_ADMIN` only: the `openvpn`
     /// user, else `nobody`. `None` where gated can't switch users (a
     /// sandbox mapping only root): then openvpn runs as gated does.
     pub user: Option<(u32, u32)>,
-    pub connect_timeout: Duration,
 }
 
 impl OvpnSetup {
     /// openvpn from the usual places; files under `run_dir`.
     pub fn new(run_dir: PathBuf) -> OvpnSetup {
-        let binary = ["/usr/bin/openvpn", "/usr/sbin/openvpn", "/usr/local/sbin/openvpn", "/usr/local/bin/openvpn"]
-            .iter()
-            .map(PathBuf::from)
-            .find(|p| p.exists())
-            .unwrap_or_else(|| PathBuf::from("/usr/bin/openvpn"));
+        let places = ["/usr/bin/openvpn", "/usr/sbin/openvpn", "/usr/local/sbin/openvpn", "/usr/local/bin/openvpn"].map(PathBuf::from).to_vec();
+        OvpnSetup { places, run_dir, connect_timeout: CONNECT_TIMEOUT }
+    }
+
+    /// openvpn as it's installed right now. Where it's nowhere, the first
+    /// place: running that fails with an error that says so.
+    pub fn installed(&self) -> Installed {
+        let binary = self.places.iter().find(|p| p.exists()).or(self.places.first()).cloned().unwrap_or_else(|| PathBuf::from("/usr/bin/openvpn"));
         let user = crate::spawn::system_user("openvpn").or_else(|| crate::spawn::system_user("nobody"));
-        OvpnSetup { binary, run_dir, user, connect_timeout: CONNECT_TIMEOUT }
+        Installed { binary, user }
     }
 }
 
@@ -115,12 +129,12 @@ fn dns_updown_option(version: Option<(u32, u32)>) -> bool {
 }
 
 /// The command line (everything Gate sets comes after `--config`, so it wins).
-pub fn command(setup: &OvpnSetup, profile_path: &Path, iface: &str, socket: &Path) -> Command {
-    let mut c = Command::new(&setup.binary);
+pub fn command(openvpn: &Installed, profile_path: &Path, iface: &str, socket: &Path) -> Command {
+    let mut c = Command::new(&openvpn.binary);
     c.arg("--config").arg(profile_path);
     c.args(["--dev", iface, "--dev-type", "tun"]);
     c.args(["--route-nopull", "--route-noexec", "--ifconfig-noexec"]);
-    if dns_updown_option(openvpn_version(&setup.binary)) {
+    if dns_updown_option(openvpn_version(&openvpn.binary)) {
         c.args(["--dns-updown", "disable"]);
     }
     c.arg("--disable-dco");
@@ -131,7 +145,7 @@ pub fn command(setup: &OvpnSetup, profile_path: &Path, iface: &str, socket: &Pat
     c.args(["--verb", "3", "--suppress-timestamps"]);
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     c.env_clear().env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin");
-    let user = setup.user;
+    let user = openvpn.user;
     // SAFETY: only async-signal-safe calls (prctl, setgroups, setgid,
     // setuid, capset).
     unsafe {
@@ -261,7 +275,7 @@ fn write_private(path: &Path, text: &str) -> io::Result<()> {
 
 /// A fresh directory for `iface`'s openvpn, the user's and private, under
 /// `run_dir` (root's, 0711: openvpn's user may pass through, not list).
-fn tunnel_dir(setup: &OvpnSetup, iface: &str) -> io::Result<PathBuf> {
+fn tunnel_dir(setup: &OvpnSetup, user: Option<(u32, u32)>, iface: &str) -> io::Result<PathBuf> {
     std::fs::DirBuilder::new().recursive(true).mode(0o711).create(&setup.run_dir)?;
     std::fs::set_permissions(&setup.run_dir, std::os::unix::fs::PermissionsExt::from_mode(0o711))?;
     let dir = setup.run_dir.join(iface);
@@ -271,7 +285,7 @@ fn tunnel_dir(setup: &OvpnSetup, iface: &str) -> io::Result<PathBuf> {
         _ => {}
     }
     std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
-    if let Some((uid, gid)) = setup.user {
+    if let Some((uid, gid)) = user {
         std::os::unix::fs::chown(&dir, Some(uid), Some(gid))?;
     }
     Ok(dir)
@@ -284,11 +298,12 @@ pub fn connect(setup: &OvpnSetup, profile: &Profile, creds: Option<&Credentials>
         return Err((ErrorKind::Auth, "Enter the username and password for this profile".into()));
     }
     let cfg = |e: io::Error| (ErrorKind::Config, e.to_string());
-    let dir = tunnel_dir(setup, iface).map_err(|e| (ErrorKind::Config, format!("can't create openvpn's directory under {}: {e}", setup.run_dir.display())))?;
+    let openvpn = setup.installed();
+    let dir = tunnel_dir(setup, openvpn.user, iface).map_err(|e| (ErrorKind::Config, format!("can't create openvpn's directory under {}: {e}", setup.run_dir.display())))?;
     let profile_path = dir.join("profile.ovpn");
     let socket = dir.join("mgmt.sock");
     write_private(&profile_path, &profile.render()).map_err(cfg)?;
-    if let Some((uid, gid)) = setup.user {
+    if let Some((uid, gid)) = openvpn.user {
         std::os::unix::fs::chown(&profile_path, Some(uid), Some(gid)).map_err(cfg)?;
     }
     let cleanup = |child: Option<&mut Child>| {
@@ -298,11 +313,11 @@ pub fn connect(setup: &OvpnSetup, profile: &Profile, creds: Option<&Credentials>
         let _ = std::fs::remove_dir_all(&dir);
     };
 
-    let mut child = match crate::spawn::spawn(command(setup, &profile_path, iface, &socket)) {
+    let mut child = match crate::spawn::spawn(command(&openvpn, &profile_path, iface, &socket)) {
         Ok(c) => c,
         Err(e) => {
             cleanup(None);
-            return Err((ErrorKind::Config, format!("can't run {}: {e} (is OpenVPN installed?)", setup.binary.display())));
+            return Err((ErrorKind::Config, format!("can't run {}: {e} (is OpenVPN installed?)", openvpn.binary.display())));
         }
     };
     let tail = Arc::new(Tail::default());
@@ -547,5 +562,20 @@ mod tests {
         assert!(!dns_updown_option(Some((2, 6))));
         assert!(!dns_updown_option(Some((2, 5))));
         assert!(dns_updown_option(None), "unknown: keep the option (fail closed)");
+    }
+
+    #[test]
+    fn an_openvpn_installed_later_is_found() {
+        let dir = std::env::temp_dir().join(format!("gate-ovpn-places-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (first, second) = (dir.join("first"), dir.join("second"));
+        let mut setup = OvpnSetup::new(dir.join("run"));
+        setup.places = vec![first.clone(), second.clone()];
+        assert_eq!(setup.installed().binary, first, "nowhere: the first place, for the error");
+        std::fs::write(&second, "").unwrap();
+        assert_eq!(setup.installed().binary, second, "installed since, by the same setup");
+        std::fs::write(&first, "").unwrap();
+        assert_eq!(setup.installed().binary, first, "the first place wins");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
