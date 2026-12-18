@@ -14,7 +14,9 @@
 //!   table gets `default dev gate-<slot>` as usual.
 //! - `--dns-updown disable`: openvpn 2.7 otherwise rewrites the system's
 //!   DNS. gated learns the pushed DNS server from the push reply instead,
-//!   and sets it per route.
+//!   and sets it per route. Only for 2.7 and later ([`dns_updown_option`]):
+//!   2.6 has no such script, and refuses the option, so every OpenVPN
+//!   route failed on it (found by CI, Ubuntu's 2.6.19, 2026-12-18).
 //! - `--mark` [`TUNNEL_MARK`]: its own encrypted packets leave through the
 //!   main table, never into a tunnel, whichever cgroup openvpn sits in.
 //! - `--disable-dco`: a plain tun device (the kernel's data channel
@@ -90,13 +92,38 @@ impl OvpnSetup {
     }
 }
 
+/// openvpn's version, from the first line of `openvpn --version`
+/// ("OpenVPN 2.6.19 x86_64-pc-linux-gnu ..."), as (major, minor). Asked at
+/// every connect, so an openvpn installed or upgraded while gated runs is
+/// seen as it is.
+fn openvpn_version(binary: &Path) -> Option<(u32, u32)> {
+    let out = Command::new(binary).arg("--version").stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    parse_version(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_version(text: &str) -> Option<(u32, u32)> {
+    let word = text.lines().next()?.strip_prefix("OpenVPN ")?.split_whitespace().next()?;
+    let mut parts = word.split(|c: char| !c.is_ascii_digit());
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+/// Whether to pass `--dns-updown disable`: for 2.7 and later, and when the
+/// version can't be read (on a 2.7, leaving it out would let openvpn change
+/// the system's DNS; on a 2.6 the route fails and says why, which is safe).
+fn dns_updown_option(version: Option<(u32, u32)>) -> bool {
+    version.is_none_or(|v| v >= (2, 7))
+}
+
 /// The command line (everything Gate sets comes after `--config`, so it wins).
 pub fn command(setup: &OvpnSetup, profile_path: &Path, iface: &str, socket: &Path) -> Command {
     let mut c = Command::new(&setup.binary);
     c.arg("--config").arg(profile_path);
     c.args(["--dev", iface, "--dev-type", "tun"]);
     c.args(["--route-nopull", "--route-noexec", "--ifconfig-noexec"]);
-    c.args(["--dns-updown", "disable", "--disable-dco"]);
+    if dns_updown_option(openvpn_version(&setup.binary)) {
+        c.args(["--dns-updown", "disable"]);
+    }
+    c.arg("--disable-dco");
     c.args(["--auth-retry", "none", "--script-security", "0"]);
     c.args(["--mark", &TUNNEL_MARK.to_string()]);
     c.arg("--management").arg(socket).arg("unix");
@@ -500,4 +527,25 @@ pub fn watch_health(s: &Session, cfg: HealthConfig, server: String) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dns_updown_only_where_openvpn_knows_it() {
+        let v = |t| parse_version(t);
+        assert_eq!(v("OpenVPN 2.7.10 [git:makepkg/fa51f369c5180627+] x86_64-pc-linux-gnu [SSL (OpenSSL)]"), Some((2, 7)));
+        assert_eq!(v("OpenVPN 2.6.19 x86_64-pc-linux-gnu [SSL (OpenSSL)] [LZO]\nlibrary versions: ..."), Some((2, 6)));
+        assert_eq!(v("OpenVPN 2.7_rc2 x86_64-pc-linux-gnu"), Some((2, 7)));
+        assert_eq!(v("OpenVPN 3.0.0"), Some((3, 0)));
+        assert_eq!(v(""), None);
+        assert_eq!(v("openvpn: command not found"), None);
+        assert!(dns_updown_option(Some((2, 7))));
+        assert!(dns_updown_option(Some((3, 0))));
+        assert!(!dns_updown_option(Some((2, 6))));
+        assert!(!dns_updown_option(Some((2, 5))));
+        assert!(dns_updown_option(None), "unknown: keep the option (fail closed)");
+    }
 }

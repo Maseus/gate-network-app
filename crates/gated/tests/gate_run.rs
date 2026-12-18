@@ -39,9 +39,17 @@ fn runs_in_a_scope_of_its_own() {
     assert_eq!(lines.next(), Some("/tmp"), "working directory kept");
     assert_eq!(lines.next(), Some("kept"), "environment kept");
     assert_eq!(out.status.code(), Some(7), "exit status kept");
-    // Collected afterwards: nothing left in the user manager.
-    let left = Command::new("systemctl").args(["--user", "list-units", "--all", "--no-legend", unit]).output().unwrap();
-    assert!(String::from_utf8_lossy(&left.stdout).trim().is_empty(), "the scope is gone");
+    // Collected afterwards: nothing left in the user manager. Older systemd
+    // (Ubuntu 24.04's 255) removes a finished scope a moment later, so wait.
+    let gone = || {
+        let left = Command::new("systemctl").args(["--user", "list-units", "--all", "--no-legend", unit]).output().unwrap();
+        String::from_utf8_lossy(&left.stdout).trim().is_empty()
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !gone() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(gone(), "the scope is gone");
 }
 
 #[test]
