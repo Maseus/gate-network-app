@@ -32,6 +32,8 @@ Answers to the open questions in the design handoff, decided one at a time.
 - **Ignored:** slices that only group other units, sockets, mounts, swap, and `gated.service` itself.
 - Parser: `crates/gate-core/src/units.rs`.
 
+**Addendum (2026-12-18): a template service's instances are one app.** `<name>@<instance>.service` is the app `<name>@.service`, whatever the instance. KDE's crash handler (`drkonqi-coredump-launcher@<n>-<pid>-….service`) starts under a new name for every crash, and each was saved as an app of its own: 107 of the dev machine's 201, growing without end. All instances share one route. The cost: a user service with meaningful instances (one per account, say) can't have a route for each. Instances saved before are merged when the state loads; where their choices differ, the one that can leak least wins (protected if any was; a tunnel over Direct over no choice).
+
 ## 2. Kill-switch guarantee: crash, boot, pause (2026-11-20)
 
 **Decisions:**

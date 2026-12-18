@@ -10,6 +10,7 @@
 
 use crate::engine::{new_route, Engine};
 use crate::model::*;
+use crate::units::service_app_id;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -149,7 +150,7 @@ impl SavedState {
     /// Rebuilds an engine. Routes start disconnected; `today` is kept only if
     /// it's still the same day.
     pub fn restore(self, today_day: u64) -> Engine {
-        let routes = self
+        let routes: Vec<Route> = self
             .routes
             .into_iter()
             .map(|c| {
@@ -182,14 +183,59 @@ impl SavedState {
                 icon: c.icon,
             })
             .collect();
+        let apps = merge_instances(apps, &routes);
+        let mut groups = self.groups;
+        for g in &mut groups {
+            let mut ids: Vec<String> = Vec::with_capacity(g.app_ids.len());
+            for id in g.app_ids.drain(..).map(|id| service_app_id(&id)) {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            g.app_ids = ids;
+        }
         let today = if self.today.day == today_day { self.today.kb } else { HashMap::new() };
-        let mut e = Engine::new(routes, apps, self.groups, today);
+        let mut e = Engine::new(routes, apps, groups, today);
         e.on = self.on;
         e.policy = self.policy;
         e.welcomed = self.welcomed;
         e.today_day = today_day;
         e
     }
+}
+
+/// Services saved per instance (before 2026-12-18) become their template's
+/// one app ([`service_app_id`]). Where the instances' choices differ, the one
+/// that can leak least wins: locked if any was, and a tunnel over Direct over
+/// no choice (the first such, if several).
+fn merge_instances(apps: Vec<App>, routes: &[Route]) -> Vec<App> {
+    let rank = |id: &Option<String>| match id {
+        None => 0,
+        Some(id) if routes.iter().any(|r| &r.id == id && r.kind == RouteType::Direct) => 1,
+        Some(_) => 2,
+    };
+    let mut out: Vec<App> = Vec::with_capacity(apps.len());
+    let mut at: HashMap<String, usize> = HashMap::new();
+    for mut a in apps {
+        if a.kind == AppKind::Service {
+            let id = service_app_id(&a.app_id);
+            if let Some(&i) = at.get(&id) {
+                let kept = &mut out[i];
+                kept.locked |= a.locked;
+                if rank(&a.route_id) > rank(&kept.route_id) {
+                    kept.route_id = a.route_id;
+                }
+                continue;
+            }
+            if id != a.app_id {
+                a.name = id.trim_end_matches("@.service").to_string();
+            }
+            at.insert(id.clone(), out.len());
+            a.app_id = id;
+        }
+        out.push(a);
+    }
+    out
 }
 
 // ---- On disk ------------------------------------------------------------------
@@ -431,6 +477,35 @@ mod tests {
         assert!(!r.on);
         assert!(r.apps.iter().all(|a| !a.running));
         assert_eq!(r.apps.iter().find(|a| a.id == "a1").unwrap().icon.as_deref(), Some("firefox"), "a stopped app keeps its icon");
+    }
+
+    #[test]
+    fn saved_instances_of_a_service_become_one_app() {
+        let mut e = sample_engine();
+        let direct = e.routes.iter().find(|r| r.kind == RouteType::Direct).unwrap().id.clone();
+        let tunnels: Vec<String> = e.routes.iter().filter(|r| r.kind != RouteType::Direct).map(|r| r.id.clone()).collect();
+        let others = e.apps.len();
+        let mut add = |id: &str, app_id: &str, route: Option<&String>, locked: bool| {
+            let mut a = e.apps[0].clone();
+            (a.id, a.app_id, a.name, a.kind) = (id.into(), app_id.into(), app_id.into(), AppKind::Service);
+            (a.route_id, a.locked) = (route.cloned(), locked);
+            e.apps.push(a);
+        };
+        add("i1", "crash@1.service", None, false);
+        add("i2", "crash@2.service", Some(&direct), true);
+        add("i3", "crash@3.service", Some(&tunnels[0]), false);
+        add("i4", "crash@4.service", Some(&tunnels[1]), false);
+        add("i5", "crash@5.service", Some(&direct), false);
+        e.groups[0].app_ids = vec!["crash@1.service".into(), "syncthing.service".into(), "crash@2.service".into()];
+
+        let r = SavedState::capture(&e).restore(e.today_day);
+        assert_eq!(r.apps.len(), others + 1, "five instances are one app, the rest untouched");
+        let a = r.apps.iter().find(|a| a.app_id == "crash@.service").unwrap();
+        assert_eq!((a.id.as_str(), a.name.as_str()), ("i1", "crash"));
+        assert!(a.locked, "protected if any instance was");
+        assert_eq!(a.route_id.as_ref(), Some(&tunnels[0]), "a tunnel wins over Direct and no choice");
+        assert_eq!(r.groups[0].app_ids, ["crash@.service", "syncthing.service"]);
+        assert_eq!(SavedState::capture(&r).restore(r.today_day).apps, r.apps, "merged once, then stable");
     }
 
     #[test]

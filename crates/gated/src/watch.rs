@@ -356,6 +356,21 @@ mod tests {
         assert!(tree.units().keys().all(|p| crate::ruleset::cgroup_level(p).is_some()));
     }
 
+    /// Every instance's cgroup is the one app's, so all of them get its route.
+    #[test]
+    fn instances_of_a_service_are_one_app() {
+        let t = tmp("instances");
+        let mut tree = Tree::new(&t.0, fake_resolver());
+        unit(&t, 1000, "crash@1-2.service");
+        unit(&t, 1000, "crash@3-4.service");
+        tree.scan();
+        assert_eq!(tree.paths(1000, "crash@.service").len(), 2);
+        std::fs::remove_dir_all(t.0.join(app_slice(1000)).join("crash@1-2.service")).unwrap();
+        tree.scan();
+        let left = tree.paths(1000, "crash@.service");
+        assert!(left.len() == 1 && left[0].ends_with("/crash@3-4.service"), "{left:?}");
+    }
+
     #[test]
     fn lists_at_most_so_many_units_per_user() {
         let t = tmp("many");

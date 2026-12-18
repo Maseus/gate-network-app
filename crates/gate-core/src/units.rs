@@ -24,6 +24,8 @@
 //! - **D-Bus activated services**: `app-dbus\x2d:1.2\x2d<bus name>.slice`
 //!   (user) and `system-dbus\x2d:1.2\x2d<bus name>.slice` (system), each
 //!   holding a `dbus-:1.2-<bus name>@0.service`. Identified by bus name.
+//! - **Template services** (2026-12-18): `<name>@<instance>.service` is the
+//!   app `<name>@.service`, whatever the instance ([`service_app_id`]).
 
 use crate::model::AppKind;
 
@@ -154,6 +156,17 @@ fn terminal(base: &str) -> Option<Unit> {
     None
 }
 
+/// The app id of the service `unit`: its name, without the instance for a
+/// template's (`foo@bar.service` → `foo@.service`, systemd's own name for the
+/// template). KDE's crash handler starts as a new instance for every crash,
+/// and each was saved as an app of its own: 107 of 201 on the dev machine.
+pub fn service_app_id(unit: &str) -> String {
+    match unit.strip_suffix(".service").and_then(|base| base.split_once('@')) {
+        Some((name, _)) if !name.is_empty() => format!("{name}@.service"),
+        _ => unit.to_string(),
+    }
+}
+
 /// Classifies the unit whose cgroup directory is called `unit`.
 pub fn classify(unit: &str, place: Place) -> Unit {
     let Some((base, suffix)) = split_suffix(unit) else { return Unit::Ignore };
@@ -163,7 +176,7 @@ pub fn classify(unit: &str, place: Place) -> Unit {
     match place {
         Place::System => match suffix {
             "service" if unit == "gated.service" => Unit::Ignore,
-            "service" => Unit::App { app_id: unit.to_string(), kind: AppKind::Service },
+            "service" => Unit::App { app_id: service_app_id(unit), kind: AppKind::Service },
             "slice" => base
                 .strip_prefix("system-")
                 .and_then(dbus_name)
@@ -186,7 +199,7 @@ pub fn classify(unit: &str, place: Place) -> Unit {
                     Unit::App { app_id: unit.to_string(), kind: AppKind::Cli }
                 }),
                 // A user service: identified by its unit name (syncthing.service).
-                "service" => Unit::App { app_id: unit.to_string(), kind: AppKind::Service },
+                "service" => Unit::App { app_id: service_app_id(unit), kind: AppKind::Service },
                 _ => Unit::Ignore,
             }
         }
@@ -309,6 +322,25 @@ mod tests {
         assert_eq!(classify("gate-x.scope", UserApps), app("gate-x.scope", Cli));
         assert_eq!(classify("gate-x-1a.scope", UserApps), app("gate-x-1a.scope", Cli));
         assert_eq!(classify("kitty-abc.scope", UserApps), app("kitty-abc.scope", Cli));
+    }
+
+    #[test]
+    fn a_templates_instances_are_one_app() {
+        let want = app("drkonqi-coredump-launcher@.service", Service);
+        for unit in ["drkonqi-coredump-launcher@13-4120-1524_28727-1000.service", "drkonqi-coredump-launcher@10-45085-365431_358235-0.service"] {
+            assert_eq!(classify(unit, UserApps), want, "{unit}");
+            assert_eq!(classify(unit, System), want, "{unit}");
+        }
+        for (unit, id) in [
+            ("a@b.c.service", "a@.service"),
+            ("a@b@c.service", "a@.service"),
+            ("a@.service", "a@.service"),
+            ("syncthing.service", "syncthing.service"),
+            ("@x.service", "@x.service"),
+            ("org.kde.kwalletd6", "org.kde.kwalletd6"),
+        ] {
+            assert_eq!(service_app_id(unit), id, "{unit}");
+        }
     }
 
     #[test]

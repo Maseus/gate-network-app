@@ -137,7 +137,7 @@ pub fn describe(app_id: &str, kind: AppKind, info: Option<DesktopInfo>) -> SeenA
         (AppKind::Desktop | AppKind::Flatpak, None) => (app_id.to_string(), vec![], true, false, None),
         (AppKind::Service, i) => match i {
             Some(i) => (i.name, vec![], true, false, i.icon),
-            None => (app_id.trim_end_matches(".service").to_string(), vec![], true, false, None),
+            None => (app_id.trim_end_matches(".service").trim_end_matches('@').to_string(), vec![], true, false, None),
         },
         (AppKind::Cli, _) => match app_id.strip_prefix("cli:") {
             Some(tool) => (tool.to_string(), vec![], false, false, None),
@@ -272,6 +272,7 @@ mod tests {
         let s = describe("syncthing.service", AppKind::Service, None);
         assert_eq!((s.name.as_str(), s.background), ("syncthing", true));
         assert_eq!(s.icon, None);
+        assert_eq!(describe("drkonqi-coredump-launcher@.service", AppKind::Service, None).name, "drkonqi-coredump-launcher");
         let c = describe("cli:curl", AppKind::Cli, None);
         assert_eq!((c.name.as_str(), c.background, c.transient), ("curl", false, false));
         let t = describe("run-r0b1c2.scope", AppKind::Cli, None);
