@@ -11,8 +11,9 @@ still starting, the apps Gate protects get no network at all. Their
 traffic never goes out the normal way instead. When something goes wrong
 you lose your connection; you don't leak.
 
-Linux only (systemd, nftables). Checked on Arch (KDE Plasma 6) and on
-clean Arch and Debian 13 installs; Fedora is being checked.
+Linux only (systemd, nftables). Used day to day on Arch with KDE Plasma
+6; the packages are checked on clean Arch, Debian 13 and Fedora 45
+installs.
 
 - **Something is blocked and you need your network back:**
   [Getting your network back](docs/recovery.md)
