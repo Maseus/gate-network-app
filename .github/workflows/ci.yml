@@ -1,0 +1,95 @@
+# Tests on every push to main and every pull request.
+#
+# Gate's sandbox tests (crates/gated/tests) run gated for real inside
+# unprivileged namespaces (`unshare -rn`, `--map-auto`): real nftables,
+# routing, WireGuard, veth pairs, tor and openvpn, no root needed. A test
+# skips when `unshare` itself is refused, which is what GitHub's Ubuntu
+# runners do by default (AppArmor restricts unprivileged user namespaces),
+# so this workflow turns them on, gives the runner subordinate ids, and
+# loads the kernel modules a namespace can't load for itself. The
+# "Sandbox" step then reports how many tests really ran and how many
+# skipped.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+    defaults:
+      run:
+        shell: bash   # -eo pipefail: a failing `cargo test | tee` fails the step
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: System packages
+        run: |
+          sudo apt-get update -q
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
+            libwebkit2gtk-4.1-dev libsoup-3.0-dev libgtk-3-dev librsvg2-dev pkg-config \
+            nftables iproute2 conntrack uidmap tor openvpn
+          # Gate runs its own tor and openvpn; the system's mustn't run.
+          sudo systemctl disable --now tor openvpn 2>/dev/null || true
+
+      - name: Sandbox
+        run: |
+          # Unprivileged user namespaces (restricted by AppArmor on 24.04).
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo sysctl -w kernel.unprivileged_userns_clone=1 2>/dev/null || true
+          # Subordinate ids for `unshare --map-auto` (a second user in a test).
+          grep -q "^$USER:" /etc/subuid || echo "$USER:100000:65536" | sudo tee -a /etc/subuid
+          grep -q "^$USER:" /etc/subgid || echo "$USER:100000:65536" | sudo tee -a /etc/subgid
+          # A namespace can't load kernel modules: load what the tests use.
+          for m in nf_tables nf_conntrack nf_conntrack_netlink nf_nat nft_ct nft_nat \
+                   nft_chain_nat nft_redir nft_fib nft_fib_inet nft_fib_ipv4 nft_fib_ipv6 \
+                   nft_socket nft_reject_inet nft_limit wireguard veth dummy tun; do
+            sudo modprobe "$m" 2>/dev/null && echo "loaded $m" || echo "::warning::no module $m"
+          done
+          unshare -rn true && echo "unprivileged namespaces: available"
+
+      - name: Frontend
+        run: |
+          npm ci --no-audit --no-fund
+          npm run typecheck
+          npm test
+          npm run build
+
+      - name: Rust tests
+        # --no-fail-fast: every failing test binary is reported, not just the first.
+        # --show-output: a passing test's "SKIPPED: why" is printed, so it's counted below.
+        run: cargo test --workspace --locked --no-fail-fast -- --show-output 2>&1 | tee test.log
+
+      - name: What ran
+        if: always()
+        run: |
+          skipped=$(grep -c '^SKIPPED' test.log || true)
+          echo "Skipped tests: $skipped"
+          grep '^SKIPPED' test.log | sort | uniq -c || true
+          {
+            echo "### Tests"
+            grep -E '^test result:' test.log | awk '{p+=$4; f+=$6; i+=$8} END {print "- passed: " p ", failed: " f ", ignored: " i}'
+            echo "- skipped for lack of a sandbox or tool: $skipped"
+          } >> "$GITHUB_STEP_SUMMARY"
