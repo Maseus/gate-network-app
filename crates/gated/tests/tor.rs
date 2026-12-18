@@ -72,7 +72,7 @@ fn sandbox_tor_as_its_own_user() {
     if std::env::var_os(INNER).is_some() {
         return;
     }
-    let Ok(Some(tor)) = nix::unistd::User::from_name("tor") else {
+    let Some(tor) = tor_user() else {
         assert!(!require(), "no tor user");
         return eprintln!("SKIPPED: no tor user");
     };
@@ -94,13 +94,18 @@ fn sandbox_tor_as_its_own_user() {
     assert!(out.status.success() && text.contains("1 passed") && text.contains("own user: all checks passed"), "tor uid {}:\n{text}", tor.uid);
 }
 
+/// tor's own user, whatever this distribution calls it.
+fn tor_user() -> Option<nix::unistd::User> {
+    gated::tor::TOR_USERS.iter().find_map(|n| nix::unistd::User::from_name(n).ok().flatten())
+}
+
 #[test]
 fn in_sandbox_own_user() {
     if std::env::var_os(INNER).is_none() {
         return;
     }
     assert!(Command::new("ip").args(["link", "set", "lo", "up"]).status().unwrap().success());
-    let tor = nix::unistd::User::from_name("tor").unwrap().unwrap();
+    let tor = tor_user().unwrap();
     let dir = std::env::temp_dir().join(format!("gate-tor-user-{}", std::process::id()));
     let run = PathBuf::from(format!("/tmp/gtu-{}", std::process::id()));
     let _tidy = Tidy(vec![dir.clone(), run.clone()]);
@@ -109,8 +114,8 @@ fn in_sandbox_own_user() {
     assert!(Command::new("chmod").args(["755", dir.to_str().unwrap()]).status().unwrap().success());
 
     let mut setup = TorSetup::new(run.clone(), dir.join("gate-tor"));
-    assert_eq!(setup.user, Some((tor.uid.as_raw(), tor.gid.as_raw())), "root here, and the tor user is mapped: tor runs as it");
-    assert_eq!(setup.uid(), Some(tor.uid.as_raw()), "so its uid is exempt in the ruleset");
+    assert_eq!(setup.installed().user, Some((tor.uid.as_raw(), tor.gid.as_raw())), "root here, and the tor user is mapped: tor runs as it");
+    assert_eq!(*setup.uid().lock().unwrap(), Some(tor.uid.as_raw()), "so its uid is exempt in the ruleset");
     setup.connect_timeout = Duration::from_secs(6);
 
     // Watch the tor process's uid while the connect runs.
@@ -256,8 +261,8 @@ fn in_sandbox() {
         Arc::new(TunnelDriver::new(UID, Arc::clone(&slots), Arc::new(Stats::new(|| Ok(Reading::new()))), Store::for_user(&state, UID).configs()).with_tor(setup))
     };
     let base = TorSetup::new(run.clone(), dir.join("tor-data"));
-    assert_eq!(base.user, None, "root in a user namespace can't switch users: tor runs as gated's own");
-    assert_eq!(base.uid(), None, "so there's no uid to exempt");
+    assert_eq!(base.installed().user, None, "root in a user namespace can't switch users: tor runs as gated's own");
+    assert_eq!(*base.uid().lock().unwrap(), None, "so there's no uid to exempt");
 
     // 1. The real tor, no network: a network error with tor's reason, in time; nothing left.
     let mut real = base.clone();
@@ -283,14 +288,14 @@ fn in_sandbox() {
 
     // 2. No tor installed: a config error.
     let mut missing = base.clone();
-    missing.binary = dir.join("no-such-tor");
+    missing.places = vec![dir.join("no-such-tor")];
     let e = driver_with(missing).connect(&route("r1", RouteStatus::Connecting)).unwrap_err();
     assert_eq!(e.0, ErrorKind::Config);
     assert!(e.1.contains("is Tor installed?"), "{}", e.1);
 
     // 3. The fake tor: Up, with the ports it opened.
     let mut setup = base.clone();
-    setup.binary = fake.clone();
+    setup.places = vec![fake.clone()];
     setup.down_after = Duration::from_secs(1);
     let d = driver_with(setup.clone());
     // From a thread that then ends, as gated's connect threads do: tor must outlive it.
