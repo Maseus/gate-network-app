@@ -341,6 +341,15 @@ The panel says which rule applied, e.g. "via group Browsers". Moving a single ap
 
 **Rejected:** starting gated or the boot lock at install (enforcement nobody asked for); separate app and service packages (two packages that must share a protocol version); virt-manager by hand.
 
+## 22. License (2026-12-18)
+
+**Decision (the user's choice):** **GPL-3.0-or-later.** Gate is a privacy tool that runs as root, so anyone who ships a changed version must publish their changes too, and users can always see what it does. "Or later" is the FSF's standard wording.
+
+- `LICENSE` holds the FSF's text (byte for byte the canonical `gpl-3.0.txt`). Every manifest says `GPL-3.0-or-later` (Cargo, npm, the PKGBUILD, the `.rpm` spec). Packages install the text as `/usr/share/licenses/gate/LICENSE`; the `.deb` also has Debian's `/usr/share/doc/gate/copyright`, pointing at Debian's own copy of the GPL.
+- Gate's dependencies are compatible with it (checked 2026-12-18): the Rust crates are MIT, Apache-2.0, BSD, ISC, Zlib, Unicode-3.0 or MPL-2.0 (GPL-3.0-compatible); the npm packages MIT, Apache-2.0, ISC or BSD, and the IBM Plex fonts OFL-1.1, which may ship alongside GPL code. The one CC-BY-4.0 package is build-time data, not shipped.
+
+**Rejected:** MIT or Apache-2.0 (permissive: a changed Gate could ship without its source); GPL-3.0-only (a later GPL would need relicensing).
+
 ---
 
 **Validated (2026-11-20):** `spikes/netroute/` exercised decisions 1–3 on the dev machine (15/15 passed): cgroup-based per-app routing, fail closed when a tunnel dies, and pinning of running connections on a route change. Implementation rules are in `spikes/netroute/FINDINGS.md`. The two issues it left open were decided as 9 (DNS) and 10 (LAN).

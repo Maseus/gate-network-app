@@ -9,7 +9,7 @@ Name:           gate
 Version:        %{gate_version}
 Release:        %{gate_release}%{?dist}
 Summary:        Per-app traffic router
-License:        LicenseRef-Not-Yet-Chosen
+License:        GPL-3.0-or-later
 URL:            https://example.invalid/gate
 ExclusiveArch:  x86_64
 
@@ -59,3 +59,4 @@ fi
 /usr/share/applications/gate-app.desktop
 /usr/share/icons/hicolor/*/apps/gate-app.png
 /usr/share/doc/gate/
+/usr/share/licenses/gate/

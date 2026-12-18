@@ -3,6 +3,7 @@ name = "gate-app"
 version.workspace = true
 description = "Per-app connection manager"
 edition.workspace = true
+license.workspace = true
 
 [lib]
 name = "gate_lib"

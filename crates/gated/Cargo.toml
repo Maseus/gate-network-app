@@ -2,6 +2,7 @@
 name = "gated"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Gate's privileged helper: owns the firewall, routing tables and tunnels"
 
 [dependencies]
