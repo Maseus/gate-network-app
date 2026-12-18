@@ -224,8 +224,10 @@ build_package() {
   mkdir -p "$out"
   if [[ $DISTRO == arch ]]; then
     say "Building the Arch package here (makepkg, from HEAD)"
-    (cd "$ROOT/packaging/arch" && makepkg -f --noconfirm --needed >"$CACHE/makepkg.log" 2>&1) \
+    (cd "$ROOT/packaging/arch" && makepkg -fC --noconfirm --needed >"$CACHE/makepkg.log" 2>&1) \
       || { tail -30 "$CACHE/makepkg.log"; die "makepkg failed (log: $CACHE/makepkg.log)"; }
+    # -C: without it makepkg builds from the checkout a past run left, on
+    # the branch that was current then (2026-12-18).
     # makepkg writes pkgver()'s answer back into the PKGBUILD; put it back.
     sed -i "s/^pkgver=.*/pkgver=$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)/" "$ROOT/packaging/arch/PKGBUILD"
     PACKAGE=$(ls -t "$ROOT"/packaging/arch/gate-*.pkg.tar.zst | head -1)
@@ -325,7 +327,11 @@ test_package() {
   fi
 }
 
-[[ -n $PACKAGE ]] || build_package
+if [[ -z $PACKAGE ]]; then
+  build_package
+  head=$(git -C "$ROOT" rev-parse --short HEAD)
+  [[ $PACKAGE == *"g$head"* ]] || die "$(basename "$PACKAGE") isn't built from HEAD ($head)"
+fi
 [[ -f $PACKAGE ]] || die "no package: $PACKAGE"
 test_package
 printf '\n%s: %d passed, %d failed\n' "$DISTRO" "$pass" "$fail"
