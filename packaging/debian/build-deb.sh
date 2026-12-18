@@ -58,6 +58,7 @@ Installed-Size: $size
 Depends: libc6, libgcc-s1, libwebkit2gtk-4.1-0, libjavascriptcoregtk-4.1-0, libgtk-3-0t64 | libgtk-3-0, libsoup-3.0-0, nftables, systemd, pkexec | policykit-1
 Suggests: openvpn, tor
 Section: net
+Homepage: https://github.com/Maseus/gate-network-app
 Priority: optional
 Description: Per-app traffic router
  Choose, per app, which way its traffic leaves this computer: directly,

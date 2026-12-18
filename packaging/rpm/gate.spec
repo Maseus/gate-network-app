@@ -10,7 +10,7 @@ Version:        %{gate_version}
 Release:        %{gate_release}%{?dist}
 Summary:        Per-app traffic router
 License:        GPL-3.0-or-later
-URL:            https://example.invalid/gate
+URL:            https://github.com/Maseus/gate-network-app
 ExclusiveArch:  x86_64
 
 # The app's libraries (WebKitGTK, GTK, libsoup) are found from its ELF
