@@ -55,10 +55,18 @@ const STOP_GRACE: Duration = Duration::from_secs(3);
 
 type Fail = (ErrorKind, String);
 
-/// Where tor is and where its files go.
+/// The names distributions give tor's user: Arch's, Debian's and Ubuntu's,
+/// Fedora's. Only knowing the first, gated ran tor as root on the others.
+pub const TOR_USERS: [&str; 3] = ["tor", "debian-tor", "toranon"];
+
+/// The uid tor runs as, shared with the enforcer, whose rules exempt it.
+pub type TorUid = Arc<Mutex<Option<u32>>>;
+
+/// Where tor may be and where its files go.
 #[derive(Clone, Debug)]
 pub struct TorSetup {
-    pub binary: PathBuf,
+    /// The places to look for tor, in order.
+    pub places: Vec<PathBuf>,
     /// Root-only: one directory per route slot for its torrc and control
     /// socket. Socket paths must fit in 108 bytes.
     pub run_dir: PathBuf,
@@ -66,26 +74,52 @@ pub struct TorSetup {
     /// gated's state directory: that one is root-only (0700), and tor runs
     /// as its own user, which must be able to reach its directory.
     pub data_dir: PathBuf,
-    /// The user and group tor runs as; none to run it as gated's own.
-    pub user: Option<(u32, u32)>,
     pub connect_timeout: Duration,
     /// How long tor may report the network down before the route drops.
     pub down_after: Duration,
+    uid: TorUid,
+}
+
+/// The tor on this system. Looked up at every connect, not when gated
+/// starts: tor is an optional package, so it and its user often arrive
+/// while gated runs (as for openvpn, [`crate::ovpn::Installed`]).
+#[derive(Clone, Debug)]
+pub struct Installed {
+    pub binary: PathBuf,
+    /// The user and group tor runs as: its own, else `nobody`, never root.
+    /// None where gated can't switch users (a sandbox mapping only root):
+    /// then tor runs as gated does.
+    pub user: Option<(u32, u32)>,
 }
 
 impl TorSetup {
-    /// tor from the usual places; as the `tor` user when that user exists
-    /// and gated can switch to it.
+    /// tor from the usual places.
     pub fn new(run_dir: PathBuf, data_dir: PathBuf) -> TorSetup {
-        let binary = ["/usr/bin/tor", "/usr/sbin/tor", "/usr/local/bin/tor"].iter().map(PathBuf::from).find(|p| p.exists()).unwrap_or_else(|| PathBuf::from("/usr/bin/tor"));
-        let user = crate::spawn::system_user("tor");
-        TorSetup { binary, run_dir, data_dir, user, connect_timeout: CONNECT_TIMEOUT, down_after: Duration::from_secs(15) }
+        let places = ["/usr/bin/tor", "/usr/sbin/tor", "/usr/local/bin/tor"].map(PathBuf::from).to_vec();
+        let setup = TorSetup { places, run_dir, data_dir, connect_timeout: CONNECT_TIMEOUT, down_after: Duration::from_secs(15), uid: TorUid::default() };
+        setup.installed();
+        setup
     }
 
-    /// The uid tor's connections come from, if it isn't gated's own.
-    pub fn uid(&self) -> Option<u32> {
-        self.user.map(|(u, _)| u)
+    /// tor as it's installed right now; [`Self::uid`] follows. Where it's
+    /// nowhere, the first place: running that fails with an error that says so.
+    pub fn installed(&self) -> Installed {
+        let binary = self.places.iter().find(|p| p.exists()).or(self.places.first()).cloned().unwrap_or_else(|| PathBuf::from("/usr/bin/tor"));
+        let user = user_of(crate::spawn::system_user);
+        *self.uid.lock().unwrap_or_else(|e| e.into_inner()) = user.map(|(u, _)| u);
+        Installed { binary, user }
     }
+
+    /// The uid tor's connections come from, if it isn't gated's own, as of
+    /// the latest look.
+    pub fn uid(&self) -> TorUid {
+        Arc::clone(&self.uid)
+    }
+}
+
+/// Who to run tor as, from what `find` knows of the system's users.
+fn user_of(find: impl Fn(&str) -> Option<(u32, u32)>) -> Option<(u32, u32)> {
+    TOR_USERS.iter().copied().chain(["nobody"]).find_map(find)
 }
 
 // ---- Files ------------------------------------------------------------------------
@@ -336,6 +370,7 @@ pub fn connect(setup: &TorSetup, uid: u32, route_id: &str, slot: u16) -> Result<
     if route_id.is_empty() || !route_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
         return Err((ErrorKind::Config, format!("\"{route_id}\" isn't a route id")));
     }
+    let tor = setup.installed();
     let run = setup.run_dir.join(format!("{slot:04x}"));
     let data = setup.data_dir.join(uid.to_string()).join(route_id);
     let control = run.join("control");
@@ -344,18 +379,18 @@ pub fn connect(setup: &TorSetup, uid: u32, route_id: &str, slot: u16) -> Result<
     for d in [&setup.run_dir, &setup.data_dir, &setup.data_dir.join(uid.to_string())] {
         passage(d).map_err(|e| (ErrorKind::Config, format!("can't create {}: {e}", d.display())))?;
     }
-    private_dir(&run, setup.user).map_err(cfg)?;
-    private_dir(&data, setup.user).map_err(cfg)?;
+    private_dir(&run, tor.user).map_err(cfg)?;
+    private_dir(&data, tor.user).map_err(cfg)?;
     let torrc_path = run.join("torrc");
     let defaults = run.join("torrc-defaults");
-    write_file(&torrc_path, &torrc(&data, &control, std::process::id()).map_err(cfg)?, setup.user).map_err(cfg)?;
-    write_file(&defaults, "", setup.user).map_err(cfg)?;
+    write_file(&torrc_path, &torrc(&data, &control, std::process::id()).map_err(cfg)?, tor.user).map_err(cfg)?;
+    write_file(&defaults, "", tor.user).map_err(cfg)?;
 
-    let mut cmd = Command::new(&setup.binary);
+    let mut cmd = Command::new(&tor.binary);
     cmd.arg("-f").arg(&torrc_path).arg("--defaults-torrc").arg(&defaults);
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     cmd.env_clear().env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin").env("HOME", &data);
-    let user = setup.user;
+    let user = tor.user;
     // SAFETY: only async-signal-safe calls (setgroups, setgid, setuid, prctl).
     unsafe {
         cmd.pre_exec(move || {
@@ -372,7 +407,7 @@ pub fn connect(setup: &TorSetup, uid: u32, route_id: &str, slot: u16) -> Result<
         Ok(c) => c,
         Err(e) => {
             let _ = std::fs::remove_dir_all(&run);
-            return Err((ErrorKind::Config, format!("can't run {}: {e} (is Tor installed?)", setup.binary.display())));
+            return Err((ErrorKind::Config, format!("can't run {}: {e} (is Tor installed?)", tor.binary.display())));
         }
     };
     let tail = Arc::new(Tail::default());
@@ -495,6 +530,34 @@ fn watch(mut ctl: Control, down_after: Duration, failure: Arc<Mutex<Option<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tor_gets_its_own_user_on_every_distribution() {
+        let on = |names: &'static [(&'static str, u32)]| user_of(|n| names.iter().find(|(u, _)| *u == n).map(|(_, id)| (*id, *id)));
+        assert_eq!(on(&[("nobody", 65534), ("tor", 43)]), Some((43, 43)), "Arch");
+        assert_eq!(on(&[("nobody", 65534), ("debian-tor", 110)]), Some((110, 110)), "Debian, Ubuntu");
+        assert_eq!(on(&[("nobody", 65534), ("toranon", 990)]), Some((990, 990)), "Fedora");
+        assert_eq!(on(&[("nobody", 65534)]), Some((65534, 65534)), "no user of its own: nobody, never root");
+        assert_eq!(on(&[]), None);
+    }
+
+    #[test]
+    fn a_tor_installed_later_is_found() {
+        let dir = std::env::temp_dir().join(format!("gate-tor-places-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (first, second) = (dir.join("first"), dir.join("second"));
+        let mut setup = TorSetup::new(dir.join("run"), dir.join("data"));
+        setup.places = vec![first.clone(), second.clone()];
+        assert_eq!(setup.installed().binary, first, "nowhere: the first place, for the error");
+        std::fs::write(&second, "").unwrap();
+        assert_eq!(setup.installed().binary, second, "installed since, by the same setup");
+        // The enforcer holds the same cell, so it follows every look.
+        let seen = setup.uid();
+        *seen.lock().unwrap() = Some(1);
+        let user = setup.clone().installed().user;
+        assert_eq!(*seen.lock().unwrap(), user.map(|(u, _)| u));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn bootstrap_lines() {

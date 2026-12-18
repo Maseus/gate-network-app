@@ -17,6 +17,7 @@
 # user's app is seen and routed (Allow direct passes, Block blocks); with
 # the distribution's openvpn added, an app's traffic and DNS go through
 # an OpenVPN route (to a server inside the VM), and nowhere when it drops;
+# the same with its tor, through the Tor network;
 # after a reboot the boot lock came first and gated replaced it; after a boot
 # with ipv6.disable=1 the ruleset still loads and Block still blocks
 # (8.0d's open point); removing the package leaves nothing of Gate's and
@@ -269,20 +270,23 @@ test_package() {
   vm_start test
   vm_put "$ROOT/dev/vm-guest-check.sh" check.sh
   vm 'chmod +x check.sh'
-  local pkg=pkg-${PACKAGE##*/} install remove add_openvpn
+  local pkg=pkg-${PACKAGE##*/} install remove add_openvpn add_tor
   vm_put "$PACKAGE" "$pkg"
   case $DISTRO in
     arch)
       install="sudo pacman -Syu --noconfirm && sudo pacman -U --noconfirm ./$pkg"
       add_openvpn='sudo pacman -S --noconfirm --needed openvpn openssl'
+      add_tor='sudo pacman -S --noconfirm --needed tor'
       remove='sudo pacman -R --noconfirm gate' ;;
     debian)
       install="sudo apt-get update -q && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q ./$pkg curl"
       add_openvpn='sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q openvpn openssl'
+      add_tor='sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q tor'
       remove='sudo DEBIAN_FRONTEND=noninteractive apt-get remove -y -q gate' ;;
     fedora)
       install="sudo dnf install -y -q ./$pkg"
       add_openvpn='sudo dnf install -y -q openvpn openssl'
+      add_tor='sudo dnf install -y -q tor'
       remove='sudo dnf remove -y -q gate' ;;
   esac
 
@@ -306,19 +310,23 @@ test_package() {
   log=$(vm "$add_openvpn" 2>&1) && ok "installed openvpn" || { bad "installing openvpn failed"; tail -10 <<<"$log" | sed 's/^/    /'; }
   phase ./check.sh openvpn
 
-  say "5. Reboot: the boot lock, then gated"
+  say "5. A Tor route, with $DISTRO's tor"
+  log=$(vm "$add_tor" 2>&1) && ok "installed tor" || { bad "installing tor failed"; tail -10 <<<"$log" | sed 's/^/    /'; }
+  phase ./check.sh tor
+
+  say "6. Reboot: the boot lock, then gated"
   vm_reboot
   phase sudo ./check.sh rebooted
   phase ./check.sh routing
 
-  say "6. A boot with ipv6.disable=1 (8.0d)"
+  say "7. A boot with ipv6.disable=1 (8.0d)"
   phase sudo ./check.sh set-ipv6-off
   vm_reboot
   phase sudo ./check.sh ipv6-off
   phase ./check.sh routing
   phase ./check.sh openvpn
 
-  say "7. Removing the package"
+  say "8. Removing the package"
   log=$(vm "$remove" 2>&1) && ok "removed" || { bad "the removal failed"; tail -20 <<<"$log" | sed 's/^/    /'; }
   phase sudo ./check.sh removed
   if [[ $DISTRO == debian ]]; then

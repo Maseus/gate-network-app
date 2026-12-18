@@ -9,6 +9,8 @@
 #                                          Allow direct passes, Block blocks
 #   vm-guest-check.sh openvpn              as the login user: an OpenVPN route with the
 #                                          distribution's openvpn, to a server in the VM
+#   vm-guest-check.sh tor                  as the login user: a Tor route with the
+#                                          distribution's tor, through the Tor network
 #   sudo vm-guest-check.sh rebooted        after a reboot: the boot lock, then gated
 #   sudo vm-guest-check.sh set-ipv6-off    adds ipv6.disable=1 to the kernel's command line
 #   sudo vm-guest-check.sh ipv6-off        after that boot: the ruleset loaded (8.0d)
@@ -33,6 +35,20 @@ socket_up() { [[ -S /run/gate/gated.sock ]] && systemctl is-active --quiet gated
 # An HTTP status from the internet, or 000.
 fetch() { curl -s -o /dev/null -m 10 -w '%{http_code}' https://example.com 2>/dev/null || true; }
 reaches() { [[ $1 =~ ^[23] ]]; }
+
+# A route ($ID) and the apps, as gated sees them, for the login user.
+json() { gatectl json 2>/dev/null; }
+field() { json | python3 -I -c 'import json,sys; r=next((r for r in json.load(sys.stdin)["routes"] if r["id"] == sys.argv[1]), {}); v=r.get(sys.argv[2]); print("" if v is None else v)' "$ID" "$1"; }
+send() { gatectl send "$1" 2>&1; }
+# Gate's own id for an app (commands take that, not `cli:curl`).
+record() { json | python3 -I -c 'import json,sys; print(next((a["id"] for a in json.load(sys.stdin)["apps"] if a["appId"] == sys.argv[1]), ""))' "$1"; }
+known() { [[ -n $(record cli:curl) && -n $(record cli:python3) ]]; }
+settled() { [[ $(field status) =~ ^(up|failed)$ ]]; }
+is_up() { [[ $(field status) == up ]]; }
+# After a failure, a route carries traffic once it has been up for 10 s
+# (decision 3); its apps are blocked until then.
+in_use() { [[ $(field status) == up && $(field settling) == False ]]; }
+not_up() { [[ $(field status) =~ ^(failed|connecting)$ ]]; }
 
 case $PHASE in
 installed)
@@ -66,7 +82,6 @@ enable)
   ;;
 routing)
   [[ $EUID -ne 0 ]] || { bad "routing runs as the login user, not root"; finish; }
-  json() { gatectl json 2>/dev/null; }
   check "gatectl reaches gated as $(id -un) (uid $(id -u))" gatectl status
   check "policy Allow direct" gatectl send '{"cmd":"setPolicy","policy":"direct"}'
   code=$(gate run curl -s -o /dev/null -m 10 -w '%{http_code}' https://example.com || true)
@@ -92,18 +107,6 @@ openvpn)
   [[ $EUID -ne 0 ]] || { bad "openvpn runs as the login user, not root"; finish; }
   D=$(mktemp -d /tmp/gate-vpn.XXXX) NS=gatevpn ID=
   chmod 755 "$D"
-  json() { gatectl json 2>/dev/null; }
-  field() { json | python3 -I -c 'import json,sys; r=next((r for r in json.load(sys.stdin)["routes"] if r["id"] == sys.argv[1]), {}); v=r.get(sys.argv[2]); print("" if v is None else v)' "$ID" "$1"; }
-  send() { gatectl send "$1" 2>&1; }
-  # Gate's own id for an app (commands take that, not `cli:curl`).
-  record() { json | python3 -I -c 'import json,sys; print(next((a["id"] for a in json.load(sys.stdin)["apps"] if a["appId"] == sys.argv[1]), ""))' "$1"; }
-  known() { [[ -n $(record cli:curl) && -n $(record cli:python3) ]]; }
-  settled() { [[ $(field status) =~ ^(up|failed)$ ]]; }
-  is_up() { [[ $(field status) == up ]]; }
-  # After a failure, a route carries traffic once it has been up for 10 s
-  # (decision 3); its apps are blocked until then.
-  in_use() { [[ $(field status) == up && $(field settling) == False ]]; }
-  not_up() { [[ $(field status) =~ ^(failed|connecting)$ ]]; }
   auth_failed() { [[ $(field status) == failed && $(field errorKind) == auth ]]; }
   gate_openvpn() { pgrep -f -- '--dev gate-' | head -1; }
   vpn_start() { sudo ip netns exec $NS "$D/ovpn-server" --config "$D/server.conf" >>"$D/server.log" 2>&1 </dev/null & }
@@ -294,6 +297,67 @@ EOF
   send "{\"cmd\":\"disconnect\",\"id\":\"$ID\"}" >/dev/null
   gone() { [[ -z $(gate_openvpn) ]] && ! grep -q ': gate-' <<<"$(ip -o link)"; }
   check "disconnecting leaves no openvpn and no gate- interface" wait_until 20 gone
+  ;;
+tor)
+  # Through the real Tor network: needs the internet, as the rest does.
+  [[ $EUID -ne 0 ]] || { bad "tor runs as the login user, not root"; finish; }
+  ID= FIXED=
+  # The distribution's own tor.service may run too (Debian starts it).
+  gate_tor() { pgrep -f -- '-f /run/gate/tor/' | head -1; }
+  app() { gate run curl -s -m 30 "$@" 2>/dev/null; }
+  # check.torproject.org's verdict: true, false or nothing. Exits are
+  # sometimes slow or refused, so a few tries.
+  through_tor() {
+    local v
+    for _ in 1 2 3 4; do
+      v=$("$@" https://check.torproject.org/api/ip | grep -o '"IsTor":[a-z]*' | cut -d: -f2)
+      [[ -n $v ]] && break
+      sleep 3
+    done
+    echo "$v"
+  }
+  tidy() {
+    [[ -n $FIXED ]] && sudo gated --dns-fix undo >/dev/null 2>&1
+    send "{\"cmd\":\"moveApp\",\"appId\":\"$(record cli:curl)\",\"routeId\":null}" >/dev/null
+    [[ -n $ID ]] && send "{\"cmd\":\"deleteRoute\",\"id\":\"$ID\"}" >/dev/null
+  }
+  trap tidy EXIT
+  info "$(PATH=$PATH:/usr/sbin tor --version | head -1), installed with gated running"
+  check "policy Allow direct" gatectl send '{"cmd":"setPolicy","policy":"direct"}'
+  app -o /dev/null https://example.com
+  if grep -Eq '^hosts:.*\bresolve\b' /etc/nsswitch.conf; then
+    check "gated --dns-fix apply" sudo gated --dns-fix apply
+    FIXED=1
+  fi
+  reply=$(send '{"cmd":"addRoute","kind":"tor","name":"VM Tor"}')
+  ID=$(sed -n 's/^ok {"kind":"id","value":"\(.*\)"}$/\1/p' <<<"$reply")
+  [[ -n $ID ]] || { bad "adding a Tor route: $reply"; finish; }
+  check "set to Always" gatectl send "{\"cmd\":\"setConnectMode\",\"id\":\"$ID\",\"mode\":\"always\"}"
+  wait_until 240 is_up && ok "the Tor route is up" \
+    || { bad "the Tor route isn't up: $(field status) / $(field errorKind): $(field error)"; finish; }
+  P=$(gate_tor)
+  who=$(ps -o user:32= -p "${P:-0}")
+  check "tor runs as its own user (is: ${who:-not found})" grep -Eqx 'tor|debian-tor|toranon' <<<"$who"
+  check "tor holds no capabilities" test "$(awk '/^CapEff/{print $2}' "/proc/${P:-0}/status")" = 0000000000000000
+  exempt() { sudo nft list chain inet gate mark_out | grep -Eq "meta skuid (\"?$who\"?|$(id -u "$who")) return"; }
+  check "Gate's rules leave tor's own connections alone" wait_until 10 exempt
+  check "cli:curl moved to the route" gatectl send "{\"cmd\":\"moveApp\",\"appId\":\"$(record cli:curl)\",\"routeId\":\"$ID\"}"
+  wait_until 40 in_use; sleep 1
+  v=$(through_tor app)
+  check "the app goes through Tor (check.torproject.org: ${v:-no answer})" test "$v" = true
+  v=$(through_tor curl -s -m 30)
+  check "other apps don't (${v:-no answer})" test "$v" = false
+  [[ -n $P ]] && sudo kill -9 "$P"
+  wait_until 20 not_up && ok "tor killed: the route is down" || bad "tor killed, but the route is $(field status)"
+  code=$(app -m 8 -o /dev/null -w '%{http_code}' https://1.1.1.1)
+  check "the app on it has no network, rather than going out directly ($code)" test "${code:-000}" = 000
+  wait_until 240 in_use && ok "the route came back by itself" || bad "no reconnect: $(field status): $(field error)"
+  sleep 1
+  v=$(through_tor app)
+  check "the app goes through Tor again (${v:-no answer})" test "$v" = true
+  send "{\"cmd\":\"disconnect\",\"id\":\"$ID\"}" >/dev/null
+  gone() { [[ -z $(gate_tor) ]]; }
+  check "disconnecting stops tor" wait_until 20 gone
   ;;
 rebooted)
   check "gate-lock ran this boot" bash -c '[[ $(systemctl show -P ActiveState gate-lock) == active ]]'

@@ -36,7 +36,7 @@ app leaking onto the plain network, DNS lookups leaking past the tunnel
 | System accounts (a web server, a daemon) | Not served at all (8.4). |
 | The app (Tauri) | Runs as the user; no more trusted than the user. |
 | openvpn | Run by gated as the `openvpn` user (else `nobody`) with `CAP_NET_ADMIN` alone, on a profile Gate rebuilt. Talks to a VPN server on the internet. |
-| tor | Run by gated as the `tor` user. Talks to the Tor network. |
+| tor | Run by gated as tor's own user (`tor`, `debian-tor` or `toranon`, by distribution), else `nobody`. Talks to the Tor network. |
 | Imported configs, profiles | Written by a VPN provider or the user: untrusted text, parsed by allow-list. |
 | Desktop files, icon themes in a user's home | Written by that user: untrusted, read by root (desktop files) or the user (icons). |
 | Cgroup names under a user's tree | Chosen by that user (they can `mkdir` there): untrusted. |
@@ -197,7 +197,7 @@ The review's two recommendations were done on 2026-12-07 (decision 20):
 - **openvpn:** above; as its own user with `CAP_NET_ADMIN` alone. Dies
   with gated (`PR_SET_PDEATHSIG`, set after the change of user, which
   would clear it, from a long-lived thread).
-- **tor:** as the `tor` user, with a torrc gated writes from paths and a
+- **tor:** as its own user (else `nobody`, never root), with a torrc gated writes from paths and a
   pid only (no user text); control over a socket in its own 0700 directory under
   `/run/gate/tor`.
 - None get a shell, and none get user-chosen arguments.

@@ -17,6 +17,7 @@ GATED=/usr/local/bin/gated
 GATECTL=/usr/local/bin/gatectl
 STATE=/var/lib/gate
 TORDATA=/var/lib/gate-tor
+TOR_USER=$(for u in tor debian-tor toranon; do id -un "$u" 2>/dev/null && break; done)
 U=${SUDO_USER:?run with sudo from your own account}
 UID_=$(id -u "$U")
 SLICE=/sys/fs/cgroup/user.slice/user-$UID_.slice/user@$UID_.service/app.slice
@@ -77,7 +78,7 @@ check "no file under $STATE that group or others may open${open_files:+: $open_f
 not_root=$(find "$STATE" ! -user root -printf '%u %p\n')
 check "everything under $STATE is root's${not_root:+: $not_root}" test -z "$not_root"
 for d in "$TORDATA"/*/*; do
-  [[ -d $d ]] && check "tor data $d is 0700 tor" is_perm "$d" "700 tor"
+  [[ -d $d ]] && check "tor data $d is 0700 $TOR_USER" is_perm "$d" "700 $TOR_USER"
 done
 
 say "2. gated's privileges (section 5)"
@@ -88,7 +89,7 @@ check "no new privileges (NoNewPrivs: 1)" grep -q '^NoNewPrivs:[[:space:]]*1' /p
 score=$(systemd-analyze security gated.service 2>/dev/null | sed -n 's/.*Overall exposure level for gated.service: \([0-9.]*\).*/\1/p')
 check "systemd-analyze security: ${score:-?} (3.2 when written; at most 3.5)" awk -v s="${score:-99}" 'BEGIN { exit !(s <= 3.5) }'
 for p in $(pgrep -P "$PID" -x tor); do
-  check "tor (pid $p) runs as the tor user" test "$(ps -o user= -p "$p")" = tor
+  check "tor (pid $p) runs as the tor user" test "$(ps -o user:32= -p "$p")" = "$TOR_USER"
 done
 ovpn_user=$(getent passwd openvpn >/dev/null && echo openvpn || echo nobody)
 ovpns=$(pgrep -P "$PID" -x openvpn)

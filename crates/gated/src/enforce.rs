@@ -458,7 +458,7 @@ pub struct Enforcer {
     elements: Option<String>,
     routing: Option<State>,
     checked: Instant,
-    tor_uid: Option<u32>,
+    tor_uid: crate::tor::TorUid,
     /// Set when nftables changed (8.0b, `Netlink::watch_nftables`): look
     /// whether Gate's table is still there.
     nft_changed: Arc<std::sync::atomic::AtomicBool>,
@@ -477,7 +477,7 @@ impl Enforcer {
             elements: None,
             routing: None,
             checked: Instant::now(),
-            tor_uid: None,
+            tor_uid: Default::default(),
             nft_changed: Arc::default(),
             table_checked: Instant::now(),
         }
@@ -489,8 +489,9 @@ impl Enforcer {
         Arc::clone(&self.nft_changed)
     }
 
-    /// The user gated runs tor as (7.4): its connections are never marked.
-    pub fn with_tor_uid(mut self, uid: Option<u32>) -> Self {
+    /// The user gated runs tor as (7.4), as of the latest connect: its
+    /// connections are never marked.
+    pub fn with_tor_uid(mut self, uid: crate::tor::TorUid) -> Self {
         self.tor_uid = uid;
         self
     }
@@ -530,7 +531,7 @@ impl Enforcer {
         }
         one_rule_per_cgroup(&mut rules.apps);
         drop_unholdable(&mut rules.apps);
-        rules.tor_uid = self.tor_uid;
+        rules.tor_uid = *self.tor_uid.lock().unwrap_or_else(|e| e.into_inner());
         Ok((rules, tables))
     }
 
