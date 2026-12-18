@@ -156,6 +156,29 @@ vm_reboot() {
   for _ in $(seq 60); do vm true 2>/dev/null || { gone=1; break; }; sleep 1; done
   [[ -n $gone ]] || die "the VM didn't go down for its reboot"
   wait_ssh 300 || die "the VM didn't come back after a reboot"
+  # One login can get through while the VM is still starting: on
+  # 2026-12-18 Debian's sshd then reset the next connections, and three
+  # phases ran into that. So wait for the boot to finish (ssh's own
+  # failures are exit 255; "degraded" is fine, the phases check Gate's
+  # units), then for SSH to answer several times in a row.
+  local rc=255
+  for _ in $(seq 60); do
+    vm 'systemctl is-system-running --wait >/dev/null' 2>/dev/null; rc=$?
+    [[ $rc != 255 ]] && break
+    sleep 2
+  done
+  [[ $rc != 255 ]] || die "the VM's SSH didn't settle after a reboot"
+  wait_ssh_steady 3 60 || die "the VM's SSH didn't settle after a reboot"
+}
+
+# wait_ssh_steady N SECONDS: SSH answers N times in a row, a second apart.
+wait_ssh_steady() {
+  local want=$1 limit=$2 run=0
+  for _ in $(seq "$limit"); do
+    if vm true 2>/dev/null; then run=$((run + 1)); [[ $run -ge $want ]] && return 0; else run=0; fi
+    sleep 1
+  done
+  return 1
 }
 
 vm_stop() {
