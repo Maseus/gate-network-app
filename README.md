@@ -215,3 +215,7 @@ version. It is distributed in the hope that it will be useful, but
 WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
 or FITNESS FOR A PARTICULAR PURPOSE. See [LICENSE](LICENSE) for the full
 text.
+
+Gate is an independent project, not affiliated with or endorsed by Proton
+AG. Proton and Proton VPN are trademarks of Proton AG; Gate only imports
+the configuration files you download from your own Proton account.
