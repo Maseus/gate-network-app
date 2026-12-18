@@ -1,5 +1,7 @@
 # Gate
 
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
+
 Gate decides which way each app's traffic leaves your computer: straight
 out, through a WireGuard, OpenVPN or Proton VPN, through Tor, or not at
 all. Your browser can use a VPN while a game stays on your normal
