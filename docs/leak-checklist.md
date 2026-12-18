@@ -1,63 +1,79 @@
 # Leak checklist
 
+How to check for yourself that an app on a VPN or Tor route doesn't leak:
+its address, its DNS lookups, or its traffic when the tunnel drops. It
+takes about ten minutes. Do it after setting up a new route, and again
+after a Gate update if you rely on it.
+
+The sites below are suggestions: any site that shows the same thing will
+do. You visit them through the route, so they only see the route's
+address.
+
+## Check it yourself
+
+You need a browser on a route (here Firefox on a VPN route), with
+everything else as it is.
+
+1. **Your real address.** In a terminal (terminals aren't routed unless
+   you routed yours), run `curl -s https://ifconfig.me; echo`. Write it
+   down: this is **HOME**.
+2. **Put Firefox on the route**, close Firefox completely, and start it
+   again from the applications menu (not from a terminal, or it belongs to
+   the terminal).
+3. Go through the table. Each line should pass.
+
+| # | What | How | Pass |
+|---|------|-----|------|
+| 1 | Public address | Open <https://ipleak.net> (or <https://mullvad.net/check>). | It shows the VPN's exit (for Proton, its country and provider), never HOME. |
+| 2 | DNS | <https://www.dnsleaktest.com>, **Extended test**. | Only the VPN provider's resolvers, or the custom server you set. None from your internet provider, router or local network. |
+| 3 | WebRTC | <https://browserleaks.com/webrtc>. | The public address WebRTC finds is the VPN's, never HOME. A local `10.x` address (the tunnel's) or an mDNS `….local` name is fine. |
+| 4 | IPv6 | <https://test-ipv6.com>. | No IPv6 at all: Gate blocks IPv6 on tunnel routes for now. Your own IPv6 address must never appear. |
+| 5 | The rest of the computer | `curl -s https://ifconfig.me` in the terminal again. | Still HOME: only Firefox is routed. |
+| 6 | The tunnel drops | Start a big download in Firefox (e.g. <https://nbg1-speed.hetzner.com/1GB.bin>), then press **Disconnect** on the route (with **If this route goes down** on *Block its traffic*). | The download stops or fails. It never carries on at your normal speed while the route is off. Press **Connect** afterwards. |
+| 7 | Warnings | The route's panel. | No "DNS may leave outside this tunnel" warning. If there is one, press **Fix it** (see [Troubleshooting](troubleshooting.md#dns-may-leave-outside-this-tunnel)) and run check 2 again. |
+
+For a **Tor** route, check 1 should show a Tor exit (ipleak.net says so)
+and check 2 only addresses near that exit. Check 3 may find nothing at
+all: WebRTC uses UDP, which Tor routes block.
+
+If a check fails, note what it showed and see
+[Asking for help](troubleshooting.md#asking-for-help).
+
+## What these checks don't cover
+
+- **Programs on the same route** share it: a check on Firefox says nothing
+  about an app on another route. Repeat it for each app that matters.
+- **Your browser itself** can identify you through cookies, logins or
+  fingerprinting, whatever route it's on. Gate only decides the way out.
+- **Malware running as you** can borrow another app's route
+  ([Security](security.md#what-gate-is-for-and-what-it-isnt)).
+
+## The scripted check (developers)
+
 Run this whenever a change could affect where traffic goes: a new route
-type, routing or firewall changes, DNS handling, a release. It checks one
-app (Firefox) on one tunnel route from the outside, the way a user would,
-while `dev/leak-check.sh` counts every Firefox packet that leaves *not*
-through the tunnel.
+type, routing or firewall changes, DNS handling, a release.
+`dev/leak-check.sh` goes through the checks above with you and counts
+every Firefox packet that leaves *not* through the tunnel:
 
 ```
 cargo build -p gated
 sudo dev/leak-check.sh PATH/TO/CONFIG.conf
 ```
 
-Start Firefox **from the launcher** (not from a terminal: then it would
-be part of the terminal's app) before running the script. Only Firefox
-goes on the route; everything else stays on Allow direct.
+Start Firefox from the launcher before running it. Only Firefox goes on
+the route; everything else stays on Allow direct. The script cuts the
+tunnel itself for check 6, and its check 7 is a packet count instead of
+the panel: `leaked: 0 packets` and `DNS to the local resolver: 0`. If a check fails,
+look at `gated.log` in the script's temp folder before it cleans up (the
+script says where), and at `nft list table inet gate`.
 
-The sites below are suggestions: any site that shows the same thing will
-do. You're visiting them through the tunnel, so they only ever see the
-tunnel's address.
+Things that aren't leaks:
 
-## Before you start
-
-Note your real public address, from a terminal (not routed):
-
-```
-curl -s https://ifconfig.me; echo
-```
-
-Call it **HOME**. If you have IPv6, `curl -6 -s https://ifconfig.me` gives
-**HOME6**.
-
-## The checks
-
-| # | What | How | Pass |
-|---|------|-----|------|
-| 1 | Public address | Open <https://ipleak.net> (or <https://mullvad.net/check>). | It shows the tunnel's exit (for Proton, its country and provider), never HOME. |
-| 2 | DNS | <https://www.dnsleaktest.com>, **Extended test**. | Only the tunnel provider's resolvers. None from your ISP, router or local network. |
-| 3 | WebRTC | <https://browserleaks.com/webrtc>. | The public address WebRTC finds is the tunnel's, never HOME. A local address of `10.x` (the tunnel's) or an mDNS `….local` name is fine. |
-| 4 | IPv6 | <https://test-ipv6.com>. | No IPv6 at all (for now: Gate blocks IPv6 on tunnel routes until roadmap 7.7). HOME6 must never appear. |
-| 5 | The rest of the machine | `curl -s https://ifconfig.me` in a terminal again. | Still HOME: only Firefox is routed. |
-| 6 | Tunnel killed mid-download | Start a big download in Firefox (e.g. <https://nbg1-speed.hetzner.com/1GB.bin>), then let the script cut the tunnel. | The download stalls; it may resume once the route reconnects. It never continues at your normal speed while the tunnel is gone. |
-| 7 | Packets that left another way | The script's report at the end. | `leaked: 0 packets` and `DNS to the local resolver: 0`. |
-
-If a check fails, note what it showed, then look at `gated.log` in the
-script's temp folder before it cleans up (the script says where), and
-at `nft list table inet gate`.
-
-## Known limits (not leaks)
-
-- **IPv6 is blocked, not tunnelled,** on tunnel routes until 7.7.
-- **Local network:** the Local network setting (decision 10) arrives with
-  5.6. Until then a routed app's LAN traffic also goes into the tunnel.
-- **systemd-resolved:** where it's running, glibc's `resolve` module
-  (`hosts: … resolve …` in `/etc/nsswitch.conf`) hands lookups to
-  resolved over a local socket instead of UDP port 53, so Gate's DNS
-  redirect never sees them and resolved sends them the normal way. Check
-  2 would show your ISP's resolvers. Roadmap 5.5 has to handle this. On
-  the dev machine resolved isn't running (lookups go straight to the
-  router over UDP, which Gate redirects).
+- **IPv6 is blocked, not tunnelled,** on tunnel routes (roadmap 7.7).
+- **systemd-resolved:** where glibc's `resolve` module is in
+  `/etc/nsswitch.conf`, lookups bypass Gate until the DNS fix is applied
+  (decision 16). The route shows the warning; check 2 would show your
+  provider's resolvers.
 - **Existing connections** at the moment Firefox moves onto the route
   break and reconnect through the tunnel; reload open tabs.
 

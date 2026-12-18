@@ -24,4 +24,4 @@ install -Dm644 "$ROOT/packaging/gate-app.desktop" "$DEST/usr/share/applications/
 install -Dm644 "$ROOT/src-tauri/icons/32x32.png" "$DEST/usr/share/icons/hicolor/32x32/apps/gate-app.png"
 install -Dm644 "$ROOT/src-tauri/icons/128x128.png" "$DEST/usr/share/icons/hicolor/128x128/apps/gate-app.png"
 install -Dm644 "$ROOT/src-tauri/icons/icon.png" "$DEST/usr/share/icons/hicolor/512x512/apps/gate-app.png"
-install -Dm644 -t "$DEST/usr/share/doc/gate" "$ROOT/docs/recovery.md" "$ROOT/docs/leak-checklist.md" "$ROOT/docs/security.md"
+install -Dm644 -t "$DEST/usr/share/doc/gate" "$ROOT/docs/recovery.md" "$ROOT/docs/troubleshooting.md" "$ROOT/docs/leak-checklist.md" "$ROOT/docs/security.md"

@@ -63,21 +63,23 @@ that one boot: neither the boot lock nor `gated` runs, so nothing is
 blocked. Nothing is changed for good: the next normal boot has Gate back.
 The Gate window says "Gate is off for this boot".
 
-**systemd-boot** (this machine's boot loader):
+**systemd-boot** (Arch's usual boot loader):
 
 1. Restart. If the boot menu doesn't show, hold **Space** while the
    machine starts. From a running system, `systemctl reboot
    --boot-loader-menu=30` restarts and shows the menu for 30 seconds.
-2. Choose the entry you normally boot (Arch Linux), and press **e**.
+2. Choose the entry you normally boot, and press **e**.
 3. Go to the end of the line, type a space and `gate.off`, then press
-   **Enter**. You're asked for your disk password as usual.
+   **Enter**. If your disk is encrypted, you're asked for its password as
+   usual.
 
 If pressing **e** does nothing, editing is turned off in
 `/boot/loader/loader.conf` (`editor no`); use the text console instead.
 
-**GRUB**: at the menu, choose the entry and press **e**. Find the line
-that starts with `linux`, add a space and `gate.off` at its end, then
-press **Ctrl+X**.
+**GRUB** (Debian's and Fedora's): at the menu, choose the entry and press
+**e**. If the menu doesn't show, hold **Shift** (or press **Esc**) while
+the machine starts. Find the line that starts with `linux`, add a space
+and `gate.off` at its end, then press **Ctrl+X**.
 
 ## Checking what's going on
 
@@ -87,6 +89,16 @@ press **Ctrl+X**.
 
 ## Removing Gate completely
 
-From the repository: `sudo packaging/dev-install.sh uninstall` (add
-`--purge` to delete Gate's settings too). It removes the services and
-all of Gate's rules, and says so if anything is left.
+Remove the package (`sudo pacman -R gate`, `sudo apt remove gate`, `sudo
+dnf remove gate`). Before its files go, it stops Gate and takes all of
+its rules and tunnels out, and puts `/etc/nsswitch.conf` back if Gate's
+DNS fix changed it. If any of that fails it says so and what to run.
+Your settings stay in `/var/lib/gate`; `sudo apt purge gate` deletes
+them too.
+
+Installed from the repository instead: `sudo packaging/dev-install.sh
+uninstall` (add `--purge` to delete Gate's settings too). It removes the
+services and all of Gate's rules, and says so if anything is left.
+
+When Gate works but doesn't do what you expect, see
+[Troubleshooting](troubleshooting.md).
