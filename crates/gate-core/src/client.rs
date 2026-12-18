@@ -46,13 +46,7 @@ impl Client {
     ) -> io::Result<Client> {
         let mut stream = UnixStream::connect(path)?;
         stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-        write_frame(&mut stream, &ClientMsg::Hello { protocol: PROTOCOL_VERSION, client: name.into(), locale: user_locale() })?;
-        let server = match read_frame::<ServerMsg>(&mut stream)? {
-            Some(ServerMsg::Welcome { server, .. }) => server,
-            Some(ServerMsg::Refused { reason }) => return Err(io::Error::new(io::ErrorKind::ConnectionRefused, reason)),
-            Some(other) => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("unexpected {other:?}"))),
-            None => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the Gate service closed the connection")),
-        };
+        let server = handshake(&mut stream, name, user_locale())?;
         stream.set_read_timeout(None)?;
 
         let pending: Pending = Arc::default();
@@ -136,4 +130,47 @@ pub fn socket_path() -> std::path::PathBuf {
 /// `LC_ALL`, then `LC_MESSAGES`, then `LANG`.
 pub fn user_locale() -> Option<String> {
     ["LC_ALL", "LC_MESSAGES", "LANG"].iter().find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+}
+
+/// Says hello and reads the answer: the server's name, or why not.
+///
+/// gated refuses a connection over its limits as it accepts it, without
+/// reading the hello, so its close can beat our write (broken pipe); its
+/// refusal is still waiting to be read, and says more than EPIPE does.
+fn handshake(stream: &mut UnixStream, name: &str, locale: Option<String>) -> io::Result<String> {
+    let sent = write_frame(stream, &ClientMsg::Hello { protocol: PROTOCOL_VERSION, client: name.into(), locale });
+    let reply = read_frame::<ServerMsg>(stream);
+    if let Ok(Some(ServerMsg::Refused { reason })) = reply {
+        return Err(io::Error::new(io::ErrorKind::ConnectionRefused, reason));
+    }
+    sent?;
+    match reply? {
+        Some(ServerMsg::Welcome { server, .. }) => Ok(server),
+        Some(other) => Err(io::Error::new(io::ErrorKind::InvalidData, format!("unexpected {other:?}"))),
+        None => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the Gate service closed the connection")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The race CI hit (2026-12-18), made certain: gated has sent its
+    /// refusal and closed before our hello is written. The refusal's
+    /// reason comes back, not "broken pipe".
+    #[test]
+    fn a_refusal_that_beats_the_hello_is_still_read() {
+        let (mut ours, mut theirs) = UnixStream::pair().unwrap();
+        write_frame(&mut theirs, &ServerMsg::Refused { reason: "too many connections from you".into() }).unwrap();
+        drop(theirs);
+        let e = handshake(&mut ours, "t", None).unwrap_err();
+        assert_eq!((e.kind(), e.to_string()), (io::ErrorKind::ConnectionRefused, "too many connections from you".into()));
+    }
+
+    #[test]
+    fn a_closed_connection_without_an_answer_says_so() {
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        drop(theirs);
+        assert!(handshake(&mut ours, "t", None).is_err());
+    }
 }

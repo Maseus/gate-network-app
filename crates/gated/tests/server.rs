@@ -300,7 +300,9 @@ fn one_user_can_hold_only_a_few_connections() {
     let path = start();
     let mut held: Vec<Client> = (0..gated::MAX_CONNECTIONS_PER_USER).map(|_| client(&path)).collect();
     let mut s = UnixStream::connect(&path).unwrap();
-    write_frame(&mut s, &ClientMsg::Hello { protocol: gate_core::protocol::PROTOCOL_VERSION, client: "one more".into(), locale: None }).unwrap();
+    // gated refuses as it accepts, without reading: its close can beat this
+    // write (broken pipe, seen on CI), and the refusal is there either way.
+    let _ = write_frame(&mut s, &ClientMsg::Hello { protocol: gate_core::protocol::PROTOCOL_VERSION, client: "one more".into(), locale: None });
     match read_frame::<ServerMsg>(&mut s).unwrap() {
         Some(ServerMsg::Refused { reason }) => assert!(reason.contains("from you"), "{reason}"),
         other => panic!("expected a refusal, got {other:?}"),
