@@ -261,13 +261,15 @@ fn in_sandbox() {
 
     // 1. The real tor, no network: a network error with tor's reason, in time; nothing left.
     let mut real = base.clone();
-    real.connect_timeout = Duration::from_secs(5);
+    // tor needs a few seconds to start before it can say why it can't get
+    // out: on a CI runner more than 5 (it was still "Starting" there).
+    real.connect_timeout = Duration::from_secs(20);
     let d = driver_with(real);
     let t = Instant::now();
     let e = d.connect(&route("r1", RouteStatus::Connecting)).unwrap_err();
     assert_eq!(e.0, ErrorKind::Network, "{e:?}");
-    assert!(e.1.starts_with("Tor couldn't reach the Tor network within 5 s: Network is unreachable"), "{}", e.1);
-    assert!(t.elapsed() < Duration::from_secs(9), "{:?}", t.elapsed());
+    assert!(e.1.starts_with("Tor couldn't reach the Tor network within 20 s: Network is unreachable"), "{}", e.1);
+    assert!(t.elapsed() < Duration::from_secs(24), "{:?}", t.elapsed());
     wait_for("the real tor to exit", 5, || tors(&run).is_empty());
     assert!(!run.join(format!("{:04x}", slots.get(UID, "r1").unwrap().0)).exists(), "its run directory went too");
     assert!(dir.join("tor-data/1000/r1").is_dir(), "its data directory stays: the next connect starts from its cache");
