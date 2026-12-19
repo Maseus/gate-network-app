@@ -62,13 +62,13 @@ fn cases() -> Vec<(&'static str, Rules)> {
     let paused = user_rules(&paused, &sample_slots(), &sample_cgroups());
 
     // DNS and LAN edge cases, by hand.
-    let r = |slot, dns, lan| RouteRules { slot: Slot(slot), dns, lan, tor: None };
+    let r = |slot, dns, lan| RouteRules { slot: Slot(slot), dns, lan, tor: None, direct: false };
     let edges = Rules {
         routes: vec![
             r(0x10, Dns::Server("[2001:db8::53]:53".parse().unwrap()), LanMode::Allow),
             r(0x11, Dns::Blocked, LanMode::Block),
             // A Tor route whose tor is up (7.4).
-            RouteRules { slot: Slot(0x12), dns: Dns::Server("127.0.0.1:9053".parse().unwrap()), lan: LanMode::Block, tor: Some(TorPorts { trans: 9040, dns: 9053 }) },
+            RouteRules { slot: Slot(0x12), dns: Dns::Server("127.0.0.1:9053".parse().unwrap()), lan: LanMode::Block, tor: Some(TorPorts { trans: 9040, dns: 9053 }), direct: false },
             r(0xfffe, Dns::System, LanMode::Allow),
         ],
         apps: vec![
@@ -261,7 +261,7 @@ fn sandbox_blocked_and_stale_flows() {
         eprintln!("SKIPPED: not running in an app cgroup ({own:?})");
         return;
     }
-    let r = |n| RouteRules { slot: Slot(n), dns: Dns::System, lan: LanMode::Allow, tor: None };
+    let r = |n| RouteRules { slot: Slot(n), dns: Dns::System, lan: LanMode::Allow, tor: None, direct: false };
     let app = |target| vec![AppRules { cgroup: own.clone(), target }];
     let blocked = ruleset(&Rules { routes: vec![r(1), r(2)], apps: app(Target::Block), tor_uid: None }).unwrap();
     let on_r2 = ruleset(&Rules { routes: vec![r(1), r(2)], apps: app(Target::Route(Slot(2))), tor_uid: None }).unwrap();
@@ -339,6 +339,7 @@ fn sandbox_tor_redirect() {
         dns: if up { Dns::Server("127.0.0.1:9998".parse().unwrap()) } else { Dns::Blocked },
         lan: LanMode::Allow,
         tor: up.then_some(TorPorts { trans: 9999, dns: 9998 }),
+        direct: false,
     };
     let on_tor = vec![AppRules { cgroup: own.clone(), target: Target::Route(Slot(5)) }];
     let up = Rules { routes: vec![tor(true)], apps: on_tor.clone(), tor_uid: None };
@@ -507,7 +508,7 @@ fn sandbox_tor_own_connections_go_out() {
     let Ok(Some(tor)) = nix::unistd::User::from_name("tor") else { return eprintln!("SKIPPED: no tor user") };
     let uid = tor.uid.as_raw();
     let rules = |tor_uid| Rules {
-        routes: vec![RouteRules { slot: Slot(5), dns: Dns::Server("127.0.0.1:9998".parse().unwrap()), lan: LanMode::Block, tor: Some(TorPorts { trans: 9999, dns: 9998 }) }],
+        routes: vec![RouteRules { slot: Slot(5), dns: Dns::Server("127.0.0.1:9998".parse().unwrap()), lan: LanMode::Block, tor: Some(TorPorts { trans: 9999, dns: 9998 }), direct: false }],
         apps: vec![AppRules { cgroup: own.clone(), target: Target::Route(Slot(5)) }],
         tor_uid,
     };
@@ -595,7 +596,7 @@ fn sandbox_replies_and_moved_connections() {
     if cgroup_level(&own) != Some(5) {
         return eprintln!("SKIPPED: not running in an app cgroup ({own:?})");
     }
-    let route = RouteRules { slot: Slot(1), dns: Dns::Blocked, lan: LanMode::Block, tor: None };
+    let route = RouteRules { slot: Slot(1), dns: Dns::Blocked, lan: LanMode::Block, tor: None, direct: false };
     let rules = |target: Option<Target>| Rules { routes: vec![route.clone()], apps: target.map(|t| vec![AppRules { cgroup: own.clone(), target: t }]).unwrap_or_default(), tor_uid: None };
     let sh = r#"
         set -e

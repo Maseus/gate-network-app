@@ -109,7 +109,7 @@ fn in_sandbox() {
     let mut nl = Netlink::open().unwrap();
 
     // ---- First apply --------------------------------------------------------
-    let want = desired(&specs(LanMode::Allow), &lan, iface_up);
+    let want = desired(&specs(LanMode::Allow), &lan, iface_up, &V6Links::read(&mut nl).unwrap());
     let t1 = iface_up("gate-t1").expect("gate-t1 is up");
     assert!(want.routes.iter().any(|r| r.kind == Kind::Dev(t1)), "the tunnel route is wanted: {want:?}");
     let ops = reconcile(&mut nl, &want).unwrap();
@@ -137,18 +137,73 @@ fn in_sandbox() {
     must("link del gate-t1");
     assert_eq!(route_get("1.1.1.1", Some(m1)), None, "dead tunnel: blackholed, nothing falls through");
     // The kernel already dropped the tunnel's route; nothing else to do.
-    let want = desired(&specs(LanMode::Allow), &lan, iface_up);
+    let want = desired(&specs(LanMode::Allow), &lan, iface_up, &V6Links::read(&mut nl).unwrap());
     assert_eq!(reconcile(&mut nl, &want).unwrap(), vec![]);
     // It comes back (a new interface, so a new index).
     must("link add gate-t1 type veth peer name gate-t1p");
     must("link set gate-t1 up");
-    let want = desired(&specs(LanMode::Allow), &lan, iface_up);
+    let want = desired(&specs(LanMode::Allow), &lan, iface_up, &V6Links::read(&mut nl).unwrap());
     let ops = reconcile(&mut nl, &want).unwrap();
     assert_eq!(ops.len(), 2, "its default route, in the route's table and its DNS table: {ops:?}");
     assert_eq!(route_get("1.1.1.1", Some(m1)).as_deref(), Some("gate-t1"));
 
+    // ---- IPv6 through the tunnel (7.7) --------------------------------------
+    // (Until here gate-t1 had only a link-local IPv6 address: blackholed.)
+    must("addr add fd00:9::2/128 dev gate-t1 nodad noprefixroute");
+    let want = desired(&specs(LanMode::Allow), &lan, iface_up, &V6Links::read(&mut nl).unwrap());
+    let ops = reconcile(&mut nl, &want).unwrap();
+    assert_eq!(ops.len(), 5, "two default routes, and the last resort's address, route and rule: {ops:?}");
+    assert_eq!(reconcile(&mut nl, &want).unwrap(), vec![], "read back as asked for");
+    assert_eq!(route_get("2001:db8::1", Some(m1)).as_deref(), Some("gate-t1"), "route 1, IPv6: its tunnel");
+    assert_eq!(route_get("2001:db8::1", Some(m2)), None, "route 2, tunnel down: blackholed");
+    assert_eq!(route_get("2001:db8::1", Some(m3)), None, "Tor: blackholed");
+    assert_eq!(route_get("2001:db8::1", None).as_deref(), Some("up0"), "unmarked, with IPv6 on the network: main table");
+    // No IPv6 on the network: the last resort, which leads nowhere. Not out
+    // of any interface, nor to a server on this machine, with no nftables
+    // rules here to stop it.
+    must("-6 route del default via 2001:db8:50::1 dev up0");
+    assert_eq!(route_get("2001:db8::1", None).as_deref(), Some("lo"), "unmarked, without: the last resort");
+    let tcp = std::net::TcpListener::bind("[::]:0").unwrap();
+    let udp = std::net::UdpSocket::bind("[::]:0").unwrap();
+    tcp.set_nonblocking(true).unwrap();
+    udp.set_nonblocking(true).unwrap();
+    let to = |port| std::net::SocketAddr::new("2001:db8::1".parse().unwrap(), port);
+    let sent = || -> u64 { ["up0", "gate-t1"].iter().map(|i| must(&format!("-s -j link show dev {i}")).split("\"tx\":{\"bytes\":").nth(1).unwrap().split(',').next().unwrap().parse::<u64>().unwrap()).sum() };
+    let client = std::net::UdpSocket::bind("[::]:0").unwrap();
+    let before = sent();
+    client.connect(to(udp.local_addr().unwrap().port())).expect("the lookup succeeds");
+    assert_eq!(client.local_addr().unwrap().ip(), std::net::IpAddr::from(LAST_RESORT_SOURCE));
+    // What its packets are sized for: a tunnel, not `lo`'s 64 KB.
+    let (mut mtu, mut len) = (0i32, 4u32);
+    let r = unsafe { nix::libc::getsockopt(std::os::fd::AsRawFd::as_raw_fd(&client), nix::libc::IPPROTO_IPV6, nix::libc::IPV6_MTU, (&raw mut mtu).cast(), &mut len) };
+    assert_eq!((r, mtu), (0, 1280));
+    for _ in 0..10 {
+        let _ = client.send(&[0; 1000]);
+    }
+    let e = std::net::TcpStream::connect_timeout(&to(tcp.local_addr().unwrap().port()), std::time::Duration::from_secs(3)).unwrap_err();
+    assert_ne!(e.kind(), std::io::ErrorKind::TimedOut, "an error, not silence: {e}");
+    assert!(tcp.accept().is_err() && udp.recv(&mut [0; 10]).is_err(), "nothing reached this machine's servers");
+    assert!(sent() - before < 5000, "nothing left");
+    // The address goes (the tunnel reconnected with another config): all of it goes.
+    must("addr del fd00:9::2/128 dev gate-t1");
+    must("-6 route add default via 2001:db8:50::1 dev up0");
+    let want = desired(&specs(LanMode::Allow), &lan, iface_up, &V6Links::read(&mut nl).unwrap());
+    assert_eq!(reconcile(&mut nl, &want).unwrap().len(), 5);
+    assert_eq!(route_get("2001:db8::1", Some(m1)), None, "blackholed again");
+    assert!(!must("-6 addr show dev lo").contains("fd47:"), "no address left on lo");
+    // IPv6 switched off on lo only: no last resort, and no error.
+    must("addr add fd00:9::2/128 dev gate-t1 nodad noprefixroute");
+    std::fs::write("/proc/sys/net/ipv6/conf/lo/disable_ipv6", "1").unwrap();
+    let want = desired(&specs(LanMode::Allow), &lan, iface_up, &V6Links::read(&mut nl).unwrap());
+    assert!(!want.last_resort_source);
+    reconcile(&mut nl, &want).unwrap();
+    assert_eq!(route_get("2001:db8::1", Some(m1)).as_deref(), Some("gate-t1"));
+    std::fs::write("/proc/sys/net/ipv6/conf/lo/disable_ipv6", "0").unwrap();
+    let want = desired(&specs(LanMode::Allow), &lan, iface_up, &V6Links::read(&mut nl).unwrap());
+    reconcile(&mut nl, &want).unwrap();
+
     // ---- Local network: Allow → Block, in place -----------------------------
-    let want = desired(&specs(LanMode::Block), &lan, iface_up);
+    let want = desired(&specs(LanMode::Block), &lan, iface_up, &V6Links::read(&mut nl).unwrap());
     let ops = reconcile(&mut nl, &want).unwrap();
     assert_eq!(ops.len(), 3, "one replacement per LAN entry: {ops:?}");
     assert_eq!(route_get("192.168.50.7", Some(m1)), None, "LAN Block: blackholed");

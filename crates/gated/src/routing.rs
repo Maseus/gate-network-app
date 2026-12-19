@@ -5,8 +5,9 @@
 //! - `blackhole default` for IPv4 and IPv6, at a high metric, so traffic is
 //!   dropped whenever nothing better is there. When a tunnel interface goes
 //!   away, the kernel deletes its routes and the blackhole is what's left.
-//! - `default dev <tunnel>` while the tunnel's interface is up. IPv4 only for
-//!   now: IPv6 stays blackholed until 7.7.
+//! - `default dev <tunnel>` while the tunnel's interface is up: for IPv4, and
+//!   for IPv6 if the interface has an IPv6 address (7.7). Without one, IPv6
+//!   stays blackholed.
 //! - One entry per local subnet: `<subnet> dev <uplink>` for Local network
 //!   Allow, `blackhole <subnet>` for Block. Being more specific than
 //!   `default`, they win.
@@ -21,6 +22,10 @@
 //! main table (7.1). Tor has no tunnel interface, so its table only blackholes
 //! (its traffic is redirected to tor in nftables, decision 13).
 //!
+//! While some tunnel carries IPv6 there's also the last-resort IPv6 route
+//! ([`LAST_RESORT_TABLE`], decision 23), so apps can use it on a network
+//! that has no IPv6 of its own.
+//!
 //! [`reconcile`] makes the kernel match what's wanted. It only ever touches
 //! Gate's tables (numbered like Gate's marks) and rules that point at them or
 //! carry Gate's protocol tag, so other software's routing is left alone. The
@@ -33,8 +38,9 @@ use crate::ruleset::{Slot, BLOCK_SLOT, MARK_BASE};
 use gate_core::engine::Engine;
 use gate_core::model::{LanMode, Route, RouteType};
 use netlink_packet_core::{NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE};
+use netlink_packet_route::address::{AddressAttribute, AddressFlags, AddressMessage, AddressScope};
 use netlink_packet_route::route::{
-    RouteAddress, RouteAttribute, RouteHeader, RouteMessage, RouteProtocol, RouteScope, RouteType as RtType,
+    RouteAddress, RouteAttribute, RouteHeader, RouteMessage, RouteMetric, RouteProtocol, RouteScope, RouteType as RtType,
 };
 use netlink_packet_route::rule::{RuleAction, RuleAttribute, RuleHeader, RuleMessage};
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
@@ -82,8 +88,34 @@ pub fn dns_table_of(slot: Slot) -> u32 {
     DNS_TABLE_BASE | slot.0 as u32
 }
 
+/// The table of the last-resort IPv6 route (7.7, decision 23).
+///
+/// An app's first packet is routed *before* `mark_out` can mark it. With no
+/// IPv6 default route in the main table that first lookup fails, and
+/// `connect()` with it ("Network is unreachable"): nothing ever reaches
+/// Gate's rules, so a tunnel's IPv6 would work only where the network has
+/// IPv6 too. So while a tunnel carries IPv6, lookups that found nothing
+/// anywhere else end here, at `default dev lo`. A routed app's packet is
+/// then marked and re-routed into its tunnel as usual.
+///
+/// It leads nowhere by itself: the kernel discards what it's given (it makes
+/// an IPv6 route through `lo` a reject route, but lets lookups succeed), so
+/// nothing leaves and nothing reaches a server on this machine, with or
+/// without Gate's rules. They only refuse TCP sooner (`filter_out`).
+pub const LAST_RESORT_TABLE: u32 = 0x4765_0000;
+/// After `main` (32766) and `default` (32767).
+pub const LAST_RESORT_PRIORITY: u32 = 33000;
+/// The last-resort route's source address, on `lo`. Private (a ULA) on
+/// purpose: address sorting (RFC 6724) then ranks IPv6 destinations below
+/// IPv4 ones, so apps that aren't in a tunnel keep preferring IPv4, which
+/// works, over IPv6, which doesn't. The tunnel's masquerade replaces it.
+pub const LAST_RESORT_SOURCE: Ipv6Addr = Ipv6Addr::new(0xfd47, 0x6174, 0x6500, 0, 0, 0, 0, 1);
+/// Its MTU. Without one, connections would size their packets for `lo`'s
+/// 64 KB; every IPv6 tunnel takes 1280.
+const LAST_RESORT_MTU: u32 = 1280;
+
 fn is_gate_table(t: u32) -> bool {
-    matches!(t & 0xffff_0000, MARK_BASE | DNS_TABLE_BASE) && !matches!((t & 0xffff) as u16, 0 | BLOCK_SLOT)
+    t == LAST_RESORT_TABLE || matches!(t & 0xffff_0000, MARK_BASE | DNS_TABLE_BASE) && !matches!((t & 0xffff) as u16, 0 | BLOCK_SLOT)
 }
 
 /// An IP prefix, normalised (host bits cleared).
@@ -186,6 +218,8 @@ pub enum Kind {
     Blackhole,
     /// Out this interface (by index), no gateway.
     Dev(u32),
+    /// The last-resort route: out `lo` (by index), from [`LAST_RESORT_SOURCE`].
+    LastResort(u32),
     /// Anything else found in a Gate table. Never wanted.
     Other,
 }
@@ -227,19 +261,59 @@ pub enum DnsProto {
 pub struct State {
     pub rules: BTreeSet<RuleEntry>,
     pub routes: BTreeSet<RouteEntry>,
+    /// [`LAST_RESORT_SOURCE`] is on `lo`.
+    pub last_resort_source: bool,
+}
+
+/// Which interfaces can carry IPv6 (7.7).
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct V6Links {
+    /// Interfaces with an IPv6 address other than link-local ones, by index.
+    pub with_address: BTreeSet<u32>,
+    /// `lo`'s index, if it's up and takes IPv6 addresses.
+    pub lo: Option<u32>,
+}
+
+impl V6Links {
+    pub fn read(nl: &mut Netlink) -> io::Result<V6Links> {
+        if !ipv6() {
+            return Ok(V6Links::default());
+        }
+        let with_address = v6_addresses(nl)?.into_iter().filter(|(_, a)| !a.is_unicast_link_local()).map(|(i, _)| i).collect();
+        // Switched off on `lo` alone, adding an address there would fail.
+        let off = std::fs::read_to_string("/proc/sys/net/ipv6/conf/lo/disable_ipv6").is_ok_and(|v| v.trim() == "1");
+        Ok(V6Links { with_address, lo: iface_up("lo").filter(|_| !off) })
+    }
+}
+
+/// Every IPv6 address, with its interface's index.
+fn v6_addresses(nl: &mut Netlink) -> io::Result<Vec<(u32, Ipv6Addr)>> {
+    let mut q = AddressMessage::default();
+    q.header.family = AddressFamily::Inet6;
+    let mut out = vec![];
+    for m in nl.dump(RouteNetlinkMessage::GetAddress(q))? {
+        let RouteNetlinkMessage::NewAddress(m) = m else { continue };
+        for a in &m.attributes {
+            if let AddressAttribute::Address(IpAddr::V6(a)) = a {
+                out.push((m.header.index, *a));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// What the kernel should hold. `ifindex` gives the index of an interface
 /// that is up (see [`iface_up`]); routes via one that isn't are left out, so
-/// the blackhole applies until it is.
-pub fn desired(tables: &[TableSpec], lan: &[LanNet], ifindex: impl Fn(&str) -> Option<u32>) -> State {
-    desired_for(tables, lan, ifindex, ipv6())
+/// the blackhole applies until it is. `links` says which carry IPv6.
+pub fn desired(tables: &[TableSpec], lan: &[LanNet], ifindex: impl Fn(&str) -> Option<u32>, links: &V6Links) -> State {
+    desired_for(tables, lan, ifindex, links, ipv6())
 }
 
 /// [`desired`], for a kernel with or without IPv6 (8.0d).
-pub fn desired_for(tables: &[TableSpec], lan: &[LanNet], ifindex: impl Fn(&str) -> Option<u32>, v6: bool) -> State {
+pub fn desired_for(tables: &[TableSpec], lan: &[LanNet], ifindex: impl Fn(&str) -> Option<u32>, links: &V6Links, v6: bool) -> State {
     let have_v6 = v6;
     let mut s = State::default();
+    let mut any_v6_tunnel = false;
     for t in tables {
         let table = table_of(t.slot);
         let dns_table = dns_table_of(t.slot);
@@ -250,12 +324,17 @@ pub fn desired_for(tables: &[TableSpec], lan: &[LanNet], ifindex: impl Fn(&str) 
             }
         }
         let tunnel = t.tunnel.as_deref().and_then(&ifindex);
+        let tunnel_v6 = tunnel.filter(|i| have_v6 && links.with_address.contains(i));
+        any_v6_tunnel |= tunnel_v6.is_some();
         for table in [table, dns_table] {
             for dst in [Net::default_v4(), Net::default_v6()].into_iter().filter(|d| have_v6 || !d.is_v6()) {
                 s.routes.insert(RouteEntry { table, dst, metric: BLACKHOLE_METRIC, kind: Kind::Blackhole });
             }
             if let Some(i) = tunnel {
                 s.routes.insert(RouteEntry { table, dst: Net::default_v4(), metric: TUNNEL_METRIC, kind: Kind::Dev(i) });
+            }
+            if let Some(i) = tunnel_v6 {
+                s.routes.insert(RouteEntry { table, dst: Net::default_v6(), metric: TUNNEL_METRIC, kind: Kind::Dev(i) });
             }
         }
         for l in lan.iter().filter(|l| have_v6 || !l.net.is_v6()) {
@@ -271,6 +350,11 @@ pub fn desired_for(tables: &[TableSpec], lan: &[LanNet], ifindex: impl Fn(&str) 
             s.routes.insert(RouteEntry { table, dst: l.net, metric: LAN_METRIC, kind });
         }
     }
+    if let Some(lo) = links.lo.filter(|_| any_v6_tunnel) {
+        s.last_resort_source = true;
+        s.routes.insert(RouteEntry { table: LAST_RESORT_TABLE, dst: Net::default_v6(), metric: TUNNEL_METRIC, kind: Kind::LastResort(lo) });
+        s.rules.insert(RuleEntry { v6: true, priority: LAST_RESORT_PRIORITY, fwmark: None, table: LAST_RESORT_TABLE, dns: None });
+    }
     s
 }
 
@@ -281,13 +365,20 @@ pub enum Op {
     DelRoute(RouteEntry),
     AddRule(RuleEntry),
     DelRule(RuleEntry),
+    /// Puts [`LAST_RESORT_SOURCE`] on `lo`, or takes it off.
+    AddSource,
+    DelSource,
 }
 
 /// The changes that turn `have` into `want`, in a fail-closed order:
 /// blackholes, other routes, new rules, stale rules, then stale routes
-/// (blackholes last).
+/// (blackholes last). The last-resort route's source address comes before
+/// and goes after everything: the route needs it.
 pub fn diff(have: &State, want: &State) -> Vec<Op> {
     let mut ops = vec![];
+    if want.last_resort_source && !have.last_resort_source {
+        ops.push(Op::AddSource);
+    }
     let new: Vec<&RouteEntry> = want.routes.difference(&have.routes).collect();
     ops.extend(new.iter().filter(|r| r.kind == Kind::Blackhole).map(|r| Op::SetRoute(**r)));
     ops.extend(new.iter().filter(|r| r.kind != Kind::Blackhole).map(|r| Op::SetRoute(**r)));
@@ -298,6 +389,9 @@ pub fn diff(have: &State, want: &State) -> Vec<Op> {
     let stale: Vec<&RouteEntry> = have.routes.difference(&want.routes).filter(|r| !replaced.contains(&r.key())).collect();
     ops.extend(stale.iter().filter(|r| r.kind != Kind::Blackhole).map(|r| Op::DelRoute(**r)));
     ops.extend(stale.iter().filter(|r| r.kind == Kind::Blackhole).map(|r| Op::DelRoute(**r)));
+    if have.last_resort_source && !want.last_resort_source {
+        ops.push(Op::DelSource);
+    }
     ops
 }
 
@@ -335,12 +429,12 @@ fn route_msg(r: &RouteEntry, delete: bool) -> RouteMessage {
         protocol: if delete { RouteProtocol::Unspec } else { RouteProtocol::Other(PROTO) },
         scope: match (delete, r.kind) {
             (true, _) => RouteScope::NoWhere,
-            (false, Kind::Dev(_)) => RouteScope::Link,
+            (false, Kind::Dev(_) | Kind::LastResort(_)) => RouteScope::Link,
             (false, _) => RouteScope::Universe,
         },
         kind: match r.kind {
             Kind::Blackhole => RtType::BlackHole,
-            Kind::Dev(_) => RtType::Unicast,
+            Kind::Dev(_) | Kind::LastResort(_) => RtType::Unicast,
             Kind::Other => RtType::Unspec,
         },
         ..Default::default()
@@ -353,8 +447,12 @@ fn route_msg(r: &RouteEntry, delete: bool) -> RouteMessage {
         }));
     }
     m.attributes.push(RouteAttribute::Priority(r.metric));
-    if let Kind::Dev(i) = r.kind {
+    if let Kind::Dev(i) | Kind::LastResort(i) = r.kind {
         m.attributes.push(RouteAttribute::Oif(i));
+    }
+    if let Kind::LastResort(_) = r.kind {
+        m.attributes.push(RouteAttribute::PrefSource(RouteAddress::Inet6(LAST_RESORT_SOURCE)));
+        m.attributes.push(RouteAttribute::Metrics(vec![RouteMetric::Mtu(LAST_RESORT_MTU)]));
     }
     m
 }
@@ -384,13 +482,14 @@ fn rule_msg(r: &RuleEntry, add: bool) -> RuleMessage {
 /// Parses a dumped route, if it's in one of Gate's tables.
 fn parse_route(m: &RouteMessage) -> Option<RouteEntry> {
     let mut table = m.header.table as u32;
-    let (mut dst, mut metric, mut oif, mut gateway) = (None, 0, None, false);
+    let (mut dst, mut metric, mut oif, mut gateway, mut last_resort) = (None, 0, None, false, false);
     for a in &m.attributes {
         match a {
             RouteAttribute::Table(t) => table = *t,
             RouteAttribute::Destination(RouteAddress::Inet(a)) => dst = Some(IpAddr::V4(*a)),
             RouteAttribute::Destination(RouteAddress::Inet6(a)) => dst = Some(IpAddr::V6(*a)),
             RouteAttribute::Priority(p) => metric = *p,
+            RouteAttribute::PrefSource(RouteAddress::Inet6(LAST_RESORT_SOURCE)) => last_resort = true,
             RouteAttribute::Oif(i) => oif = Some(*i),
             RouteAttribute::Gateway(_) | RouteAttribute::Via(_) | RouteAttribute::MultiPath(_) => gateway = true,
             _ => {}
@@ -405,6 +504,7 @@ fn parse_route(m: &RouteMessage) -> Option<RouteEntry> {
     let kind = match (m.header.kind, oif, gateway) {
         // The kernel reports IPv6 blackholes on `lo`.
         (RtType::BlackHole, _, _) => Kind::Blackhole,
+        (RtType::Unicast, Some(i), false) if last_resort => Kind::LastResort(i),
         (RtType::Unicast, Some(i), false) => Kind::Dev(i),
         _ => Kind::Other,
     };
@@ -539,7 +639,8 @@ pub fn read(nl: &mut Netlink) -> io::Result<State> {
 
 /// [`read`], for a kernel with or without IPv6 (8.0d).
 pub fn read_for(nl: &mut Netlink, v6: bool) -> io::Result<State> {
-    let mut s = State::default();
+    let last_resort_source = v6 && v6_addresses(nl)?.iter().any(|(_, a)| *a == LAST_RESORT_SOURCE);
+    let mut s = State { last_resort_source, ..State::default() };
     for &v6 in families(v6) {
         let mut q = RuleMessage::default();
         q.header.family = family(v6);
@@ -561,12 +662,27 @@ pub fn read_for(nl: &mut Netlink, v6: bool) -> io::Result<State> {
     Ok(s)
 }
 
+/// `fd47:6174:6500::1/128` on `lo`, without a route of its own.
+fn source_msg() -> io::Result<AddressMessage> {
+    let mut m = AddressMessage::default();
+    m.header.family = AddressFamily::Inet6;
+    m.header.prefix_len = 128;
+    m.header.scope = AddressScope::Universe;
+    m.header.index = nix::net::if_::if_nametoindex("lo")?;
+    m.attributes.push(AddressAttribute::Local(LAST_RESORT_SOURCE.into()));
+    m.attributes.push(AddressAttribute::Address(LAST_RESORT_SOURCE.into()));
+    m.attributes.push(AddressAttribute::Flags(AddressFlags::Noprefixroute | AddressFlags::Nodad));
+    Ok(m)
+}
+
 pub fn apply(nl: &mut Netlink, op: &Op) -> io::Result<()> {
     let (msg, flags) = match op {
         Op::SetRoute(r) => (RouteNetlinkMessage::NewRoute(route_msg(r, false)), NLM_F_CREATE | NLM_F_REPLACE),
         Op::DelRoute(r) => (RouteNetlinkMessage::DelRoute(route_msg(r, true)), 0),
         Op::AddRule(r) => (RouteNetlinkMessage::NewRule(rule_msg(r, true)), NLM_F_CREATE | NLM_F_EXCL),
         Op::DelRule(r) => (RouteNetlinkMessage::DelRule(rule_msg(r, false)), 0),
+        Op::AddSource => (RouteNetlinkMessage::NewAddress(source_msg()?), NLM_F_CREATE | NLM_F_REPLACE),
+        Op::DelSource => (RouteNetlinkMessage::DelAddress(source_msg()?), 0),
     };
     nl.request(msg, flags).map_err(|e| io::Error::new(e.kind(), format!("{op:?}: {e}")))
 }
@@ -680,7 +796,7 @@ mod tests {
     fn local_networks_in_every_table() {
         let tables = [TableSpec { slot: Slot(1), tunnel: None, lan: LanMode::Allow }, TableSpec { slot: Slot(2), tunnel: None, lan: LanMode::Block }];
         let l = lan_nets(&[main_route("0.0.0.0/0", 2, true), main_route("192.168.32.0/24", 2, false)], names);
-        let s = desired(&tables, &l, |n| (n == "wlp1s0").then_some(2));
+        let s = desired(&tables, &l, |n| (n == "wlp1s0").then_some(2), &V6Links::default());
         let entry = |slot: u16, dst: &str| s.routes.iter().find(|r| r.table == Slot(slot).mark() && r.dst == n(dst)).map(|r| r.kind);
         assert_eq!(entry(1, "192.168.32.0/24"), Some(Kind::Dev(2)), "Allow: straight to the LAN");
         assert_eq!(entry(2, "192.168.32.0/24"), Some(Kind::Blackhole), "Block: dropped");
@@ -720,7 +836,7 @@ mod tests {
 
     #[test]
     fn tables_hold_blackholes_tunnel_and_lan() {
-        let s = desired_for(&[spec(1, Some("gate-a"), LanMode::Allow), spec(2, Some("gate-b"), LanMode::Block)], &lan(), up, true);
+        let s = desired_for(&[spec(1, Some("gate-a"), LanMode::Allow), spec(2, Some("gate-b"), LanMode::Block)], &lan(), up, &V6Links::default(), true);
         let t1 = table_of(Slot(1));
         let t2 = table_of(Slot(2));
         let has = |table, dst: &str, metric, kind| s.routes.contains(&RouteEntry { table, dst: n(dst), metric, kind });
@@ -760,14 +876,58 @@ mod tests {
         assert!(is_gate_table(d1) && is_gate_table(t1) && !is_gate_table(DNS_TABLE_BASE) && !is_gate_table(254));
     }
 
+    /// 7.7: a tunnel with an IPv6 address gets an IPv6 default, and brings
+    /// the last-resort route; a tunnel without one changes nothing.
+    #[test]
+    fn ipv6_goes_into_tunnels_that_have_it() {
+        let up = |n: &str| match n {
+            "gate-a" => Some(7),
+            "gate-b" => Some(8),
+            _ => None,
+        };
+        let specs = [spec(1, Some("gate-a"), LanMode::Allow), spec(2, Some("gate-b"), LanMode::Allow), spec(3, None, LanMode::Allow)];
+        let links = |ifs: &[u32], lo| V6Links { with_address: ifs.iter().copied().collect(), lo };
+        let s = desired_for(&specs, &[], up, &links(&[7], Some(1)), true);
+        let v6_dev = |s: &State, t| s.routes.iter().find(|r| r.table == t && r.dst == Net::default_v6() && r.kind != Kind::Blackhole).map(|r| r.kind);
+        for t in [table_of(Slot(1)), dns_table_of(Slot(1))] {
+            assert_eq!(v6_dev(&s, t), Some(Kind::Dev(7)));
+            assert!(s.routes.contains(&RouteEntry { table: t, dst: Net::default_v6(), metric: BLACKHOLE_METRIC, kind: Kind::Blackhole }), "the blackhole stays underneath");
+        }
+        for slot in [2, 3] {
+            assert_eq!(v6_dev(&s, table_of(Slot(slot))), None, "no IPv6 address, or no tunnel: blackholed");
+        }
+        assert_eq!(v6_dev(&s, LAST_RESORT_TABLE), Some(Kind::LastResort(1)));
+        assert!(s.last_resort_source);
+        assert!(s.rules.contains(&RuleEntry { v6: true, priority: LAST_RESORT_PRIORITY, fwmark: None, table: LAST_RESORT_TABLE, dns: None }));
+        const { assert!(LAST_RESORT_PRIORITY > 32767, "only when the main table has nothing") };
+
+        // Nothing of the last resort without a tunnel that needs it: none has IPv6, only another interface has, or it's down.
+        let without = desired_for(&specs, &[], up, &V6Links::default(), true);
+        for links in [links(&[], Some(1)), links(&[2], Some(1))] {
+            assert_eq!(desired_for(&specs, &[], up, &links, true), without);
+        }
+        assert!(!desired_for(&specs, &[], |_| None, &links(&[7], Some(1)), true).last_resort_source, "the tunnel is down");
+        // `lo` without IPv6: the tunnel's route, but no last resort.
+        let s = desired_for(&specs, &[], up, &links(&[7], None), true);
+        assert_eq!((v6_dev(&s, table_of(Slot(1))), v6_dev(&s, LAST_RESORT_TABLE), s.last_resort_source), (Some(Kind::Dev(7)), None, false));
+        // No IPv6 in the kernel: none of it, whatever the links say.
+        assert!(!desired_for(&specs, &[], up, &links(&[7], Some(1)), false).routes.iter().any(|r| r.dst.is_v6()));
+
+        // The address comes first and goes last.
+        let s = desired_for(&specs, &[], up, &links(&[7], Some(1)), true);
+        assert_eq!(diff(&without, &s).first(), Some(&Op::AddSource));
+        assert_eq!(diff(&s, &without).last(), Some(&Op::DelSource));
+        assert_eq!(diff(&s, &State::default()).last(), Some(&Op::DelSource), "removing Gate removes it");
+    }
+
     /// 8.0d: on a kernel without IPv6 nothing IPv6 is asked for (the
     /// kernel would refuse it all, and enforcing would stop there); IPv4 is
     /// exactly what it is with IPv6.
     #[test]
     fn without_ipv6_only_ipv4() {
         let specs = [spec(1, Some("gate-a"), LanMode::Allow), spec(2, Some("gate-b"), LanMode::Block)];
-        let with = desired_for(&specs, &lan(), up, true);
-        let without = desired_for(&specs, &lan(), up, false);
+        let with = desired_for(&specs, &lan(), up, &V6Links::default(), true);
+        let without = desired_for(&specs, &lan(), up, &V6Links::default(), false);
         assert!(!without.rules.iter().any(|r| r.v6), "{:?}", without.rules);
         assert!(!without.routes.iter().any(|r| r.dst.is_v6()), "{:?}", without.routes);
         let v4 = |s: &State| (s.rules.iter().filter(|r| !r.v6).cloned().collect::<Vec<_>>(), s.routes.iter().filter(|r| !r.dst.is_v6()).cloned().collect::<Vec<_>>());
@@ -779,13 +939,13 @@ mod tests {
 
     #[test]
     fn allow_with_the_uplink_down_adds_no_lan_entry() {
-        let s = desired(&[spec(1, Some("gate-a"), LanMode::Allow)], &lan(), |n| (n == "gate-a").then_some(7));
+        let s = desired(&[spec(1, Some("gate-a"), LanMode::Allow)], &lan(), |n| (n == "gate-a").then_some(7), &V6Links::default());
         assert_eq!(s.routes.len(), 3 + 3, "the route's table and its DNS table: blackholes and the tunnel");
     }
 
     #[test]
     fn diff_is_fail_closed_in_order() {
-        let want = desired(&[spec(1, Some("gate-a"), LanMode::Allow)], &lan(), up);
+        let want = desired(&[spec(1, Some("gate-a"), LanMode::Allow)], &lan(), up, &V6Links::default());
         let ops = diff(&State::default(), &want);
         let pos = |ops: &[Op], f: &dyn Fn(&Op) -> bool| ops.iter().position(f).unwrap();
         let last_blackhole = ops.iter().rposition(|o| matches!(o, Op::SetRoute(r) if r.kind == Kind::Blackhole)).unwrap();
@@ -805,8 +965,8 @@ mod tests {
 
     #[test]
     fn lan_mode_change_replaces_in_place() {
-        let allow = desired(&[spec(1, Some("gate-a"), LanMode::Allow)], &lan(), up);
-        let block = desired(&[spec(1, Some("gate-a"), LanMode::Block)], &lan(), up);
+        let allow = desired(&[spec(1, Some("gate-a"), LanMode::Allow)], &lan(), up, &V6Links::default());
+        let block = desired(&[spec(1, Some("gate-a"), LanMode::Block)], &lan(), up, &V6Links::default());
         let ops = diff(&allow, &block);
         // Three replacements, no deletes: never a moment without an entry.
         assert_eq!(ops.len(), 3, "{ops:?}");

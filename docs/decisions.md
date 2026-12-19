@@ -352,6 +352,17 @@ The panel says which rule applied, e.g. "via group Browsers". Moving a single ap
 
 **Rejected:** MIT or Apache-2.0 (permissive: a changed Gate could ship without its source); GPL-3.0-only (a later GPL would need relicensing).
 
+## 23. IPv6 through tunnels (2026-12-19)
+
+**Decision (the user took the recommendation):** a tunnel with an IPv6 address carries its apps' IPv6, **on every network, also one without IPv6 of its own.** A tunnel without one keeps IPv6 blackholed, as before. No setting.
+
+- **The catch:** an app's first packet is routed before Gate's rules can mark it. On a network without IPv6 that lookup fails, so `connect()` says "Network is unreachable" and no packet ever reaches Gate. (The roadmap had assumed the network's own IPv6 didn't matter; a sandbox showed it does.)
+- **The last resort:** while some tunnel carries IPv6, a rule after `main` and `default` (priority 33000) leads to `default dev lo`. The lookup succeeds, then the packet is marked and re-routed into its tunnel. Everything else on that route is discarded by the kernel itself: an IPv6 default route through `lo` is a reject route. Nothing leaves and nothing reaches a local server, also without Gate's nftables rules.
+- **What other apps notice:** IPv6 connections get "Connection refused" instead of "Network is unreachable", just as fast. The route's source address is a private one on `lo` (`fd47:6174:6500::1`), so address sorting keeps preferring IPv4 for names that have both. Its MTU is 1280, or TCP would size its packets for `lo`.
+- **Firewalls with a strict IPv6 reverse-path check** (firewalld's default) would drop the tunnel's answers: their sender's route isn't the tunnel. Gate gives such answers their route's mark on arrival, and the check then looks in the route's own table.
+
+**Rejected:** IPv6 only where the network has it (simpler, but most people's VPN IPv6 would silently not work); sending unmarked IPv6 to a tunnel interface (one missing rule away from sending other apps' traffic into it); a peerless WireGuard interface as the dead end (an interface to manage, and no safer).
+
 ---
 
 **Validated (2026-11-20):** `spikes/netroute/` exercised decisions 1–3 on the dev machine (15/15 passed): cgroup-based per-app routing, fail closed when a tunnel dies, and pinning of running connections on a route change. Implementation rules are in `spikes/netroute/FINDINGS.md`. The two issues it left open were decided as 9 (DNS) and 10 (LAN).

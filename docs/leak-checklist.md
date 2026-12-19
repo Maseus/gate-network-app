@@ -27,7 +27,7 @@ everything else as it is.
 | 1 | Public address | Open <https://ipleak.net> (or <https://mullvad.net/check>). | It shows the VPN's exit (for Proton, its country and provider), never HOME. |
 | 2 | DNS | <https://www.dnsleaktest.com>, **Extended test**. | Only the VPN provider's resolvers, or the custom server you set. None from your internet provider, router or local network. |
 | 3 | WebRTC | <https://browserleaks.com/webrtc>. | The public address WebRTC finds is the VPN's, never HOME. A local `10.x` address (the tunnel's) or an mDNS `….local` name is fine. |
-| 4 | IPv6 | <https://test-ipv6.com>. | No IPv6 at all: Gate blocks IPv6 on tunnel routes for now. Your own IPv6 address must never appear. |
+| 4 | IPv6 | <https://test-ipv6.com>. | Either no IPv6 at all, or an address of the VPN's (if its config gives the tunnel an IPv6 address). Your own IPv6 address must never appear. |
 | 5 | The rest of the computer | `curl -s https://ifconfig.me` in the terminal again. | Still HOME: only Firefox is routed. |
 | 6 | The tunnel drops | Start a big download in Firefox (e.g. <https://nbg1-speed.hetzner.com/1GB.bin>), then press **Disconnect** on the route (with **If this route goes down** on *Block its traffic*). | The download stops or fails. It never carries on at your normal speed while the route is off. Press **Connect** afterwards. |
 | 7 | Warnings | The route's panel. | No "DNS may leave outside this tunnel" warning. If there is one, press **Fix it** (see [Troubleshooting](troubleshooting.md#dns-may-leave-outside-this-tunnel)) and run check 2 again. |
@@ -69,7 +69,10 @@ script says where), and at `nft list table inet gate`.
 
 Things that aren't leaks:
 
-- **IPv6 is blocked, not tunnelled,** on tunnel routes (roadmap 7.7).
+- **No IPv6 on a tunnel route** whose tunnel has no IPv6 address: it's
+  blocked rather than let out around the tunnel (decision 23).
+- **A local `fd47:6174:6500::1`** in check 3: Gate's placeholder address on
+  networks without IPv6, the same on every machine.
 - **systemd-resolved:** where glibc's `resolve` module is in
   `/etc/nsswitch.conf`, lookups bypass Gate until the DNS fix is applied
   (decision 16). The route shows the warning; check 2 would show your

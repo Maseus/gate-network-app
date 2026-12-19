@@ -14,9 +14,12 @@
 //! - **`filter_out`** (filter, output): blocked apps (each attempt counted
 //!   per cgroup in `tried_l5`, 6.2), marks of routes that no
 //!   longer exist, DNS without a server, and multicast/broadcast for Local
-//!   network Block (dnslan rule 2).
+//!   network Block (dnslan rule 2). Refuses IPv6 connections that only have
+//!   the last-resort route (7.7).
 //! - **`guard`** (filter, prerouting, raw): drops packets from a tunnel addressed
 //!   to 127.0.0.0/8, which `route_localnet=1` would otherwise let in (dnslan rule 1).
+//! - **`mark_in`** (filter, prerouting, mangle): a tunnel's IPv6 answers get
+//!   their route's mark back, for firewalls' reverse-path checks (7.7).
 //! - **`nat_post`**: masquerade on tunnel interfaces (netroute rule 5).
 //! - **`count_out`/`count_in`**: per-route byte counters, by mark in postrouting
 //!   (netroute rule 3) and by conntrack mark on input.
@@ -134,6 +137,8 @@ pub struct RouteRules {
     /// A Tor route whose tor is up (7.4): its apps' TCP and lookups are
     /// redirected to these ports on 127.0.0.1.
     pub tor: Option<TorPorts>,
+    /// A Direct route (7.1): its traffic takes the main table.
+    pub direct: bool,
 }
 
 /// A running tor's TransPort and DNSPort on 127.0.0.1.
@@ -210,7 +215,7 @@ pub fn user_rules(e: &Engine, slots: &HashMap<String, Slot>, cgroups: &HashMap<S
             } else {
                 (Dns::from_target(&Engine::dns_target(r)), r.lan)
             };
-            Some(RouteRules { slot, dns, lan, tor: tor_ports(r, dns) })
+            Some(RouteRules { slot, dns, lan, tor: tor_ports(r, dns), direct: r.kind == RouteType::Direct })
         })
         .collect();
     let apps = e
@@ -536,6 +541,11 @@ pub fn ruleset(rules: &Rules) -> Result<String, Error> {
     w!("\t\tmeta mark & {MARK_MASK:#010x} == {TOR_BASE:#010x} ct status & dnat == 0 counter name stale drop");
     w!("\t\t# A route that was removed: its pinned connections end here, not in the main table.");
     w!("\t\tmeta mark & {MARK_MASK:#010x} == {MARK_BASE:#010x} meta mark != @live_marks counter name stale drop");
+    w!("\t\t# No IPv6 on this network, only the last-resort route that tunnels need (7.7): apps not in a tunnel");
+    w!("\t\t# are refused at once. (The kernel discards their packets anyway, but TCP takes a second to notice.)");
+    for m in std::iter::once(0).chain(routes.iter().filter(|r| r.direct).map(|r| r.slot.mark())) {
+        w!("\t\tmeta mark {m:#010x} oifname \"lo\" meta nfproto ipv6 meta l4proto tcp fib daddr type != {{ local, multicast }} reject with tcp reset");
+    }
     for r in &routes {
         let m = r.slot.mark();
         // Runs after dns_out, so it sees only lookups that weren't redirected.
@@ -558,6 +568,12 @@ pub fn ruleset(rules: &Rules) -> Result<String, Error> {
     w!("\t\ttype filter hook prerouting priority raw; policy accept;");
     w!("\t\t# route_localnet=1 on tunnels would let a peer reach services on 127/8.");
     w!("\t\tiifname \"{IFACE_PREFIX}*\" ip daddr 127.0.0.0/8 counter name guard drop");
+    w!("\t}}");
+    w!("\tchain mark_in {{");
+    w!("\t\ttype filter hook prerouting priority mangle; policy accept;");
+    w!("\t\t# A tunnel's IPv6 answers carry their route's mark (7.7), so a firewall's reverse-path check");
+    w!("\t\t# (firewalld's is strict for IPv6) looks the sender up in the route's table and finds the tunnel.");
+    w!("\t\tiifname \"{IFACE_PREFIX}*\" meta nfproto ipv6 ct direction reply ct mark & {MARK_MASK:#010x} == {MARK_BASE:#010x} meta mark set ct mark");
     w!("\t}}");
     w!("\tchain nat_post {{");
     w!("\t\ttype nat hook postrouting priority srcnat; policy accept;");
@@ -619,7 +635,7 @@ mod tests {
     }
 
     fn route(slot: u16) -> RouteRules {
-        RouteRules { slot: Slot(slot), dns: Dns::System, lan: LanMode::Allow, tor: None }
+        RouteRules { slot: Slot(slot), dns: Dns::System, lan: LanMode::Allow, tor: None, direct: false }
     }
 
     fn app(path: &str, target: Target) -> AppRules {
@@ -665,7 +681,7 @@ mod tests {
         wg.trans_port = Some(1);
         wg.tunnel_dns = Some("127.0.0.1:53".into());
         assert_eq!(tor_ports(&wg, Dns::from_target(&Engine::dns_target(&wg))), None, "only Tor routes");
-        let bad = Rules { routes: vec![RouteRules { slot: Slot(1), dns: Dns::Blocked, lan: LanMode::Block, tor: Some(TorPorts { trans: 0, dns: 5 }) }], apps: vec![], tor_uid: None };
+        let bad = Rules { routes: vec![RouteRules { slot: Slot(1), dns: Dns::Blocked, lan: LanMode::Block, tor: Some(TorPorts { trans: 0, dns: 5 }), direct: false }], apps: vec![], tor_uid: None };
         assert_eq!(ruleset(&bad), Err(Error::BadTorPort(1)));
     }
 

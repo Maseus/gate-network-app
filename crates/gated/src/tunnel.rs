@@ -193,7 +193,8 @@ pub fn bring_up(nl: &mut Netlink, wg: &mut Wg, iface: &str, cfg: &WgConfig, dev:
         wg.set_device(index, dev).map_err(|e| io::Error::new(e.kind(), format!("can't configure {iface}: {e}")))?;
         for a in &cfg.interface.addresses {
             if let Err(e) = add_address(nl, index, a.addr, a.prefix) {
-                // IPv6 may be off on this machine; IPv6 routing waits for 7.7 anyway.
+                // IPv6 may be off on this machine: without the address,
+                // routing keeps the route's IPv6 blackholed (7.7).
                 if a.addr.is_ipv6() {
                     eprintln!("gated: {iface}: not adding {a}: {e}");
                     continue;

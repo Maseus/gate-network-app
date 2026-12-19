@@ -107,6 +107,10 @@ openvpn)
   [[ $EUID -ne 0 ]] || { bad "openvpn runs as the login user, not root"; finish; }
   D=$(mktemp -d /tmp/gate-vpn.XXXX) NS=gatevpn ID=
   chmod 755 "$D"
+  # The tunnel carries IPv6 too (7.7), unless this boot has none.
+  V6=; [[ -e /proc/sys/net/ipv6 ]] && V6=1
+  SITE6=2001:db8:c6::7
+  v6_last_resort() { grep -q '^33000:' <<<"$(ip -6 rule)"; }
   auth_failed() { [[ $(field status) == failed && $(field errorKind) == auth ]]; }
   gate_openvpn() { pgrep -f -- '--dev gate-' | head -1; }
   vpn_start() { sudo ip netns exec $NS "$D/ovpn-server" --config "$D/server.conf" >>"$D/server.log" 2>&1 </dev/null & }
@@ -148,6 +152,7 @@ proto udp
 port 1194
 topology subnet
 server 10.8.0.0 255.255.255.0
+${V6:+server-ipv6 fd00:8::/64}
 ca $D/ca.crt
 cert $D/srv.crt
 key $D/srv.key
@@ -170,7 +175,7 @@ EOF
       echo '<tls-crypt>'; cat tc.key; echo '</tls-crypt>'
     } >client.ovpn
     cat >behind.py <<'EOF'
-import http.server, socket, threading
+import http.server, socket, sys, threading
 def dns():
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.bind(("0.0.0.0", 53))
@@ -189,7 +194,11 @@ class Who(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+class V6(http.server.ThreadingHTTPServer):
+    address_family = socket.AF_INET6
 threading.Thread(target=dns, daemon=True).start()
+if len(sys.argv) > 1:
+    threading.Thread(target=V6((sys.argv[1], 80), Who).serve_forever, daemon=True).start()
 http.server.ThreadingHTTPServer(("198.51.100.7", 80), Who).serve_forever()
 EOF
     # What an app does with a plain DNS lookup: ask resolv.conf's server.
@@ -211,10 +220,11 @@ EOF
   sudo ip link set gatevpn0 up
   sudo ip -n $NS link set lo up
   sudo ip -n $NS addr add 198.51.100.7/32 dev lo
+  [[ -z $V6 ]] || sudo ip -n $NS addr add $SITE6/128 dev lo nodad
   sudo ip -n $NS addr add 192.0.2.1/24 dev eth0
   sudo ip -n $NS link set eth0 up
   vpn_start
-  sudo ip netns exec $NS python3 "$D/behind.py" >"$D/behind.log" 2>&1 </dev/null &
+  sudo ip netns exec $NS python3 "$D/behind.py" ${V6:+$SITE6} >"$D/behind.log" 2>&1 </dev/null &
   wait_until 20 server_up || { bad "the check's own VPN server didn't start: $(tail -3 "$D/server.log")"; finish; }
 
   MAIN=$(ip -4 route show table main)
@@ -264,6 +274,21 @@ EOF
   sleep 1
   got=$(app http://198.51.100.7/)
   check "the app's traffic goes through the tunnel (${got:-no answer})" grep -q '^from 10\.8\.0\.' <<<"$got"
+  if [[ -n $V6 ]]; then
+    info "this network's own IPv6: $(ip -6 route show default | grep . || echo none)"
+    check "the last-resort IPv6 route is there (decision 23)" v6_last_resort
+    got=$(app "http://[$SITE6]/")
+    check "its IPv6 goes through the tunnel (${got:-no answer})" grep -q '^from fd00:8::' <<<"$got"
+    # The case that needs the last resort: a network without IPv6.
+    sudo ip -6 route show default | while read -r r; do sudo ip -6 route del $r; done
+    got=$(app "http://[$SITE6]/")
+    check "also without IPv6 on this network (${got:-no answer})" grep -q '^from fd00:8::' <<<"$got"
+    t=$SECONDS
+    got=$(curl -s -m 10 "http://[$SITE6]/")
+    check "an app not on the route has no IPv6 there, and learns it at once ($((SECONDS - t)) s)" test -z "$got" -a $((SECONDS - t)) -le 1
+  else
+    check "no IPv6 in this kernel: no last-resort route" test ! -e /proc/sys/net/ipv6
+  fi
   got=$(gate run python3 "$D/lookup.py" 2>&1 | tail -1)
   check "its DNS lookups go to the VPN's server ($got)" test "$got" = 198.51.100.7
   # Where names are looked up through systemd-resolved, not port 53:
@@ -297,6 +322,10 @@ EOF
   send "{\"cmd\":\"disconnect\",\"id\":\"$ID\"}" >/dev/null
   gone() { [[ -z $(gate_openvpn) ]] && ! grep -q ': gate-' <<<"$(ip -o link)"; }
   check "disconnecting leaves no openvpn and no gate- interface" wait_until 20 gone
+  if [[ -n $V6 ]]; then
+    v6_gone() { ! v6_last_resort && ! grep -q fd47:6174 <<<"$(ip -6 addr show dev lo)"; }
+    check "nor the last-resort IPv6 route or its address" wait_until 10 v6_gone
+  fi
   ;;
 tor)
   # Through the real Tor network: needs the internet, as the rest does.
