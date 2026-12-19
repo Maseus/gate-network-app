@@ -310,14 +310,18 @@ const REBOOT_NOTE: &str = "the running kernel's modules are gone from /usr/lib/m
 /// since the remembered state only updates after a sync that worked. A
 /// disconnected route did exactly that (5.5's test). Its table's blackhole
 /// covers it.
+///
+/// And except an old last-resort IPv6 route (7.7) that `new` hasn't: no
+/// mark depends on it, and `lo` may not take its address any more.
 fn overlap(old: &State, new: &State, exists: impl Fn(u32) -> bool) -> State {
     let keys: BTreeSet<_> = new.routes.iter().map(|r| (r.table, r.dst, r.metric)).collect();
     let mut s = new.clone();
-    s.rules.extend(old.rules.iter().copied());
+    let kept = |table| table != routing::LAST_RESORT_TABLE || new.last_resort_source;
+    s.rules.extend(old.rules.iter().filter(|r| kept(r.table)).copied());
     s.routes.extend(
         old.routes
             .iter()
-            .filter(|r| !keys.contains(&(r.table, r.dst, r.metric)))
+            .filter(|r| kept(r.table) && !keys.contains(&(r.table, r.dst, r.metric)))
             .filter(|r| !matches!(r.kind, crate::routing::Kind::Dev(i) if !exists(i)))
             .copied(),
     );
@@ -583,7 +587,7 @@ impl Enforcer {
         // The networks the machine is on now (5.6, decision 10); the
         // watcher wakes this on every address and route change.
         let lan = routing::lan_nets(&routing::read_main(&mut self.nl)?, routing::name_of);
-        let want = routing::desired(&tables, &lan, routing::iface_up);
+        let want = routing::desired(&tables, &lan, routing::iface_up, &routing::V6Links::read(&mut self.nl)?);
         let structure_changed = self.structure.as_deref() != Some(structure.as_str());
         let elements_changed = self.elements.as_deref() != Some(elements.as_str());
         let routing_changed = self.routing.as_ref() != Some(&want);
@@ -761,12 +765,12 @@ mod tests {
 
     #[test]
     fn overlap_keeps_old_marks_routed_while_the_new_table_loads() {
-        use crate::routing::{desired, Kind, TableSpec};
+        use crate::routing::{desired, Kind, TableSpec, V6Links};
         use gate_core::model::LanMode;
         let spec = |slot, tunnel: Option<&str>| TableSpec { slot: Slot(slot), tunnel: tunnel.map(Into::into), lan: LanMode::Allow };
         let up = |n: &str| (n == "gate-a").then_some(7);
-        let old = desired(&[spec(1, None), spec(2, None)], &[], up);
-        let new = desired(&[spec(2, Some("gate-a")), spec(3, None)], &[], up);
+        let old = desired(&[spec(1, None), spec(2, None)], &[], up, &V6Links::default());
+        let new = desired(&[spec(2, Some("gate-a")), spec(3, None)], &[], up, &V6Links::default());
         let both = overlap(&old, &new, |_| true);
         // Every old and new rule, so neither nft table's marks fall through to main.
         for r in old.rules.iter().chain(&new.rules) {
@@ -798,7 +802,7 @@ mod tests {
         assert!(matches!(t("x.scope"), Target::Block), "Block wins, either way round");
         assert!(matches!(t("z.scope"), Target::Block));
         assert!(matches!(t("y.scope"), Target::Route(Slot(2))));
-        assert!(crate::ruleset::ruleset(&crate::ruleset::Rules { routes: vec![crate::ruleset::RouteRules { slot: Slot(2), dns: crate::ruleset::Dns::System, lan: gate_core::model::LanMode::Allow, tor: None }, crate::ruleset::RouteRules { slot: Slot(3), dns: crate::ruleset::Dns::System, lan: gate_core::model::LanMode::Allow, tor: None }, crate::ruleset::RouteRules { slot: Slot(4), dns: crate::ruleset::Dns::System, lan: gate_core::model::LanMode::Allow, tor: None }], apps, tor_uid: None }).is_ok(), "the ruleset accepts it");
+        assert!(crate::ruleset::ruleset(&crate::ruleset::Rules { routes: vec![crate::ruleset::RouteRules { slot: Slot(2), dns: crate::ruleset::Dns::System, lan: gate_core::model::LanMode::Allow, tor: None, direct: false }, crate::ruleset::RouteRules { slot: Slot(3), dns: crate::ruleset::Dns::System, lan: gate_core::model::LanMode::Allow, tor: None, direct: false }, crate::ruleset::RouteRules { slot: Slot(4), dns: crate::ruleset::Dns::System, lan: gate_core::model::LanMode::Allow, tor: None, direct: false }], apps, tor_uid: None }).is_ok(), "the ruleset accepts it");
     }
 
     #[test]
@@ -850,16 +854,23 @@ mod tests {
 
     #[test]
     fn overlap_drops_old_routes_out_of_vanished_interfaces() {
-        use crate::routing::{desired, Kind, TableSpec};
+        use crate::routing::{desired, Kind, TableSpec, V6Links};
         use gate_core::model::LanMode;
         let spec = |slot, tunnel: Option<&str>| TableSpec { slot: Slot(slot), tunnel: tunnel.map(Into::into), lan: LanMode::Allow };
         // Route 1's tunnel (index 5) was up; it was disconnected, its interface is gone.
-        let old = desired(&[spec(1, Some("gate-0001")), spec(2, None)], &[], |n| (n == "gate-0001").then_some(5));
-        let new = desired(&[spec(1, Some("gate-0001")), spec(2, Some("gate-0002"))], &[], |n| (n == "gate-0002").then_some(6));
+        let old = desired(&[spec(1, Some("gate-0001")), spec(2, None)], &[], |n| (n == "gate-0001").then_some(5), &V6Links::default());
+        let new = desired(&[spec(1, Some("gate-0001")), spec(2, Some("gate-0002"))], &[], |n| (n == "gate-0002").then_some(6), &V6Links::default());
         let both = overlap(&old, &new, |i| i != 5);
         assert!(!both.routes.iter().any(|r| r.kind == Kind::Dev(5)), "nothing out of the vanished interface");
         assert!(both.routes.iter().any(|r| r.kind == Kind::Dev(6)), "the new tunnel's route");
         assert!(both.routes.iter().any(|r| r.table == Slot(1).mark() && r.kind == Kind::Blackhole), "route 1's blackhole stays");
+        // An old last-resort route goes at once when nothing needs it any more.
+        let links = V6Links { with_address: [5].into(), lo: Some(1) };
+        let v6 = desired(&[spec(1, Some("gate-0001"))], &[], |n| (n == "gate-0001").then_some(5), &links);
+        assert!(v6.last_resort_source);
+        let after = overlap(&v6, &new, |_| true);
+        assert!(!after.last_resort_source && !after.rules.iter().any(|r| r.table == routing::LAST_RESORT_TABLE) && !after.routes.iter().any(|r| r.table == routing::LAST_RESORT_TABLE));
+        assert!(overlap(&new, &v6, |_| true).last_resort_source);
         // The real check: lo exists, a made-up index doesn't.
         assert!(index_exists(nix::net::if_::if_nametoindex("lo").unwrap()));
         assert!(!index_exists(999_999));

@@ -471,7 +471,8 @@ fn configure(iface: &str, local: Ipv4Addr, local6: Option<Ipv6Addr>, mtu: u16) -
     let index = nix::net::if_::if_nametoindex(iface).map_err(|e| io::Error::other(format!("openvpn's device {iface} isn't there: {e}")))?;
     crate::tunnel::add_address(&mut nl, index, IpAddr::V4(local), 32)?;
     if let Some(v6) = local6 {
-        // IPv6 may be off here; IPv6 routing waits for 7.7 anyway.
+        // IPv6 may be off on this machine: without the address,
+        // routing keeps the route's IPv6 blackholed (7.7).
         if let Err(e) = crate::tunnel::add_address(&mut nl, index, IpAddr::V6(v6), 128) {
             eprintln!("gated: {iface}: not adding {v6}: {e}");
         }

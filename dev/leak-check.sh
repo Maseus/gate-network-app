@@ -166,7 +166,7 @@ cat <<EOF
     1. https://ipleak.net             the tunnel's exit, never your own address
     2. https://www.dnsleaktest.com    Extended test: only the provider's resolvers
     3. https://browserleaks.com/webrtc  public address = the tunnel's
-    4. https://test-ipv6.com          no IPv6 (blocked on tunnel routes until 7.7)
+    4. https://test-ipv6.com          no IPv6, or the tunnel's; never your own
   In a terminal:
     5. curl -s https://ifconfig.me    still your own address (only Firefox is routed)
 EOF

@@ -115,6 +115,10 @@ table inet gate {
 		meta mark & 0xffff0000 == 0x47640000 ct status & dnat == 0 counter name stale drop
 		# A route that was removed: its pinned connections end here, not in the main table.
 		meta mark & 0xffff0000 == 0x47610000 meta mark != @live_marks counter name stale drop
+		# No IPv6 on this network, only the last-resort route that tunnels need (7.7): apps not in a tunnel
+		# are refused at once. (The kernel discards their packets anyway, but TCP takes a second to notice.)
+		meta mark 0x00000000 oifname "lo" meta nfproto ipv6 meta l4proto tcp fib daddr type != { local, multicast } reject with tcp reset
+		meta mark 0x47610001 oifname "lo" meta nfproto ipv6 meta l4proto tcp fib daddr type != { local, multicast } reject with tcp reset
 		meta mark 0x47610002 meta nfproto ipv6 meta l4proto { tcp, udp } th dport 53 drop
 		meta mark 0x47610003 meta nfproto ipv6 meta l4proto { tcp, udp } th dport 53 drop
 		meta mark 0x47610004 meta nfproto ipv6 meta l4proto { tcp, udp } th dport 53 drop
@@ -127,6 +131,12 @@ table inet gate {
 		type filter hook prerouting priority raw; policy accept;
 		# route_localnet=1 on tunnels would let a peer reach services on 127/8.
 		iifname "gate-*" ip daddr 127.0.0.0/8 counter name guard drop
+	}
+	chain mark_in {
+		type filter hook prerouting priority mangle; policy accept;
+		# A tunnel's IPv6 answers carry their route's mark (7.7), so a firewall's reverse-path check
+		# (firewalld's is strict for IPv6) looks the sender up in the route's table and finds the tunnel.
+		iifname "gate-*" meta nfproto ipv6 ct direction reply ct mark & 0xffff0000 == 0x47610000 meta mark set ct mark
 	}
 	chain nat_post {
 		type nat hook postrouting priority srcnat; policy accept;

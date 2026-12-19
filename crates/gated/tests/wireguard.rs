@@ -446,6 +446,26 @@ fn lookup(server: &str, tcp: bool) -> Option<String> {
     (n >= 16).then(|| format!("{}.{}.{}.{}", reply[n - 4], reply[n - 3], reply[n - 2], reply[n - 1]))
 }
 
+/// Fetches from an IPv6 address (port 80) how the far side sees us, and
+/// `size` bytes after it. An error comes back as its kind and how long it took.
+fn http6(site: &str, size: usize) -> Result<String, (std::io::ErrorKind, Duration)> {
+    use std::io::Write;
+    let t = Instant::now();
+    (|| {
+        let addr: std::net::SocketAddr = format!("[{site}]:80").parse().unwrap();
+        let mut s = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1))?;
+        s.set_read_timeout(Some(Duration::from_secs(2)))?;
+        s.write_all(&vec![b'x'; size])?;
+        s.shutdown(std::net::Shutdown::Write)?;
+        let mut got = String::new();
+        s.read_to_string(&mut got)?;
+        let (who, rest) = got.split_once('\n').unwrap_or((&got, ""));
+        assert_eq!(rest.len(), size, "the whole answer");
+        Ok(who.to_string())
+    })()
+    .map_err(|e: std::io::Error| (e.kind(), t.elapsed()))
+}
+
 fn wait_for(what: &str, secs: u64, mut ok: impl FnMut() -> bool) {
     let end = Instant::now() + Duration::from_secs(secs);
     while Instant::now() < end {
@@ -517,7 +537,7 @@ fn in_sandbox_gated() {
     let server_pub = server.run(move || {
         let index = nix::net::if_::if_nametoindex("wgsrv").unwrap();
         let mut wg = Wg::open().unwrap();
-        let peer = PeerConfig { public_key: client_pub, preshared_key: None, endpoint: None, allowed_ips: vec![("10.9.0.2".parse().unwrap(), 32)], keepalive: 1 };
+        let peer = PeerConfig { public_key: client_pub, preshared_key: None, endpoint: None, allowed_ips: vec![("10.9.0.2".parse().unwrap(), 32), ("fd00:9::2".parse().unwrap(), 128)], keepalive: 1 };
         wg.set_device(index, &DeviceConfig { private_key: server_key, listen_port: Some(51820), fwmark: 0, peers: vec![peer] }).unwrap();
         wg.get_device(index).unwrap().public_key.unwrap()
     });
@@ -692,6 +712,100 @@ fn in_sandbox_gated() {
     let routed_since = tried_at();
     std::thread::sleep(Duration::from_millis(2500));
     assert_eq!(tried_at(), routed_since, "a routed app doesn't count as trying");
+    // 1a. IPv6 (7.7, decision 23). The config's tunnel has an IPv6 address;
+    //     this network has no IPv6 at all (no address, no default route), so
+    //     without the last-resort route connect() would fail before Gate
+    //     sees a packet.
+    const SITE6: &str = "2001:db8:9::1";
+    const DIRECT6: &str = "2001:db8:50::2";
+    server.ip("-6 addr add fd00:9::1/64 dev wgsrv");
+    server.ip(&format!("-6 addr add {SITE6}/128 dev lo"));
+    server.spawn(|| {
+        use std::io::Write;
+        let l = std::net::TcpListener::bind("[::]:80").or_else(|_| std::net::TcpListener::bind(format!("[{SITE6}]:80"))).unwrap();
+        for s in l.incoming() {
+            std::thread::spawn(move || {
+                let mut s = s.unwrap();
+                let who = s.peer_addr().unwrap().ip();
+                let mut got = vec![];
+                let _ = s.read_to_end(&mut got);
+                let _ = s.write_all(format!("{who}\n").as_bytes()).and_then(|()| s.write_all(&got));
+            });
+        }
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    let last_resort = || (ip("-6 rule").contains("33000:"), ip("-6 addr show dev lo").contains("fd47:6174:6500::1"));
+    assert!(!ip("-6 route show default").contains("default"), "no IPv6 on this network");
+    assert_eq!(last_resort(), (true, true), "the last-resort route is there while the tunnel has IPv6");
+    assert_eq!(http6(SITE6, 10).as_deref(), Ok("fd00:9::2"), "IPv6 through the tunnel on a network without IPv6\n{}\n{}", ip("-6 rule"), ip("-6 route show table all"));
+    assert_eq!(http6(SITE6, 2_000_000).as_deref(), Ok("fd00:9::2"), "big transfers, both ways");
+    // A strict reverse-path check, as firewalld has for IPv6.
+    sh("nft", "add table inet rpf");
+    sh("nft", "add chain inet rpf pre { type filter hook prerouting priority -140 ; }");
+    sh("nft", "add rule inet rpf pre meta nfproto ipv6 icmpv6 type { nd-router-advert, nd-neighbor-solicit } accept");
+    sh("nft", "add rule inet rpf pre meta nfproto ipv6 fib saddr . mark . iif oif missing counter drop");
+    assert_eq!(http6(SITE6, 10).as_deref(), Ok("fd00:9::2"), "past a strict reverse-path check\n{}", sh("nft", "list table inet rpf"));
+    sh("nft", "delete table inet rpf");
+    // What leaves by the uplink as IPv6, other than neighbour discovery and the like.
+    sh("nft", "add table inet v6watch");
+    sh("nft", "add counter inet v6watch out");
+    sh("nft", "add chain inet v6watch post { type filter hook postrouting priority 0 ; }");
+    sh("nft", "add rule inet v6watch post oifname up0 meta nfproto ipv6 meta l4proto { tcp, udp } counter name out");
+    let leaked6 = || !sh("nft", "list counter inet v6watch out").contains("packets 0 ");
+    // An app that isn't in a tunnel has no IPv6 here, and learns it at once:
+    // unrouted under Allow direct, then on a Direct route (whose packets are
+    // marked). It also keeps preferring IPv4 where a name has both.
+    // A server on this machine mustn't get it (the last resort is on `lo`).
+    let local = std::net::TcpListener::bind("[::]:80").unwrap();
+    local.set_nonblocking(true).unwrap();
+    let refused = |what: &str| {
+        let (kind, took) = http6(SITE6, 1).expect_err(what);
+        assert!(took < Duration::from_millis(500), "{what}: {kind:?} after {took:?}");
+        let u = UdpSocket::bind("[::]:0").unwrap();
+        u.connect((SITE6, 9)).unwrap();
+        assert_eq!(u.local_addr().unwrap().ip(), std::net::IpAddr::from(gated::routing::LAST_RESORT_SOURCE), "{what}: a private source, so address sorting puts IPv4 first");
+        assert!(local.accept().is_err(), "{what}: not to this machine's own server");
+    };
+    ctl(&socket, &["send", r#"{"cmd":"setPolicy","policy":"direct"}"#]);
+    ctl(&socket, &["send", r#"{"cmd":"moveApp","appId":"a1","routeId":null}"#]);
+    wait_for("unrouted: direct", 5, || http(SITE).as_deref() == Some("isp 192.0.2.0"));
+    refused("unrouted");
+    let reply = ctl(&socket, &["send", r#"{"cmd":"addRoute","kind":"direct","name":"D6"}"#]);
+    let reply: serde_json::Value = serde_json::from_str(reply.trim().strip_prefix("ok ").expect("ok")).unwrap();
+    let d6 = reply["value"].as_str().unwrap().to_string();
+    ctl(&socket, &["send", &format!(r#"{{"cmd":"setConnectMode","id":"{d6}","mode":"always"}}"#)]);
+    ctl(&socket, &["send", &format!(r#"{{"cmd":"moveApp","appId":"a1","routeId":"{d6}"}}"#)]);
+    wait_for("the Direct route up", 10, || route_status(&socket, &d6) == "up");
+    wait_for("on the Direct route", 5, || http(SITE).as_deref() == Some("isp 192.0.2.0"));
+    refused("on a Direct route");
+    drop(local);
+    // Blocked: nothing, as ever.
+    ctl(&socket, &["send", r#"{"cmd":"setPolicy","policy":"block"}"#]);
+    ctl(&socket, &["send", r#"{"cmd":"moveApp","appId":"a1","routeId":null}"#]);
+    wait_for("unrouted under Block", 5, || http(SITE).is_none());
+    assert!(http6(SITE6, 1).is_err(), "Block: no IPv6 either");
+    ctl(&socket, &["send", &format!(r#"{{"cmd":"deleteRoute","id":"{d6}"}}"#)]);
+    ctl(&socket, &["send", &format!(r#"{{"cmd":"moveApp","appId":"a1","routeId":"{id}"}}"#)]);
+    wait_for("back through the tunnel", 5, || http(SITE).as_deref() == Some("isp 10.9.0.2"));
+    assert!(!leaked6(), "nothing left by the uplink");
+    // A network with IPv6: the tunnel still, not the uplink.
+    ip(&format!("-6 addr add {DIRECT6}/64 dev up0 nodad"));
+    ip("-6 route add default via 2001:db8:50::1 dev up0");
+    wait_for("through the tunnel on a network with IPv6", 5, || http6(SITE6, 10).as_deref() == Ok("fd00:9::2"));
+    assert_eq!(http6(SITE6, 2_000_000).as_deref(), Ok("fd00:9::2"), "big transfers, both ways");
+    assert!(!leaked6(), "nothing left by the uplink");
+    // The tunnel off: IPv6 is blocked, not sent out the uplink, and the last resort is gone.
+    ctl(&socket, &["send", &format!(r#"{{"cmd":"disconnect","id":"{id}"}}"#)]);
+    wait_for("the last resort gone with the tunnel", 5, || last_resort() == (false, false));
+    assert!(http6(SITE6, 1).is_err(), "no tunnel: blocked");
+    assert!(!leaked6(), "nothing left by the uplink");
+    ip("-6 route del default via 2001:db8:50::1 dev up0");
+    ip(&format!("-6 addr del {DIRECT6}/64 dev up0"));
+    sh("nft", "delete table inet v6watch");
+    ctl(&socket, &["send", &format!(r#"{{"cmd":"connect","id":"{id}"}}"#)]);
+    wait_for("the tunnel back", 15, || route_status(&socket, &id) == "up" && http(SITE).as_deref() == Some("isp 10.9.0.2"));
+    wait_for("the last resort back", 5, || last_resort() == (true, true));
+
     let table = ip(&format!("-4 route show table all dev {iface}"));
     assert!(table.contains("default"), "the route's table sends to the tunnel:\n{table}");
 
@@ -956,6 +1070,7 @@ fn in_sandbox_gated() {
     let out = Command::new(env!("CARGO_BIN_EXE_gated")).arg("--remove-rules").output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(nix::net::if_::if_nametoindex(iface.as_str()).is_err(), "--remove-rules removes tunnels");
+    assert_eq!(last_resort(), (false, false), "and the last-resort IPv6 route");
     assert_eq!(http(SITE).as_deref(), Some("isp 192.0.2.0"), "after uninstall, traffic is direct again");
 
     // 6. Connections pinned by an earlier life (6.4). A flow pinned to a

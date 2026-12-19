@@ -231,7 +231,7 @@ fn server_conf(dir: &Path, pki: &Pki) -> PathBuf {
     sh("chmod", &["+x", check.to_str().unwrap()]);
     let d = pki.dir.display();
     let conf = format!(
-        "dev tun0\nproto udp\nport 1194\ntopology subnet\nserver 10.8.0.0 255.255.255.0\n\
+        "dev tun0\nproto udp\nport 1194\ntopology subnet\nserver 10.8.0.0 255.255.255.0\nserver-ipv6 fd00:8::/64\n\
          ca {d}/ca.crt\ncert {d}/srv.crt\nkey {d}/srv.key\ndh none\ntls-crypt {d}/tc.key\n\
          verify-client-cert none\nscript-security 2\nauth-user-pass-verify {} via-file\nusername-as-common-name\n\
          push \"dhcp-option DNS 10.8.0.1\"\npush \"redirect-gateway def1\"\npush \"route 198.51.100.0 255.255.255.0\"\npush \"route 203.0.113.0 255.255.255.0 net_gateway\"\n\
@@ -366,6 +366,9 @@ fn in_sandbox() {
     assert!(link.contains("tun") && link.contains("mtu 1500"), "the server's last tun-mtu wins: {link}");
     let addrs = ip(&format!("-o addr show dev {iface}"));
     assert!(addrs.contains("10.8.0.2/32") && addrs.contains("noprefixroute"), "{addrs}");
+    // The server's IPv6 address for us: routing sends the route's IPv6 here (7.7).
+    assert!(addrs.contains("fd00:8::1000/128"), "{addrs}");
+    assert!(gated::routing::V6Links::read(&mut Netlink::open().unwrap()).unwrap().with_address.contains(&index));
     assert_eq!((sysctl(&iface, "rp_filter").as_str(), sysctl(&iface, "route_localnet").as_str()), ("2", "1"));
     assert!(!marker.exists(), "the profile's up script ran");
 

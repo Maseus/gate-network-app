@@ -82,8 +82,11 @@ Other things that look like a blocked app:
 - **A command in a terminal** goes wherever the terminal goes, not where
   the app of the same name goes. Use `gate run COMMAND` to give it its
   own route.
-- **IPv6 only sites** don't work on tunnel routes yet: Gate blocks IPv6
-  through tunnels rather than letting it out around them.
+- **IPv6 only sites** work on a VPN route only if the VPN gives the tunnel
+  an IPv6 address. For WireGuard that's an address with colons on the
+  config's `Address` line. Without one (many providers, Proton's free
+  configs among them), and on Tor routes, Gate blocks IPv6 rather than
+  letting it out around the tunnel.
 
 ## Everything is blocked, and the window shows nothing wrong
 
