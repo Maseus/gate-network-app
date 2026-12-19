@@ -280,11 +280,15 @@ EOF
     got=$(app "http://[$SITE6]/")
     check "its IPv6 goes through the tunnel (${got:-no answer})" grep -q '^from fd00:8::' <<<"$got"
     # The case that needs the last resort: a network without IPv6.
-    sudo ip -6 route show default | while read -r r; do sudo ip -6 route del $r; done
+    # (Deleting it as printed fails where that ends in "expires 1674sec".)
+    while sudo ip -6 route del default 2>/dev/null; do :; done
+    no_v6_uplink() { [[ -z $(ip -6 route show default) ]]; }
+    check "this network's IPv6 default route removed" no_v6_uplink
     got=$(app "http://[$SITE6]/")
     check "also without IPv6 on this network (${got:-no answer})" grep -q '^from fd00:8::' <<<"$got"
     t=$SECONDS
     got=$(curl -s -m 10 "http://[$SITE6]/")
+    check "and still removed after those (no new router advertisement)" no_v6_uplink
     check "an app not on the route has no IPv6 there, and learns it at once ($((SECONDS - t)) s)" test -z "$got" -a $((SECONDS - t)) -le 1
   else
     check "no IPv6 in this kernel: no last-resort route" test ! -e /proc/sys/net/ipv6
