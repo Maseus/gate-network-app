@@ -87,15 +87,18 @@ each **route** (a way out), and under each card the apps that use it.
 
 ### Add a route
 
-Press **Add route** and choose a type:
+Press **Add route** and choose a type. What each one needs:
 
-| Type | What you need |
-| --- | --- |
-| **Direct** | Nothing. Your normal connection, for apps you deliberately allow out directly. |
-| **WireGuard** | A `.conf` file from your VPN provider. |
-| **Proton** | A WireGuard `.conf` downloaded from your Proton VPN account. |
-| **OpenVPN** | An `.ovpn` profile. If it needs a username and password, enter them in the route's panel after adding it. For Proton, use the OpenVPN username and password from your account page, not your Proton login. |
-| **Tor** | The `tor` package. Slow but anonymous, and TCP only: other traffic from its apps (voice calls, most games) is blocked. |
+- **Direct:** nothing needed. It's your normal connection, for apps you
+  deliberately allow out directly.
+- **WireGuard:** a `.conf` file from your VPN provider.
+- **Proton:** a WireGuard `.conf` downloaded from your Proton VPN account.
+- **OpenVPN:** an `.ovpn` profile. If it needs a username and password,
+  enter them in the route's panel after adding it. For Proton, use the
+  OpenVPN username and password from your account page, not your Proton
+  login.
+- **Tor:** the `tor` package. Slow but anonymous, and TCP only: other
+  traffic from its apps (voice calls, most games) is blocked.
 
 Gate stores the config root-only, never shows its keys again and never
 runs scripts from it. The first time, Gate connects the new route once so
