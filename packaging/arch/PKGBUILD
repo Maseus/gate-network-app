@@ -1,3 +1,5 @@
+# Maintainer: Maseus <maseusx@pm.me>
+#
 # Gate for Arch Linux (roadmap 8.5, decision 21). Builds the committed state
 # of this repository (or of $GATE_REPO):
 #
@@ -28,6 +30,11 @@ pkgver() {
   cd gate
   local v
   v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+  # The release itself (its tag) is plainly 0.1.0; anything else says which commit.
+  if git describe --exact-match --tags --match "v$v" HEAD >/dev/null 2>&1; then
+    echo "$v"
+    return
+  fi
   printf '%s.r%s.g%s' "$v" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
 }
 
@@ -43,6 +50,7 @@ build() {
   # The app (with its web front end), then gated, gatectl and gate.
   npx tauri build --no-bundle
   cargo build --release --frozen -p gated
+  node packaging/third-party-licenses.mjs target/release/THIRD-PARTY-LICENSES.txt
 }
 
 package() {

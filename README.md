@@ -25,9 +25,29 @@ installs.
 
 ## Install
 
-There are no published packages yet: you build Gate's package from this
-repository on the distribution you install it on. Each package contains
-the app, the Gate service (`gated`), the `gate` command and the docs.
+Download the package for your distribution from the
+[latest release](https://github.com/Maseus/gate-network-app/releases/latest)
+and install it from the folder it's in. Gate runs on 64-bit PCs (x86_64).
+
+| Distribution | Install |
+| --- | --- |
+| Arch Linux | `sudo pacman -U ./gate-*.pkg.tar.zst` |
+| Debian 13 | `sudo apt install ./gate_*.deb` |
+| Fedora 45 | `sudo dnf install ./gate-*.rpm` |
+
+To check the download first, get `SHA256SUMS` too and run
+`sha256sum -c --ignore-missing SHA256SUMS`.
+
+Each package contains the app, the Gate service (`gated`), the `gate`
+command and the docs. For OpenVPN routes also install `openvpn`, and for
+Tor routes `tor`. Gate runs its own copy of tor, so the system's `tor`
+service doesn't need to be turned on.
+
+### Build it yourself
+
+For the newest changes, build the package from this repository, on the
+distribution you install it on. Then carry on with
+[Turn it on](#turn-it-on).
 
 **Arch Linux**
 
@@ -53,10 +73,6 @@ curl --proto =https -sSf https://sh.rustup.rs | sh
 packaging/rpm/build-rpm.sh               # writes target/packages/gate-*.rpm
 sudo dnf install ./target/packages/gate-*.rpm
 ```
-
-For OpenVPN routes also install `openvpn`, and for Tor routes `tor`. Gate
-runs its own copy of tor, so the system's `tor` service doesn't need to
-be turned on.
 
 ### Turn it on
 

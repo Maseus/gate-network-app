@@ -3,7 +3,7 @@
 # 21). Runs as yourself, no sudo: QEMU with KVM, user networking, the
 # official cloud image of each distribution, over SSH.
 #
-#   dev/vm-check.sh arch       # builds the package here (makepkg), tests it in an Arch VM
+#   dev/vm-check.sh arch       # builds the package in a build VM, tests it in a fresh one
 #   dev/vm-check.sh debian     # builds the .deb in one Debian VM, tests it in a fresh one
 #   dev/vm-check.sh fedora     # the same with the .rpm on Fedora
 #   dev/vm-check.sh DISTRO --package FILE   # test a package already built
@@ -223,24 +223,17 @@ phase() {
 build_package() {
   local out=$CACHE/packages
   mkdir -p "$out"
-  if [[ $DISTRO == arch ]]; then
-    say "Building the Arch package here (makepkg, from HEAD)"
-    (cd "$ROOT/packaging/arch" && makepkg -fC --noconfirm --needed >"$CACHE/makepkg.log" 2>&1) \
-      || { tail -30 "$CACHE/makepkg.log"; die "makepkg failed (log: $CACHE/makepkg.log)"; }
-    # -C: without it makepkg builds from the checkout a past run left, on
-    # the branch that was current then (2026-12-18).
-    # makepkg writes pkgver()'s answer back into the PKGBUILD; put it back.
-    sed -i "s/^pkgver=.*/pkgver=$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)/" "$ROOT/packaging/arch/PKGBUILD"
-    PACKAGE=$(ls -t "$ROOT"/packaging/arch/gate-*.pkg.tar.zst | head -1)
-    ok "built $(basename "$PACKAGE")"
-    return
-  fi
   say "Building the $DISTRO package in a build VM (from HEAD)"
   vm_start build
-  git -C "$ROOT" bundle create -q "$W/gate.bundle" HEAD "$(git -C "$ROOT" branch --show-current)"
+  git -C "$ROOT" bundle create -q "$W/gate.bundle" HEAD "$(git -C "$ROOT" branch --show-current)" --tags
   vm_put "$W/gate.bundle" gate.bundle
   local deps builder
   case $DISTRO in
+    arch)
+      # In a VM too: an Arch package lists every package installed where it
+      # was built (.BUILDINFO), which is nobody's business.
+      deps='sudo pacman -Syu --noconfirm --needed base-devel git cargo nodejs npm'
+      builder='cd packaging/arch && PACKAGER="Maseus <maseusx@pm.me>" PKGDEST=~/out makepkg -s --noconfirm #' ;;
     debian)
       deps='sudo apt-get update -q && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q build-essential pkg-config curl git nodejs npm libwebkit2gtk-4.1-dev'
       builder=packaging/debian/build-deb.sh ;;
@@ -250,12 +243,12 @@ build_package() {
   esac
   echo "  installing build tools (a few minutes)"
   vm "$deps" >"$CACHE/build-$DISTRO.log" 2>&1 || { tail -20 "$CACHE/build-$DISTRO.log"; die "installing build tools failed"; }
-  vm 'curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal' >>"$CACHE/build-$DISTRO.log" 2>&1 || die "rustup failed (log: $CACHE/build-$DISTRO.log)"
+  [[ $DISTRO == arch ]] || vm 'curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal' >>"$CACHE/build-$DISTRO.log" 2>&1 || die "rustup failed (log: $CACHE/build-$DISTRO.log)"
   echo "  building (10-20 minutes)"
-  vm "git clone -q gate.bundle gate && cd gate && . ~/.cargo/env && $builder ~/out" >>"$CACHE/build-$DISTRO.log" 2>&1 \
+  vm "git clone -q gate.bundle gate && cd gate && mkdir -p ~/out && { [ ! -e ~/.cargo/env ] || . ~/.cargo/env; } && $builder ~/out" >>"$CACHE/build-$DISTRO.log" 2>&1 \
     || { tail -30 "$CACHE/build-$DISTRO.log"; die "the build failed (log: $CACHE/build-$DISTRO.log)"; }
   local name
-  name=$(vm 'cd ~/out && ls gate[-_]*.deb gate-*.rpm 2>/dev/null | head -1')
+  name=$(vm 'cd ~/out && ls gate[-_]*.deb gate-*.rpm gate-*.pkg.tar.zst 2>/dev/null | head -1')
   [[ -n $name ]] || die "no package in the build VM's ~/out"
   vm "cat ~/out/$name" >"$out/$name"
   PACKAGE=$out/$name
@@ -338,7 +331,13 @@ test_package() {
 if [[ -z $PACKAGE ]]; then
   build_package
   head=$(git -C "$ROOT" rev-parse --short HEAD)
-  [[ $PACKAGE == *"g$head"* ]] || die "$(basename "$PACKAGE") isn't built from HEAD ($head)"
+  version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)
+  if git -C "$ROOT" describe --exact-match --tags --match "v$version" HEAD >/dev/null 2>&1; then
+    want=$version
+  else
+    want=g$head
+  fi
+  [[ $(basename "$PACKAGE") == *"$want"* ]] || die "$(basename "$PACKAGE") isn't built from HEAD ($head)"
 fi
 [[ -f $PACKAGE ]] || die "no package: $PACKAGE"
 test_package
